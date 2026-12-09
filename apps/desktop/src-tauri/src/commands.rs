@@ -6,19 +6,26 @@ use std::{
 };
 
 use bubo_core::{
+    asr::AsrModel,
     audio::{self, AudioManifest},
-    capture::{self, CaptureControl, CaptureEvent, CaptureHandle, InputDevice},
+    capture::{self, CaptureControl, CaptureError, CaptureEvent, CaptureHandle, InputDevice},
     export::{self, ExportFormat, TranscriptSegment},
-    model::{Meeting, MeetingId, Note, ParticipantId},
+    model::{Meeting, MeetingId, Note, Participant, ParticipantId, RecordingSwitch},
     paths::AppPaths,
     pipeline::{Cancellation, Progress, ProgressTracker, Stage},
     recording::{Level, RecordingState},
     speech::{self, SpeechError, SpeechOptions},
     store::{ExportRecord, MeetingData, Store},
+    summary::Codex,
 };
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
+
+const SPEAKER_COLORS: [&str; 9] = [
+    "#536a48", "#997246", "#79658e", "#417c84", "#995c5b", "#5d6e90", "#8b663d", "#615a89",
+    "#5d7270",
+];
 
 pub struct Desktop {
     pub paths: AppPaths,
@@ -29,8 +36,10 @@ pub struct Desktop {
 #[derive(Default)]
 pub struct Activity {
     recording: Option<(MeetingId, CaptureHandle)>,
+    testing_microphone: bool,
     processing: Option<Processing>,
     importing: Option<MeetingId>,
+    summarizing: Option<MeetingId>,
 }
 
 struct Processing {
@@ -46,6 +55,12 @@ pub struct RecordingStatus {
     elapsed_ms: u64,
 }
 
+#[derive(Serialize)]
+pub struct MarkResult {
+    at_ms: u64,
+    resolved: Option<Participant>,
+}
+
 #[derive(Clone, Serialize)]
 pub struct RecordingLevel {
     meeting: MeetingId,
@@ -56,7 +71,32 @@ pub struct RecordingLevel {
 #[derive(Clone, Serialize)]
 pub struct RecordingError {
     meeting: MeetingId,
+    #[serde(flatten)]
+    error: AudioCommandError,
+}
+
+#[derive(Clone, Serialize)]
+pub struct AudioCommandError {
     message: String,
+    microphone: bool,
+}
+
+impl From<CaptureError> for AudioCommandError {
+    fn from(error: CaptureError) -> Self {
+        Self {
+            message: error.to_string(),
+            microphone: error.is_microphone(),
+        }
+    }
+}
+
+impl From<String> for AudioCommandError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            microphone: false,
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -71,8 +111,12 @@ pub struct Bootstrap {
     acknowledged: bool,
     meetings: Vec<Meeting>,
     recording: Option<RecordingStatus>,
+    recording_switches: Vec<RecordingSwitch>,
     processing: Option<PipelineProgress>,
     importing: Option<MeetingId>,
+    summary_enabled: bool,
+    codex_reason: Option<String>,
+    asr_model: AsrModel,
 }
 
 #[derive(Serialize)]
@@ -94,6 +138,14 @@ impl Desktop {
         self.activity
             .lock()
             .map_err(|_| "后台任务状态暂不可用".into())
+    }
+
+    fn summary_enabled(&self) -> Result<bool> {
+        match fs::read(self.paths.root.join("summary-disabled")) {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(display(error)),
+        }
     }
 
     pub fn shutdown(&self) {
@@ -120,6 +172,9 @@ impl Activity {
     }
 
     fn require_idle(&self) -> Result<()> {
+        if self.testing_microphone {
+            return Err("请等待麦克风测试结束".into());
+        }
         if self.recording_status().is_some()
             || self.processing.is_some()
             || self.importing.is_some()
@@ -138,6 +193,7 @@ impl Activity {
                 .as_ref()
                 .is_some_and(|job| job.meeting == meeting)
             || self.importing == Some(meeting)
+            || self.summarizing == Some(meeting)
         {
             return Err("请先结束此会议正在运行的任务".into());
         }
@@ -173,18 +229,103 @@ fn audio_status(directory: &std::path::Path) -> Result<AudioManifest> {
 }
 
 #[tauri::command]
-pub fn bootstrap(state: State<'_, Desktop>) -> Result<Bootstrap> {
-    let activity = state.activity()?;
-    Ok(Bootstrap {
-        acknowledged: state.paths.root.join("privacy-acknowledged").is_file(),
-        meetings: state.store()?.list_meetings().map_err(display)?,
-        recording: activity.recording_status(),
-        processing: activity.processing.as_ref().map(|job| PipelineProgress {
-            meeting: job.meeting,
-            progress: job.progress.clone(),
-        }),
-        importing: activity.importing,
+pub async fn bootstrap(app: AppHandle) -> Result<Bootstrap> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let codex_reason = Codex::default().status().err().map(display);
+        let activity = state.activity()?;
+        let store = state.store()?;
+        let recording = activity.recording_status();
+        let recording_switches = match &recording {
+            Some(active) => store.recording_switches(active.meeting).map_err(display)?,
+            None => Vec::new(),
+        };
+        Ok(Bootstrap {
+            acknowledged: state.paths.root.join("privacy-acknowledged").is_file(),
+            meetings: store.list_meetings().map_err(display)?,
+            recording,
+            recording_switches,
+            processing: activity.processing.as_ref().map(|job| PipelineProgress {
+                meeting: job.meeting,
+                progress: job.progress.clone(),
+            }),
+            importing: activity.importing,
+            summary_enabled: state.summary_enabled()?,
+            codex_reason,
+            asr_model: state.paths.asr_model().map_err(display)?,
+        })
     })
+    .await
+    .map_err(display)?
+}
+
+#[tauri::command]
+pub fn set_asr_model(state: State<'_, Desktop>, model: AsrModel) -> Result<()> {
+    let _activity = state.activity()?;
+    state.paths.set_asr_model(model).map_err(display)
+}
+
+#[tauri::command]
+pub fn set_summary_enabled(state: State<'_, Desktop>, enabled: bool) -> Result<()> {
+    let activity = state.activity()?;
+    if activity.summarizing.is_some() {
+        return Err("请先等待当前纪要生成完成".into());
+    }
+    let path = state.paths.root.join("summary-disabled");
+    if enabled {
+        match fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(display(error)),
+            _ => Ok(()),
+        }
+    } else {
+        fs::write(path, b"1\n").map_err(display)
+    }
+}
+
+#[tauri::command]
+pub async fn generate_summary(app: AppHandle, meeting: MeetingId, consent: bool) -> Result<()> {
+    if !consent {
+        return Err("请先确认 Codex 云端推理提示".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let snapshot = {
+            let mut activity = state.activity()?;
+            activity.require_meeting_idle(meeting)?;
+            if activity.summarizing.is_some() {
+                return Err("另一份纪要正在生成，请稍后重试".into());
+            }
+            if !state.summary_enabled()? {
+                return Err("纪要功能已关闭".into());
+            }
+            let snapshot = state.store()?.meeting_data(meeting).map_err(display)?;
+            activity.summarizing = Some(meeting);
+            snapshot
+        };
+
+        let generated = Codex::default().generate(&snapshot);
+        let mut activity = state.activity()?;
+        activity.summarizing = None;
+        let mut store = state.store()?;
+        let current = store.meeting_data(meeting).map_err(display)?;
+        if current.words != snapshot.words
+            || current.notes != snapshot.notes
+            || current.participants != snapshot.participants
+            || current.speaker_mappings != snapshot.speaker_mappings
+        {
+            return store
+                .set_summary_error(meeting, "会议资料已更新，请重新生成")
+                .map_err(display);
+        }
+        match generated {
+            Ok(summary) => store.set_summary(meeting, Some(&summary)).map_err(display),
+            Err(error) => store
+                .set_summary_error(meeting, &error.to_string())
+                .map_err(display),
+        }
+    })
+    .await
+    .map_err(display)?
 }
 
 #[tauri::command]
@@ -247,15 +388,18 @@ pub async fn start_recording(
     app: AppHandle,
     meeting: MeetingId,
     device: Option<String>,
-) -> Result<()> {
+) -> std::result::Result<(), AudioCommandError> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Desktop>();
+        state.activity()?.require_idle()?;
+        capture::request_microphone_access()?;
         let mut activity = state.activity()?;
         activity.require_idle()?;
+        activity.require_meeting_idle(meeting)?;
         let store = state.store()?;
         let directory = store.meeting_directory(meeting).map_err(display)?;
         if !audio_status(&directory)?.chunks.is_empty() {
-            return Err("此会议已有录音或导入音频".into());
+            return Err(String::from("此会议已有录音或导入音频").into());
         }
         store.reset_recording_switches(meeting).map_err(display)?;
         drop(store);
@@ -274,16 +418,69 @@ pub async fn start_recording(
             CaptureEvent::Level(level) => {
                 let _ = events.emit("recording-level", RecordingLevel { meeting, level });
             }
-            CaptureEvent::Error(message) => {
-                let _ = events.emit("recording-error", RecordingError { meeting, message });
+            CaptureEvent::Error(error) => {
+                let _ = events.emit(
+                    "recording-error",
+                    RecordingError {
+                        meeting,
+                        error: error.into(),
+                    },
+                );
             }
-        })
-        .map_err(display)?;
+        })?;
         activity.recording = Some((meeting, handle));
         Ok(())
     })
     .await
     .map_err(display)?
+}
+
+#[tauri::command]
+pub async fn test_microphone(
+    app: AppHandle,
+    device: Option<String>,
+    levels: Channel<Level>,
+) -> std::result::Result<(), AudioCommandError> {
+    let state = app.state::<Desktop>();
+    {
+        let mut activity = state.activity()?;
+        activity.require_idle()?;
+        activity.testing_microphone = true;
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        capture::request_microphone_access()?;
+        capture::test_microphone(device.as_deref(), |level| {
+            let _ = levels.send(level);
+        })
+    })
+    .await;
+    state.activity()?.testing_microphone = false;
+    result.map_err(display)?.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn open_microphone_settings() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            let output = std::process::Command::new("/usr/bin/open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+                .output()
+                .map_err(display)?;
+            if !output.status.success() {
+                return Err(format!(
+                    "无法打开系统设置（{}）{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim(),
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(display)?
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("此系统无法打开 macOS 麦克风设置".into())
 }
 
 #[tauri::command]
@@ -306,17 +503,37 @@ pub fn mark_speaker(
     state: State<'_, Desktop>,
     meeting: MeetingId,
     participant: Option<ParticipantId>,
-) -> Result<()> {
+    shortcut: Option<u8>,
+) -> Result<MarkResult> {
     let activity = state.activity()?;
     let (_, handle) = activity
         .recording
         .as_ref()
         .filter(|(id, handle)| *id == meeting && handle.state() == RecordingState::Recording)
         .ok_or_else(|| "开始录音后才能标记发言人".to_string())?;
-    state
-        .store()?
-        .record_speaker_switch(meeting, handle.elapsed_ms(), participant)
-        .map_err(display)
+    let at_ms = handle.elapsed_ms();
+    let mut store = state.store()?;
+    let resolved = match shortcut {
+        Some(number @ 1..=3) if participant.is_none() => Some(
+            store
+                .record_shortcut_switch(
+                    meeting,
+                    at_ms,
+                    number,
+                    &format!("发言人 {number}"),
+                    SPEAKER_COLORS[usize::from(number - 1)],
+                )
+                .map_err(display)?,
+        ),
+        Some(_) => return Err("无效的发言人编号".into()),
+        None => {
+            store
+                .record_speaker_switch(meeting, at_ms, participant)
+                .map_err(display)?;
+            None
+        }
+    };
+    Ok(MarkResult { at_ms, resolved })
 }
 
 #[tauri::command]
@@ -338,6 +555,7 @@ pub async fn import_audio(window: WebviewWindow, meeting: MeetingId) -> Result<b
         let directory = {
             let mut activity = state.activity()?;
             activity.require_idle()?;
+            activity.require_meeting_idle(meeting)?;
             let directory = state.store()?.meeting_directory(meeting).map_err(display)?;
             if !audio_status(&directory)?.chunks.is_empty() {
                 return Err("此会议已有录音或导入音频".into());
@@ -354,14 +572,20 @@ pub async fn import_audio(window: WebviewWindow, meeting: MeetingId) -> Result<b
 }
 
 #[tauri::command]
-pub fn start_pipeline(app: AppHandle, meeting: MeetingId, options: SpeechOptions) -> Result<()> {
+pub fn start_pipeline(
+    app: AppHandle,
+    meeting: MeetingId,
+    mut options: SpeechOptions,
+) -> Result<()> {
     let state = app.state::<Desktop>();
     let mut activity = state.activity()?;
     activity.require_idle()?;
+    activity.require_meeting_idle(meeting)?;
     let directory = state.store()?.meeting_directory(meeting).map_err(display)?;
     if audio_status(&directory)?.chunks.is_empty() {
         return Err("请先录音或导入 WAV".into());
     }
+    options.model = state.paths.asr_model().map_err(display)?;
     let cancel = Arc::new(Cancellation::default());
     let initial = Progress {
         stage: Stage::Models,
@@ -443,14 +667,13 @@ pub fn add_participant(state: State<'_, Desktop>, meeting: MeetingId, name: Stri
             .iter()
             .any(|person| person.shortcut == Some(*number))
     });
-    const COLORS: [&str; 6] = [
-        "#536a48", "#997246", "#79658e", "#417c84", "#995c5b", "#5d6e90",
-    ];
     store
         .add_participant(
             meeting,
             title(&name)?,
-            COLORS[data.participants.len() % COLORS.len()],
+            SPEAKER_COLORS[shortcut
+                .map_or(data.participants.len(), |number| usize::from(number - 1))
+                % SPEAKER_COLORS.len()],
             shortcut,
         )
         .map_err(display)?;

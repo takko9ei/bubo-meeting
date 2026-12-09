@@ -26,14 +26,45 @@ pub struct Level {
     pub elapsed_ms: u64,
 }
 
-/// Input frames are supplied by the caller. File I/O runs outside the audio callback.
-pub struct Recording<S> {
-    state: RecordingState,
-    sink: S,
+#[derive(Default)]
+pub(crate) struct LevelMeter {
     samples: usize,
     level_samples: usize,
     square_sum: f32,
     peak: f32,
+}
+
+impl LevelMeter {
+    fn elapsed_ms(&self) -> u64 {
+        samples_to_ms(self.samples)
+    }
+
+    pub(crate) fn input(&mut self, pcm: &[i16], mut level: impl FnMut(Level)) {
+        for sample in pcm {
+            let value = f32::from(*sample) / 32768.0;
+            self.samples += 1;
+            self.level_samples += 1;
+            self.square_sum += value * value;
+            self.peak = self.peak.max(value.abs());
+            if self.level_samples == LEVEL_SAMPLES {
+                level(Level {
+                    rms: (self.square_sum / LEVEL_SAMPLES as f32).sqrt(),
+                    peak: self.peak,
+                    elapsed_ms: self.elapsed_ms(),
+                });
+                self.level_samples = 0;
+                self.square_sum = 0.0;
+                self.peak = 0.0;
+            }
+        }
+    }
+}
+
+/// Input frames are supplied by the caller. File I/O runs outside the audio callback.
+pub struct Recording<S> {
+    state: RecordingState,
+    sink: S,
+    meter: LevelMeter,
 }
 
 impl<S: PcmSink> Recording<S> {
@@ -41,10 +72,7 @@ impl<S: PcmSink> Recording<S> {
         Self {
             state: RecordingState::Idle,
             sink,
-            samples: 0,
-            level_samples: 0,
-            square_sum: 0.0,
-            peak: 0.0,
+            meter: LevelMeter::default(),
         }
     }
 
@@ -53,7 +81,7 @@ impl<S: PcmSink> Recording<S> {
     }
 
     pub fn elapsed_ms(&self) -> u64 {
-        samples_to_ms(self.samples)
+        self.meter.elapsed_ms()
     }
 
     pub fn start(&mut self) -> io::Result<()> {
@@ -73,28 +101,12 @@ impl<S: PcmSink> Recording<S> {
         flush(self.sink)
     }
 
-    pub fn input(&mut self, pcm: &[i16], mut level: impl FnMut(Level)) -> io::Result<()> {
+    pub fn input(&mut self, pcm: &[i16], level: impl FnMut(Level)) -> io::Result<()> {
         if self.state != RecordingState::Recording {
             return Ok(());
         }
         self.sink.write_pcm(pcm)?;
-        for sample in pcm {
-            let value = f32::from(*sample) / 32768.0;
-            self.samples += 1;
-            self.level_samples += 1;
-            self.square_sum += value * value;
-            self.peak = self.peak.max(value.abs());
-            if self.level_samples == LEVEL_SAMPLES {
-                level(Level {
-                    rms: (self.square_sum / LEVEL_SAMPLES as f32).sqrt(),
-                    peak: self.peak,
-                    elapsed_ms: self.elapsed_ms(),
-                });
-                self.level_samples = 0;
-                self.square_sum = 0.0;
-                self.peak = 0.0;
-            }
-        }
+        self.meter.input(pcm, level);
         Ok(())
     }
 

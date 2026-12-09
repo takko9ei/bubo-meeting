@@ -27,6 +27,8 @@ fn main() {
             commands::delete_meeting,
             commands::list_inputs,
             commands::start_recording,
+            commands::test_microphone,
+            commands::open_microphone_settings,
             commands::control_recording,
             commands::mark_speaker,
             commands::import_audio,
@@ -38,6 +40,9 @@ fn main() {
             commands::map_speaker,
             commands::merge_speakers,
             commands::save_notes,
+            commands::set_summary_enabled,
+            commands::set_asr_model,
+            commands::generate_summary,
             commands::export_meeting,
         ])
         .build(tauri::generate_context!())

@@ -2,7 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::store::Store;
+use crate::{asr::AsrModel, store::Store};
 
 pub struct AppPaths {
     pub root: PathBuf,
@@ -11,6 +11,22 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
+    pub fn asr_model(&self) -> io::Result<AsrModel> {
+        match File::open(self.root.join("asr-model.json")) {
+            Ok(file) => Ok(serde_json::from_reader(file)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(AsrModel::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn set_asr_model(&self, model: AsrModel) -> io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
+        serde_json::to_writer(file.as_file_mut(), &model)?;
+        file.as_file().sync_all()?;
+        file.persist(self.root.join("asr-model.json"))?;
+        File::open(&self.root)?.sync_all()
+    }
+
     pub fn open(root: &Path) -> Result<(Self, Store), Box<dyn std::error::Error>> {
         fs::create_dir_all(root)?;
         let root = fs::canonicalize(root)?;
@@ -47,5 +63,24 @@ impl AppPaths {
             },
             store,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_turbo_and_persists_model_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, store) = AppPaths::open(dir.path()).unwrap();
+        assert_eq!(paths.asr_model().unwrap(), AsrModel::LargeV3Turbo);
+        paths.set_asr_model(AsrModel::Base).unwrap();
+        drop((paths, store));
+
+        let (paths, _) = AppPaths::open(dir.path()).unwrap();
+        assert_eq!(paths.asr_model().unwrap(), AsrModel::Base);
+        paths.set_asr_model(AsrModel::LargeV3Turbo).unwrap();
+        assert_eq!(paths.asr_model().unwrap(), AsrModel::LargeV3Turbo);
     }
 }

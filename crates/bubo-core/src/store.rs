@@ -13,6 +13,7 @@ use crate::model::*;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_initial.sql"),
     include_str!("../migrations/002_corrections.sql"),
+    include_str!("../migrations/003_summary_failures.sql"),
 ];
 const DELETED_PREFIX: &str = ".deleted-meeting-";
 
@@ -52,6 +53,8 @@ pub struct MeetingData {
     pub notes: Vec<Note>,
     pub speaker_mappings: std::collections::BTreeMap<String, ParticipantId>,
     pub summary: Option<Summary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_error: Option<String>,
     pub exports: Vec<ExportRecord>,
 }
 
@@ -183,7 +186,7 @@ impl Store {
                 })
             },
         )?;
-        let data = MeetingData {
+        let mut data = MeetingData {
             meeting,
             participants,
             notes,
@@ -199,10 +202,21 @@ impl Store {
             .collect(),
             speaker_marks: read_marks(&tx, id)?,
             diarization_intervals: merged_diarization(&tx, id)?,
+            summary_error: tx
+                .query_row(
+                    "SELECT reason FROM summary_failures WHERE meeting_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?,
             summary: summary
                 .map(|json| serde_json::from_str(&json))
                 .transpose()?,
         };
+        if let Some(mut summary) = data.summary.take() {
+            crate::summary::refresh_citations(&data, &mut summary);
+            data.summary = Some(summary);
+        }
         tx.commit()?;
         Ok(data)
     }
@@ -300,18 +314,61 @@ impl Store {
         Ok(())
     }
 
+    pub fn recording_switches(&self, id: MeetingId) -> Result<Vec<RecordingSwitch>> {
+        select(
+            &self.connection,
+            "SELECT at_ms, participant_id FROM recording_switches WHERE meeting_id=?1 ORDER BY at_ms",
+            [id],
+            |row| {
+                Ok(RecordingSwitch {
+                    at_ms: row.get(0)?,
+                    participant: row.get(1)?,
+                })
+            },
+        )
+    }
+
     pub fn record_speaker_switch(
         &self,
         id: MeetingId,
         at_ms: u64,
         participant: Option<ParticipantId>,
     ) -> Result<()> {
-        self.connection.execute(
-            "INSERT INTO recording_switches(meeting_id, at_ms, participant_id) VALUES (?1, ?2, ?3)
-             ON CONFLICT(meeting_id, at_ms) DO UPDATE SET participant_id=excluded.participant_id",
-            params![id, at_ms, participant],
+        write_recording_switch(&self.connection, id, at_ms, participant)
+    }
+
+    pub fn record_shortcut_switch(
+        &mut self,
+        id: MeetingId,
+        at_ms: u64,
+        shortcut: u8,
+        name: &str,
+        color: &str,
+    ) -> Result<Participant> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO participants(meeting_id, name, color, shortcut) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(meeting_id, shortcut) DO NOTHING",
+            params![id, name, color, shortcut],
         )?;
-        Ok(())
+        let participant = tx.query_row(
+            "SELECT id, name, color FROM participants WHERE meeting_id=?1 AND shortcut=?2",
+            params![id, shortcut],
+            |row| {
+                Ok(Participant {
+                    id: row.get(0)?,
+                    meeting_id: id,
+                    name: row.get(1)?,
+                    color: row.get(2)?,
+                    shortcut: Some(shortcut),
+                })
+            },
+        )?;
+        write_recording_switch(&tx, id, at_ms, Some(participant.id))?;
+        tx.commit()?;
+        Ok(participant)
     }
 
     pub fn finalize_recording_marks(&mut self, id: MeetingId, duration_ms: u64) -> Result<()> {
@@ -450,9 +507,9 @@ impl Store {
         })
     }
 
-    // TODO: Codex CLI 生成、分块合并及引用校验待 ADR-004 的纪要工单接入。
     pub fn set_summary(&mut self, id: MeetingId, summary: Option<&Summary>) -> Result<()> {
         self.update_data(id, |tx| {
+            tx.execute("DELETE FROM summary_failures WHERE meeting_id=?1", [id])?;
             if let Some(summary) = summary {
                 tx.execute(
                     "INSERT INTO summaries(meeting_id, body_json) VALUES (?1, ?2)
@@ -462,6 +519,17 @@ impl Store {
             } else {
                 tx.execute("DELETE FROM summaries WHERE meeting_id=?1", [id])?;
             }
+            Ok(())
+        })
+    }
+
+    pub fn set_summary_error(&mut self, id: MeetingId, reason: &str) -> Result<()> {
+        self.update_data(id, |tx| {
+            tx.execute(
+                "INSERT INTO summary_failures(meeting_id, reason) VALUES (?1, ?2)
+                 ON CONFLICT(meeting_id) DO UPDATE SET reason=excluded.reason",
+                params![id, reason],
+            )?;
             Ok(())
         })
     }
@@ -784,6 +852,20 @@ fn project_words(connection: &Connection, id: MeetingId, words: &mut [Word]) -> 
     Ok(())
 }
 
+fn write_recording_switch(
+    connection: &Connection,
+    id: MeetingId,
+    at_ms: u64,
+    participant: Option<ParticipantId>,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO recording_switches(meeting_id, at_ms, participant_id) VALUES (?1, ?2, ?3)
+         ON CONFLICT(meeting_id, at_ms) DO UPDATE SET participant_id=excluded.participant_id",
+        params![id, at_ms, participant],
+    )?;
+    Ok(())
+}
+
 fn append_recording_marks(tx: &Transaction<'_>, id: MeetingId, duration_ms: u64) -> Result<bool> {
     let switches: Vec<(u64, Option<ParticipantId>)> = select(
         tx,
@@ -1019,6 +1101,7 @@ mod tests {
         let summary = Summary {
             overview: vec![SummaryItem {
                 text: "概要".into(),
+                speaker: None,
                 citations: vec![Citation {
                     start_ms: 0,
                     end_ms: 100,

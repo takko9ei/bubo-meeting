@@ -19,8 +19,13 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
 bzip2 = { version = "0.6", optional = true }
 tar = { version = "0.4", optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6", optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["AVCaptureDevice", "AVMediaFormat", "block2"], optional = true }
+
 [features]
-capture = ["dep:cpal"]
+capture = ["dep:cpal", "dep:block2", "dep:objc2", "dep:objc2-av-foundation"]
 speech = ["dep:sherpa-onnx", "dep:sha2", "dep:ureq", "dep:bzip2", "dep:tar"]
 
 [[example]]

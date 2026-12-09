@@ -112,6 +112,12 @@ pub struct SpeakerMark {
     pub end_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingSwitch {
+    pub at_ms: u64,
+    pub participant: Option<ParticipantId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiarizationInterval {
     pub speaker_label: String,
@@ -129,8 +135,8 @@ pub struct Note {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Citation {
-    pub start_ms: u64,
-    pub end_ms: u64,
+    pub start_ms: i64,
+    pub end_ms: i64,
     pub speaker: Option<SpeakerId>,
     pub verified: bool,
 }
@@ -139,6 +145,8 @@ pub struct Citation {
 pub struct SummaryItem {
     pub text: String,
     pub citations: Vec<Citation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

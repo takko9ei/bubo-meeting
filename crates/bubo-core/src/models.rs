@@ -9,9 +9,10 @@ use bzip2::read::BzDecoder;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::pipeline::Cancellation;
+use crate::{asr::AsrModel, pipeline::Cancellation};
 
 const BASE: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download";
+const DOWNLOAD_ATTEMPTS: u8 = 3;
 
 pub(crate) struct Model {
     pub file: &'static str,
@@ -29,13 +30,30 @@ pub(crate) const VAD: Model = Model {
     archive: None,
 };
 
-pub(crate) const WHISPER: Model = Model {
+const WHISPER_BASE: Model = Model {
     file: "ggml-base.bin",
     url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
     sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
     max_bytes: 147_951_465,
     archive: None,
 };
+
+const WHISPER_TURBO: Model = Model {
+    file: "ggml-large-v3-turbo-q5_0.bin",
+    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/98aa99a0a9db05ae2342309f5096248665f7cba3/ggml-large-v3-turbo-q5_0.bin?download=true",
+    sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+    max_bytes: 574_041_195,
+    archive: None,
+};
+
+impl AsrModel {
+    pub(crate) fn weights(self) -> &'static Model {
+        match self {
+            Self::LargeV3Turbo => &WHISPER_TURBO,
+            Self::Base => &WHISPER_BASE,
+        }
+    }
+}
 
 pub(crate) const SEGMENTATION: Model = Model {
     file: "pyannote-segmentation-3.0.onnx",
@@ -58,6 +76,15 @@ pub(crate) const EMBEDDING: Model = Model {
 
 impl Model {
     pub fn ensure(&self, directory: &Path, cancel: &Cancellation) -> io::Result<PathBuf> {
+        self.ensure_with_progress(directory, cancel, |_, _, _| {})
+    }
+
+    pub fn ensure_with_progress(
+        &self,
+        directory: &Path,
+        cancel: &Cancellation,
+        mut report: impl FnMut(u8, u8, u8),
+    ) -> io::Result<PathBuf> {
         cancel.check()?;
         fs::create_dir_all(directory)?;
         let destination = directory.join(self.file);
@@ -68,6 +95,7 @@ impl Model {
                 self.sha256,
                 self.max_bytes,
                 cancel,
+                |_| {},
             )
             .is_ok()
         {
@@ -81,15 +109,24 @@ impl Model {
             .tls_config(tls)
             .timeout_connect(Some(Duration::from_secs(12)))
             .timeout_recv_response(Some(Duration::from_secs(20)))
-            .timeout_recv_body(Some(Duration::from_secs(300)))
+            .timeout_per_read(Some(Duration::from_secs(25)))
             .build()
             .into();
-        for attempt in 1..=3 {
+        for attempt in 1..=DOWNLOAD_ATTEMPTS {
             cancel.check()?;
-            match self.download(&agent, &destination, cancel) {
+            let mut last_percent = 0;
+            report(attempt, DOWNLOAD_ATTEMPTS, 0);
+            let download = self.download(&agent, &destination, cancel, |bytes| {
+                let percent = (bytes * 100 / self.max_bytes) as u8;
+                if percent != last_percent {
+                    last_percent = percent;
+                    report(attempt, DOWNLOAD_ATTEMPTS, percent);
+                }
+            });
+            match download {
                 Ok(()) => return Ok(destination),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
-                Err(error) if attempt == 3 => {
+                Err(error) if attempt == DOWNLOAD_ATTEMPTS => {
                     return Err(io::Error::other(format!(
                         "下载或校验模型 {} 失败：{error}",
                         self.file
@@ -111,6 +148,7 @@ impl Model {
         agent: &ureq::Agent,
         destination: &Path,
         cancel: &Cancellation,
+        report: impl FnMut(u64),
     ) -> io::Result<()> {
         let url = if self.url.starts_with('/') {
             format!("{BASE}{}", self.url)
@@ -126,7 +164,14 @@ impl Model {
         match self.archive {
             Some((hash, entry_name)) => {
                 let mut archive_file = tempfile::tempfile_in(directory)?;
-                checked_copy(&mut body, &mut archive_file, hash, self.max_bytes, cancel)?;
+                checked_copy(
+                    &mut body,
+                    &mut archive_file,
+                    hash,
+                    self.max_bytes,
+                    cancel,
+                    report,
+                )?;
                 use io::Seek;
                 archive_file.rewind()?;
                 let mut archive = tar::Archive::new(BzDecoder::new(archive_file));
@@ -136,7 +181,14 @@ impl Model {
                     if entry.header().entry_type().is_file()
                         && entry.path()? == Path::new(entry_name)
                     {
-                        checked_copy(&mut entry, &mut model, self.sha256, self.max_bytes, cancel)?;
+                        checked_copy(
+                            &mut entry,
+                            &mut model,
+                            self.sha256,
+                            self.max_bytes,
+                            cancel,
+                            |_| {},
+                        )?;
                         found = true;
                         break;
                     }
@@ -145,7 +197,14 @@ impl Model {
                     return Err(io::Error::other("模型压缩包缺少指定文件"));
                 }
             }
-            None => checked_copy(&mut body, &mut model, self.sha256, self.max_bytes, cancel)?,
+            None => checked_copy(
+                &mut body,
+                &mut model,
+                self.sha256,
+                self.max_bytes,
+                cancel,
+                report,
+            )?,
         }
         model.as_file().sync_all()?;
         cancel.check()?;
@@ -160,6 +219,7 @@ fn checked_copy(
     expected: &str,
     max_bytes: u64,
     cancel: &Cancellation,
+    mut report: impl FnMut(u64),
 ) -> io::Result<()> {
     let mut buffer = [0; 64 * 1024];
     let mut bytes = 0;
@@ -176,9 +236,71 @@ fn checked_copy(
         }
         hasher.update(&buffer[..count]);
         writer.write_all(&buffer[..count])?;
+        report(bytes);
     }
     if format!("{:x}", hasher.finalize()) != expected {
         return Err(io::Error::other("模型 SHA-256 校验失败"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_distinct_pinned_weights() {
+        let turbo = AsrModel::default().weights();
+        let base = AsrModel::Base.weights();
+        assert_eq!(turbo.file, "ggml-large-v3-turbo-q5_0.bin");
+        assert_eq!(turbo.max_bytes, 574_041_195);
+        assert_eq!(base.file, "ggml-base.bin");
+        assert_ne!(turbo.sha256, base.sha256);
+        assert!(turbo.url.contains(turbo.file) && base.url.ends_with(base.file));
+    }
+
+    #[test]
+    fn validates_streamed_download_size_and_digest() {
+        let bytes = b"test model";
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        let cancel = Cancellation::default();
+        let mut output = Vec::new();
+        let mut received = 0;
+        checked_copy(
+            &mut bytes.as_slice(),
+            &mut output,
+            &hash,
+            bytes.len() as u64,
+            &cancel,
+            |size| received = size,
+        )
+        .unwrap();
+        assert_eq!(received, bytes.len() as u64);
+        assert_eq!(output, bytes);
+
+        let verify = |mut content: &[u8]| {
+            checked_copy(
+                &mut content,
+                &mut io::sink(),
+                &hash,
+                bytes.len() as u64,
+                &cancel,
+                |_| {},
+            )
+        };
+        for invalid in [b"test mode".as_slice(), b"fake model"] {
+            assert!(verify(invalid).unwrap_err().to_string().contains("SHA-256"));
+        }
+        assert!(
+            verify(b"test models")
+                .unwrap_err()
+                .to_string()
+                .contains("超过预期大小")
+        );
+        cancel.cancel();
+        assert_eq!(
+            verify(bytes).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
 }
