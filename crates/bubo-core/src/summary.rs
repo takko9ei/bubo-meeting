@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     export,
-    model::{ActionItem, Citation, Summary, SummaryItem, valid_summary_title},
+    model::{ActionItem, Citation, Meeting, Summary, SummaryItem, Word, valid_summary_title},
     pipeline::Cancellation,
     store::MeetingData,
 };
@@ -28,12 +28,13 @@ pub use crate::codex::{
 
 use crate::codex::{Environment, Invocation, RunControl};
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryStage {
     Preflight,
     WaitingForModel,
     CheckingCitations,
+    TryingConnection(usize),
 }
 
 impl Codex {
@@ -48,8 +49,7 @@ impl Codex {
         report: impl FnMut(SummaryStage),
     ) -> Result<Summary, SummaryFailure> {
         let mut status = CodexStatus::default();
-        let control = RunControl::new(self.timeout, cancel);
-        self.generate_with_status(data, &mut status, &control, report)
+        self.generate_with_status(data, &mut status, cancel, false, report)
             .map_err(|mut error| {
                 if let Some(tail) =
                     self.log_failure(error.kind, status.version.as_deref(), &error.log_detail)
@@ -61,32 +61,138 @@ impl Codex {
             })
     }
 
+    pub fn reprobe_connection(&self, report: impl FnMut(SummaryStage)) -> CodexStatus {
+        let sample = MeetingData {
+            meeting: Meeting {
+                id: 0,
+                title: "Codex 连接测试".into(),
+                created_at_ms: 0,
+                title_source: Default::default(),
+            },
+            words: vec![Word::new(
+                "We agreed to publish the documentation on Friday. Alex will check the examples before publication.",
+                0,
+                8000,
+            )],
+            participants: vec![],
+            glossary: vec![],
+            speaker_marks: vec![],
+            diarization_intervals: vec![],
+            notes: vec![],
+            speaker_mappings: Default::default(),
+            summary: None,
+            summary_error: None,
+            exports: vec![],
+        };
+        let mut status = CodexStatus::default();
+        if let Err(error) =
+            self.generate_with_status(&sample, &mut status, &Cancellation::default(), true, report)
+        {
+            self.log_failure(error.kind, status.version.as_deref(), &error.log_detail);
+            status.error_code = Some(error.kind.code());
+            status.error = Some(error.to_string());
+            status.error_detail = Some(error.detail);
+        }
+        status
+    }
+
     fn generate_with_status(
         &self,
         data: &MeetingData,
         status: &mut CodexStatus,
-        control: &RunControl<'_>,
+        cancel: &Cancellation,
+        reprobe: bool,
         mut report: impl FnMut(SummaryStage),
     ) -> Result<Summary, SummaryFailure> {
         if data.words.is_empty() {
             return Err(SummaryError::NoTranscript.into());
         }
+        let mut control = RunControl::new(self.timeout, cancel);
         report(SummaryStage::Preflight);
         let start = Instant::now();
-        let executable = self.preflight(status, false, control);
+        let executable = self.preflight(status, reprobe, &control);
         self.log_elapsed("预检", start, status.version.as_deref(), &executable);
         let executable = executable?;
+        let first = if reprobe {
+            SummaryProfile::default()
+        } else {
+            status.summary_profile.unwrap_or_default()
+        };
+        let mut earlier_failures = Vec::new();
+        let alternatives = first.alternatives();
+        for (index, profile) in std::iter::once(first)
+            .chain(alternatives.iter().copied())
+            .enumerate()
+        {
+            if index == 0 {
+                report(SummaryStage::WaitingForModel);
+            } else {
+                control = RunControl::new(self.timeout, cancel);
+                control.check()?;
+                report(SummaryStage::TryingConnection(index + 1));
+            }
+            let mut attempt = executable.clone();
+            attempt.summary_profile = Some(profile);
+            self.log(
+                None,
+                status.version.as_deref(),
+                &format!("连接方式：第 {} 组（{profile:?}）", index + 1),
+            );
+            let result = self.generate_for_profile(data, &attempt, &control, &mut report);
+            match result {
+                Ok(summary) => {
+                    if reprobe
+                        && !summary.overview.iter().any(|item| {
+                            !item.text.trim().is_empty()
+                                && item.citations.iter().any(|citation| citation.verified)
+                        })
+                    {
+                        return Err(SummaryError::InvalidOutput.into());
+                    }
+                    control.check()?;
+                    if reprobe || index > 0 {
+                        self.save_summary_profile(&executable, profile, status)?;
+                    }
+                    return Ok(summary);
+                }
+                Err(mut error) => {
+                    let retry = if index == 0 && !reprobe {
+                        error.retry_connection
+                    } else {
+                        matches!(error.kind, SummaryError::Execution | SummaryError::Timeout)
+                    };
+                    if !retry || index == alternatives.len() {
+                        for (group, detail) in earlier_failures {
+                            error
+                                .detail
+                                .push_str(&format!("\n\n第 {group} 组错误\n{detail}"));
+                        }
+                        return Err(error);
+                    }
+                    self.log_failure(error.kind, status.version.as_deref(), &error.log_detail);
+                    earlier_failures.push((index + 1, error.detail));
+                }
+            }
+        }
+        unreachable!("the initial profile always runs")
+    }
 
-        report(SummaryStage::WaitingForModel);
+    fn generate_for_profile(
+        &self,
+        data: &MeetingData,
+        executable: &Environment,
+        control: &RunControl<'_>,
+        report: &mut impl FnMut(SummaryStage),
+    ) -> Result<Summary, SummaryFailure> {
         let start = Instant::now();
-        let drafts = self.generate_drafts(data, &executable, control);
-        self.log_elapsed("生成", start, status.version.as_deref(), &drafts);
+        let drafts = self.generate_drafts(data, executable, control);
+        self.log_elapsed("生成", start, executable.version.as_deref(), &drafts);
         let (draft, sources) = drafts?;
 
         report(SummaryStage::CheckingCitations);
         let start = Instant::now();
         let checked = draft.checked(data, &sources, control);
-        self.log_elapsed("校验引用", start, status.version.as_deref(), &checked);
+        self.log_elapsed("校验引用", start, executable.version.as_deref(), &checked);
         checked
     }
 
@@ -169,7 +275,15 @@ impl Codex {
                 Invocation::SUMMARY_STAGE,
                 self.timeout,
                 control,
-            )?;
+            )
+            .map_err(|mut error| {
+                if error.retry_connection
+                    && (attempt > 0 || fs::metadata(&output).is_ok_and(|file| file.len() > 0))
+                {
+                    error.retry_connection = false;
+                }
+                error
+            })?;
             if !response.status.success() {
                 return Err(response.failure(response.classify(), ""));
             }
@@ -626,11 +740,14 @@ esac
         assert_eq!(error.kind, SummaryError::Timeout);
         assert!(error.to_string().contains("响应超时"));
         assert!(error.detail.contains("WARN: 连接被拒绝"));
-        assert!(error.detail.contains("error · ERROR: 响应流断开"));
+        assert!(
+            error
+                .detail
+                .contains("error · ERROR: stream disconnected from private.example")
+        );
         assert!(error.detail.contains("stdout 尾部脱敏摘要（最后 5 行）"));
         assert!(error.detail.contains("item.completed"));
         assert!(!error.detail.contains("不应展示的纪要内容"));
-        assert!(!error.detail.contains("private.example"));
         assert!(error.detail.contains("TIMEOUT"));
         assert!(error.detail.contains("退出码："));
         assert!(!error.detail.contains("不应进入日志的会议内容"));

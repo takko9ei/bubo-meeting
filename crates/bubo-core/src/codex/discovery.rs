@@ -90,12 +90,7 @@ pub(super) struct Resolved {
 
 impl Resolved {
     pub(super) fn save(&self, root: &Path) -> Result<(), SummaryFailure> {
-        let mut file = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer(file.as_file_mut(), self).map_err(std::io::Error::from)?;
-        file.as_file().sync_all()?;
-        file.persist(root.join(CACHE_FILE))
-            .map_err(|error| error.error)?;
-        Ok(())
+        write_json(&root.join(CACHE_FILE), self)
     }
 }
 
@@ -426,9 +421,17 @@ pub(crate) fn has_current_runtime(root: &Path) -> bool {
         .is_some_and(|cached| cached.environment.valid() && cached.environment.proxy_env.is_some())
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     let file = fs::File::open(path).ok()?;
     serde_json::from_reader(file).ok()
+}
+
+pub(super) fn write_json(path: &Path, value: &impl Serialize) -> Result<(), SummaryFailure> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().expect("storage directory"))?;
+    serde_json::to_writer(file.as_file_mut(), value).map_err(std::io::Error::from)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn join_path(bins: &[PathBuf]) -> Result<String, SummaryFailure> {

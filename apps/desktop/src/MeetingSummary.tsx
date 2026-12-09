@@ -1,9 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { timestamp, type MeetingView, type SummaryItem, type SummaryStage } from './api'
-
-const stageLabels: Record<SummaryStage, string> = {
-  preflight: '预检中', waiting_for_model: '等待模型', checking_citations: '校验引用',
-}
+import { summaryStageLabel, timestamp, type MeetingView, type SummaryItem, type SummaryStage } from './api'
 
 function Elapsed({ started }: { started: number }) {
   const [elapsed, setElapsed] = useState(() => performance.now() - started)
@@ -66,7 +62,7 @@ export function MeetingSummary({ view, enabled, pending, blocked, job, onGenerat
       onChange={event => void onToggle(event.target.checked)} />启用 Codex 纪要</label>
     <p className={error && enabled && !job ? 'job-error' : 'muted'}>
       <span role="status">
-        {!enabled ? '纪要功能已关闭' : job ? job.cancelling ? '正在取消生成…' : stageLabels[job.stage ?? 'preflight'] :
+        {!enabled ? '纪要功能已关闭' : job ? job.cancelling ? '正在取消生成…' : summaryStageLabel(job.stage ?? 'preflight') :
           error ? `待生成 · ${error}` : summary ? '已生成' :
             view.segments.length ? '待生成' : '待生成 · 请先生成转录稿'}
       </span>

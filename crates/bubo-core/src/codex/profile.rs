@@ -1,18 +1,44 @@
-use std::{process::Command, sync::LazyLock};
+use std::{path::PathBuf, process::Command, sync::LazyLock};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryProfile {
-    #[default]
     Default,
     UserConfig,
     DefaultSandbox,
     DefaultProvider,
+    #[default]
+    RespectUserConfig,
+    RespectUserRules,
+    Minimal,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct DetectedProfile {
+    pub(super) path: PathBuf,
+    pub(super) bridge_profile: Option<SummaryProfile>,
+    pub(super) profile: SummaryProfile,
 }
 
 impl SummaryProfile {
+    pub(crate) fn alternatives(self) -> &'static [Self] {
+        const PROFILES: &[SummaryProfile] = &[
+            SummaryProfile::UserConfig,
+            SummaryProfile::RespectUserConfig,
+            SummaryProfile::RespectUserRules,
+            SummaryProfile::Minimal,
+        ];
+        match self {
+            Self::Default => PROFILES,
+            Self::UserConfig | Self::DefaultSandbox | Self::DefaultProvider => &PROFILES[1..],
+            Self::RespectUserConfig => &PROFILES[2..],
+            Self::RespectUserRules => &PROFILES[3..],
+            Self::Minimal => &[],
+        }
+    }
+
     pub(super) fn from_bridge<'a, D>(deserializer: D) -> Result<Option<Self>, D::Error>
     where
         D: serde::Deserializer<'a>,
@@ -28,7 +54,7 @@ impl SummaryProfile {
         enum Argument {
             Required(String),
             Optional {
-                drop_from: SummaryProfile,
+                profiles: Vec<SummaryProfile>,
                 args: Vec<String>,
             },
         }
@@ -40,7 +66,9 @@ impl SummaryProfile {
         for argument in ARGS.iter() {
             match argument {
                 Argument::Required(arg) => command.arg(arg),
-                Argument::Optional { drop_from, args } if self < *drop_from => command.args(args),
+                Argument::Optional { profiles, args } if profiles.contains(&self) => {
+                    command.args(args)
+                }
                 Argument::Optional { .. } => continue,
             };
         }

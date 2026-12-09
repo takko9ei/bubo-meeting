@@ -76,15 +76,26 @@ export type Preferences = {
   glossary: string[]
 }
 
-export type SummaryStage = 'preflight' | 'waiting_for_model' | 'checking_citations'
+export type SummaryStage = 'preflight' | 'waiting_for_model' | 'checking_citations' | { trying_connection: number }
+
+const summaryStageLabels = {
+  preflight: '预检中', waiting_for_model: '等待模型', checking_citations: '校验引用',
+}
+
+export function summaryStageLabel(stage: SummaryStage) {
+  return typeof stage === 'string' ? summaryStageLabels[stage] : `正在尝试备用连接方式（第 ${stage.trying_connection} 组）`
+}
 
 export type CodexStatus = {
   path: string | null
   version: string | null
   source: 'auto' | 'bridge' | 'manual' | null
-  summary_profile: 'default' | 'user_config' | 'default_sandbox' | 'default_provider' | null
+  summary_profile: 'default' | 'user_config' | 'default_sandbox' | 'default_provider' |
+    'respect_user_config' | 'respect_user_rules' | 'minimal' | null
+  summary_profile_source: 'auto' | 'bridge' | null
   error_code: string | null
   error: string | null
+  error_detail: string | null
 }
 
 export type AsrModel = 'large_v3_turbo' | 'base'
@@ -101,6 +112,8 @@ export const api = {
   setSummaryEnabled: (enabled: boolean) => invoke("set_summary_enabled", { enabled }),
   setPreferences: (preferences: Preferences) => invoke<Preferences>('set_preferences', { preferences }),
   codexStatus: () => invoke<CodexStatus>('codex_status'),
+  reprobeCodex: (onProgress: (stage: SummaryStage) => void) =>
+    invoke<CodexStatus>('reprobe_codex', { progress: new Channel(onProgress) }),
   setAsrModel: (model: AsrModel) => invoke('set_asr_model', { model }),
   generateSummary: (meeting: number, onProgress: (stage: SummaryStage) => void) =>
     invoke('generate_summary', { meeting, consent: true, progress: new Channel(onProgress) }),

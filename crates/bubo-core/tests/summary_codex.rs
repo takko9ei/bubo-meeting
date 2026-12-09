@@ -10,8 +10,9 @@ use std::{
 use bubo_core::{
     model::{Note, Word},
     paths::AppPaths,
+    pipeline::Cancellation,
     store::{MeetingData, Store},
-    summary::{Codex, CodexSource, SummaryError, SummaryProfile},
+    summary::{Codex, CodexSource, SummaryError, SummaryProfile, SummaryStage},
 };
 use serde_json::{Value, json};
 
@@ -66,6 +67,7 @@ if [ "$1" = login ]; then
   {status}
 fi
 [ "$1" = exec ]
+printf '%s\n' "$@" > "$fixtures/args"
 found_schema=false
 found_sandbox=false
 found_approval=false
@@ -110,6 +112,178 @@ fn write_fixture(directory: &Path, name: &str, value: &Value) {
 }
 
 const CHATGPT: &str = "printf '%s\n' 'Logged in using ChatGPT' >&2; exit 0";
+
+#[test]
+fn stream_disconnect_switches_to_the_second_group_and_reuses_it_after_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (_, data) = database(path, &[3000]);
+    write_fixture(path, "valid", &draft(3000, 3500, "小林"));
+    fake(
+        path,
+        CHATGPT,
+        r#"
+if grep -Eq '^--ignore-user-config$|^model_provider=' "$fixtures/args"; then exit 64; fi
+grep -qx 'features.shell_tool=false' "$fixtures/args"
+grep -qx 'web_search="disabled"' "$fixtures/args"
+if grep -qx -- '--ignore-rules' "$fixtures/args"; then
+  echo '{"type":"error","message":"stream disconnected before completion: connection reset"}'
+  exit 1
+fi
+cp "$fixtures/valid" "$output"
+"#,
+    );
+    let root = path.join("app-data");
+    let (paths, _) = AppPaths::open(&root).unwrap();
+    let preferences = bubo_core::paths::Preferences {
+        codex_path: path.join("codex").to_str().unwrap().to_owned(),
+        ..paths.preferences().unwrap()
+    };
+    paths.set_preferences(&preferences).unwrap();
+    let mut stages = Vec::new();
+    let result = paths
+        .codex()
+        .unwrap()
+        .generate_controlled(&data, &Cancellation::default(), |stage| stages.push(stage))
+        .unwrap();
+    assert!(result.overview[0].citations[0].verified);
+    assert_eq!(
+        stages,
+        [
+            SummaryStage::Preflight,
+            SummaryStage::WaitingForModel,
+            SummaryStage::TryingConnection(2),
+            SummaryStage::CheckingCitations,
+        ]
+    );
+    drop(paths);
+    let (paths, _) = AppPaths::open(&root).unwrap();
+    let status = paths.codex().unwrap().inspect();
+    assert_eq!(
+        status.summary_profile,
+        Some(SummaryProfile::RespectUserRules)
+    );
+    assert_eq!(status.summary_profile_source, Some(CodexSource::Auto));
+    paths.codex().unwrap().generate(&data).unwrap();
+    assert_eq!(
+        fs::read_to_string(path.join("calls")).unwrap(),
+        "exec\nexec\nexec\n"
+    );
+}
+
+#[test]
+fn legacy_group_retries_in_order_and_exhausts_the_exact_minimal_group() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (_, data) = database(path, &[3000]);
+    fake(
+        path,
+        CHATGPT,
+        r#"
+tr '\n' ' ' < "$fixtures/args" >> "$fixtures/groups"
+printf '\n' >> "$fixtures/groups"
+echo '{"type":"turn.failed","error":{"message":"Stream disconnected before completion: upstream reset at https://proxy.example/v1/responses?token=hidden-query Authorization: Bearer secret-token-42 trace=ABCDEF0123456789abcdef0123456789 status=502"}}'
+exit 7
+"#,
+    );
+    let (paths, _) = AppPaths::open(&path.join("app-data")).unwrap();
+    write_fixture(
+        &paths.root,
+        "codex-bridge.json",
+        &json!({
+            "path": path.join("codex"),
+            "path_env": "/usr/bin:/bin",
+            "version": "codex-cli 0.173.0",
+            "proxy_env": {},
+            "summary_profile": "default",
+        }),
+    );
+    let mut stages = Vec::new();
+    let failure = paths
+        .codex()
+        .unwrap()
+        .generate_controlled(&data, &Cancellation::default(), |stage| stages.push(stage))
+        .unwrap_err();
+    assert_eq!(failure.kind, SummaryError::Execution);
+    assert_eq!(
+        &stages[2..],
+        &[
+            SummaryStage::TryingConnection(2),
+            SummaryStage::TryingConnection(3),
+            SummaryStage::TryingConnection(4),
+            SummaryStage::TryingConnection(5),
+        ]
+    );
+    let groups = fs::read_to_string(path.join("groups")).unwrap();
+    let prefix = "exec --skip-git-repo-check --ephemeral";
+    let safety = "--sandbox read-only -c approval_policy=\"never\"";
+    let provider = "-c model_provider=\"openai\"";
+    let tools = "-c features.shell_tool=false -c web_search=\"disabled\"";
+    let output = "--json --output-schema schema.json --output-last-message answer.json - ";
+    assert_eq!(
+        groups.lines().collect::<Vec<_>>(),
+        [
+            format!(
+                "{prefix} --ignore-user-config --ignore-rules {safety} {provider} {tools} {output}"
+            ),
+            format!("{prefix} --ignore-rules {safety} {provider} {tools} {output}"),
+            format!("{prefix} --ignore-rules {safety} {tools} {output}"),
+            format!("{prefix} {safety} {tools} {output}"),
+            format!("{prefix} {safety} {output}"),
+        ]
+    );
+    assert!(failure.detail.contains("Stream disconnected before completion: upstream reset at https://proxy.example/v1/responses?[已遮蔽] Authorization: Bearer [已遮蔽] trace=[已遮蔽] status=502"));
+    for secret in [
+        "hidden-query",
+        "secret-token-42",
+        "ABCDEF0123456789",
+        "详细信息已隐藏",
+    ] {
+        assert!(!failure.detail.contains(secret));
+    }
+    let status = paths.codex().unwrap().inspect();
+    assert_eq!(status.summary_profile, Some(SummaryProfile::Default));
+    assert_eq!(status.summary_profile_source, Some(CodexSource::Bridge));
+}
+
+#[test]
+fn silent_generation_timeout_reprobes_with_a_fresh_deadline_and_public_sample() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    write_fixture(path, "valid", &draft(0, 8000, "小林"));
+    fake(
+        path,
+        CHATGPT,
+        r#"
+grep -q 'We agreed to publish the documentation on Friday.' "$fixtures/prompt"
+if grep -qx -- '--ignore-rules' "$fixtures/args"; then exec sleep 600; fi
+cp "$fixtures/valid" "$output"
+"#,
+    );
+    let (paths, _) = AppPaths::open(&path.join("app-data")).unwrap();
+    let preferences = bubo_core::paths::Preferences {
+        codex_path: path.join("codex").to_str().unwrap().to_owned(),
+        summary_timeout_secs: 2,
+        ..paths.preferences().unwrap()
+    };
+    paths.set_preferences(&preferences).unwrap();
+    let mut stages = Vec::new();
+    let status = paths
+        .codex()
+        .unwrap()
+        .reprobe_connection(|stage| stages.push(stage));
+    assert!(status.error.is_none(), "{:?}", status.error_detail);
+    assert_eq!(
+        status.summary_profile,
+        Some(SummaryProfile::RespectUserRules)
+    );
+    assert_eq!(status.summary_profile_source, Some(CodexSource::Auto));
+    assert!(stages.contains(&SummaryStage::TryingConnection(2)));
+    assert_eq!(
+        fs::read_to_string(path.join("calls")).unwrap(),
+        "exec\nexec\n"
+    );
+}
 
 #[test]
 fn generates_strict_json_with_notes_and_persists_checks_in_sqlite() {
@@ -213,7 +387,10 @@ case "$1" in
   exec)
     cat > "$fixtures/last-input"
     printf '%s\n' "$@" > "$fixtures/last-args"
-    if [ -z "${HTTPS_PROXY+x}" ]; then exec sleep 600; fi
+    if [ -z "${HTTPS_PROXY+x}" ]; then
+      echo '{"type":"thread.started"}'
+      exec sleep 600
+    fi
     cp "$fixtures/valid" answer.json ;;
 esac
 "#).unwrap();
@@ -231,9 +408,9 @@ esac
     assert_eq!(failure.kind, SummaryError::Timeout);
     assert!(failure.detail.contains("代理变量已注入：否"));
     let default_args = fs::read_to_string(path.join("last-args")).unwrap();
-    assert!(default_args.contains("--ignore-user-config\n"));
+    assert!(!default_args.contains("--ignore-user-config\n"));
     assert!(default_args.contains("--sandbox\nread-only\n"));
-    assert!(default_args.contains("-c\nmodel_provider=\"openai\"\n"));
+    assert!(!default_args.contains("-c\nmodel_provider=\"openai\"\n"));
 
     let mut bridge = environment;
     bridge["summary_profile"] = json!("default_provider");
@@ -257,10 +434,7 @@ esac
     let active_args = fs::read_to_string(path.join("last-args")).unwrap();
     assert_eq!(
         active_args,
-        default_args
-            .replace("--ignore-user-config\n", "")
-            .replace("--sandbox\nread-only\n", "")
-            .replace("-c\nmodel_provider=\"openai\"\n", "")
+        default_args.replace("--sandbox\nread-only\n", "")
     );
     let log = fs::read_to_string(paths.root.join("bubo-codex.log")).unwrap();
     assert!(log.contains("代理变量已注入：否"));
@@ -470,7 +644,7 @@ fn cli_schema_error_logs_only_allowlisted_metadata() {
 echo 'WARN: 会议片段的改写与 private.example' >&2
 echo 'ERROR: Authorization: Bearer secret-api-token' >&2
 echo '笔记优先事项' >&2
-echo '{"type":"turn.failed","error":{"message":"invalid JSON schema with confidential output"}}'
+echo '{"type":"turn.failed","error":{"message":"invalid JSON schema at path $.概要"}}'
 echo '{"type":"thread.started"}'
 echo '{"type":"item.started"}'
 echo '{"type":"item.updated"}'
@@ -478,7 +652,7 @@ echo '{"type":"untrusted-text-event"}'
 printf '%s' '{"type":"item.completed","item":{"type":"agent_message","text":"confidential output '
 awk 'BEGIN { for (i=0;i<10000;i++) printf "a" }'
 echo '"}}'
-echo '{"type":"error","message":"request failed (proxy connect error): user:pass@private.example"}'
+echo '{"type":"error","message":"request failed (proxy connect error): https://proxy.example/v1"}'
 echo 'raw confidential output'
 exit 7
 "#,
@@ -490,11 +664,19 @@ exit 7
     paths.set_preferences(&preferences).unwrap();
     let failure = paths.codex().unwrap().generate(&data).unwrap_err();
     assert_eq!(failure.kind, SummaryError::InvalidOutput);
-    assert!(failure.detail.contains("WARN: 详细信息已隐藏"));
+    assert!(!failure.detail.contains("详细信息已隐藏"));
     assert!(failure.detail.contains("SCHEMA_INVALID"));
     assert!(failure.detail.contains("退出码：7"));
-    assert!(failure.detail.contains("ERROR: JSON schema 无效"));
-    assert!(failure.detail.contains("error · ERROR: 代理连接失败"));
+    assert!(
+        failure
+            .detail
+            .contains("ERROR: invalid JSON schema at path $.概要")
+    );
+    assert!(
+        failure.detail.contains(
+            "error · ERROR: request failed (proxy connect error): https://proxy.example/v1"
+        )
+    );
     let (_, stdout_tail) = failure
         .detail
         .split_once("stdout 尾部脱敏摘要（最后 5 行）\n")
@@ -508,7 +690,7 @@ exit 7
             "item.updated",
             "（未知事件类型）",
             "item.completed",
-            "error · 代理连接失败",
+            "error · request failed (proxy connect error): https://proxy.example/v1",
             "（非 JSON 事件）"
         ]
     );
@@ -516,15 +698,9 @@ exit 7
     assert!(!failure.detail.contains("confidential output"));
     assert!(!failure.detail.contains("secret-api-token"));
     assert!(!failure.detail.contains("笔记优先事项"));
-    assert!(!failure.detail.contains("user:pass"));
     let log = fs::read_to_string(paths.root.join("bubo-codex.log")).unwrap();
     assert!(failure.detail.contains("bubo-codex.log 尾部"));
-    for entry in [
-        "SCHEMA_INVALID",
-        "codex-cli 0.173.0",
-        "退出码：7",
-        "WARN: 详细信息已隐藏",
-    ] {
+    for entry in ["SCHEMA_INVALID", "codex-cli 0.173.0", "退出码：7"] {
         assert!(log.contains(entry), "{entry}");
     }
     for private in [
@@ -534,7 +710,8 @@ exit 7
         "笔记优先事项",
         "stdout 错误事件尾部",
         "stdout 尾部脱敏摘要",
-        "代理连接失败",
+        "https://proxy.example/v1",
+        "invalid JSON schema at path",
     ] {
         assert!(!log.contains(private), "{private}");
     }

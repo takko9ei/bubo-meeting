@@ -48,6 +48,7 @@ fn main() {
             commands::set_asr_model,
             commands::set_preferences,
             commands::codex_status,
+            commands::reprobe_codex,
             commands::generate_summary,
             commands::cancel_summary,
             commands::export_meeting,

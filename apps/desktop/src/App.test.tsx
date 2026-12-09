@@ -312,6 +312,8 @@ describe('Bubo Meeting', () => {
     expect(screen.getByText(/已用时 00:00:00/)).toBeTruthy()
     act(() => report('waiting_for_model'))
     expect(screen.getByText('等待模型')).toBeTruthy()
+    act(() => report({ trying_connection: 2 }))
+    expect(screen.getByText('正在尝试备用连接方式（第 2 组）')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /另一场会议/ }))
     await screen.findByRole('heading', { name: '另一场会议' })
     act(() => report('checking_citations'))
@@ -334,7 +336,7 @@ describe('Bubo Meeting', () => {
       if (command === 'list_inputs') return []
       if (command === 'codex_status') {
         return saved.codex_path
-          ? { path: saved.codex_path, version: 'codex-cli 0.173.0', source: 'manual', summary_profile: 'user_config', error_code: null, error: null }
+          ? { path: saved.codex_path, version: 'codex-cli 0.173.0', source: 'manual', summary_profile: 'user_config', summary_profile_source: 'bridge', error_code: null, error: null }
           : { path: null, version: null, source: null, summary_profile: null, error_code: 'CODEX_UNAVAILABLE', error: '找不到 Codex CLI，请安装后重试' }
       }
       if (command === 'set_preferences') {
@@ -347,9 +349,9 @@ describe('Bubo Meeting', () => {
     expect(await screen.findByText('未找到 Codex')).toBeTruthy()
     expect(screen.getByText('纪要参数组 默认参数 · 应用默认')).toBeTruthy()
     expect((screen.getByLabelText('术语表') as HTMLTextAreaElement).value).toBe('SSQ\nROS')
-    expect((screen.getByLabelText('纪要生成总超时（秒）') as HTMLInputElement).value).toBe('300')
+    expect((screen.getByLabelText('每组纪要生成超时（秒）') as HTMLInputElement).value).toBe('300')
     fireEvent.change(screen.getByLabelText('Codex CLI 路径'), { target: { value: '/opt/test/bin/codex' } })
-    fireEvent.change(screen.getByLabelText('纪要生成总超时（秒）'), { target: { value: '90' } })
+    fireEvent.change(screen.getByLabelText('每组纪要生成超时（秒）'), { target: { value: '90' } })
     fireEvent.change(screen.getByLabelText('术语表'), { target: { value: ' HRV \n\nSRT' } })
     fireEvent.click(screen.getByLabelText(/中文 Whisper 标点提示/))
     fireEvent.click(screen.getByLabelText('转录后自动补全中文标点'))
@@ -363,6 +365,35 @@ describe('Bubo Meeting', () => {
       codex_path: '/opt/test/bin/codex', summary_timeout_secs: 90,
       chinese_prompt: false, restore_punctuation: false, glossary: ['HRV', 'SRT'],
     })
+  })
+
+  it('reprobes the Codex connection and shows its progress and discovered group', async () => {
+    const status = { path: '/opt/test/bin/codex', version: 'codex-cli 0.173.0', source: 'auto',
+      summary_profile: null, summary_profile_source: null, error_code: null, error: null }
+    let report: (stage: SummaryStage) => void
+    let finish: () => void
+    const fallback = vi.mocked(invoke).getMockImplementation()!
+    vi.mocked(invoke).mockImplementation((command, args) => {
+      if (command === 'codex_status') return Promise.resolve(status)
+      if (command === 'reprobe_codex') {
+        report = (args as { progress: { onmessage: (stage: SummaryStage) => void } }).progress.onmessage
+        return new Promise(resolve => {
+          finish = () => resolve({ ...status, summary_profile: 'respect_user_rules', summary_profile_source: 'auto' })
+        })
+      }
+      return fallback(command, args)
+    })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '设置' }))
+    await screen.findByText('已连接')
+    const button = screen.getByRole('button', { name: '重新探测连接方式' }) as HTMLButtonElement
+    fireEvent.click(button)
+    expect(button.disabled).toBe(true)
+    act(() => report({ trying_connection: 2 }))
+    expect(screen.getByText('正在尝试备用连接方式（第 2 组）')).toBeTruthy()
+    act(() => finish())
+    expect(await screen.findByText('纪要参数组 允许用户规则 · 自动探测')).toBeTruthy()
+    expect(button.disabled).toBe(false)
   })
 
   it('shows live levels and marks from digits or clicks while leaving text input editable', async () => {

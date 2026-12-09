@@ -36,6 +36,7 @@ pub struct Activity {
     processing: Option<Processing>,
     importing: Option<MeetingId>,
     summarizing: Option<Summarizing>,
+    probing_codex: bool,
 }
 
 struct Summarizing {
@@ -312,6 +313,29 @@ pub async fn codex_status(app: AppHandle) -> Result<CodexStatus> {
     .map_err(display)?
 }
 
+#[tauri::command]
+pub async fn reprobe_codex(app: AppHandle, progress: Channel<SummaryStage>) -> Result<CodexStatus> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let codex = {
+            let mut activity = state.activity()?;
+            if activity.summarizing.is_some() || activity.probing_codex {
+                return Err("Codex 正在运行，请稍后重新探测".into());
+            }
+            let codex = state.paths.codex().map_err(display)?;
+            activity.probing_codex = true;
+            codex
+        };
+        let status = codex.reprobe_connection(|stage| {
+            let _ = progress.send(stage);
+        });
+        state.activity()?.probing_codex = false;
+        Ok(status)
+    })
+    .await
+    .map_err(display)?
+}
+
 fn probe_codex(app: AppHandle) {
     tauri::async_runtime::spawn_blocking(move || {
         if let Ok(codex) = app.state::<Desktop>().paths.codex() {
@@ -368,6 +392,9 @@ pub async fn generate_summary(
             activity.require_meeting_idle(meeting)?;
             if activity.summarizing.is_some() {
                 return Err("另一份纪要正在生成，请稍后重试".into());
+            }
+            if activity.probing_codex {
+                return Err("正在探测 Codex 连接方式，请稍后生成纪要".into());
             }
             if !state.summary_enabled()? {
                 return Err("纪要功能已关闭".into());
