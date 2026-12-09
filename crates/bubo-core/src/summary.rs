@@ -3,6 +3,7 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::Path,
+    time::Instant,
 };
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -10,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::{
     export,
     model::{ActionItem, Citation, Summary, SummaryItem},
+    pipeline::Cancellation,
     store::MeetingData,
 };
 
@@ -22,12 +24,30 @@ const TOLERANCE_MS: u64 = 2_000;
 
 pub use crate::codex::{Codex, CodexSource, CodexStatus, SummaryError, SummaryFailure};
 
-use crate::codex::{Environment, Invocation};
+use crate::codex::{Environment, Invocation, RunControl};
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryStage {
+    Preflight,
+    WaitingForModel,
+    CheckingCitations,
+}
 
 impl Codex {
     pub fn generate(&self, data: &MeetingData) -> Result<Summary, SummaryFailure> {
+        self.generate_controlled(data, &Cancellation::default(), |_| {})
+    }
+
+    pub fn generate_controlled(
+        &self,
+        data: &MeetingData,
+        cancel: &Cancellation,
+        report: impl FnMut(SummaryStage),
+    ) -> Result<Summary, SummaryFailure> {
         let mut status = CodexStatus::default();
-        self.generate_with_status(data, &mut status)
+        let control = RunControl::new(self.timeout, cancel);
+        self.generate_with_status(data, &mut status, &control, report)
             .map_err(|mut error| {
                 if let Some(tail) =
                     self.log_failure(error.kind, status.version.as_deref(), &error.detail)
@@ -43,21 +63,49 @@ impl Codex {
         &self,
         data: &MeetingData,
         status: &mut CodexStatus,
+        control: &RunControl<'_>,
+        mut report: impl FnMut(SummaryStage),
     ) -> Result<Summary, SummaryFailure> {
         if data.words.is_empty() {
             return Err(SummaryError::NoTranscript.into());
         }
-        let executable = self.preflight(status, false)?;
+        report(SummaryStage::Preflight);
+        let start = Instant::now();
+        let executable = self.preflight(status, false, control);
+        self.log_elapsed("预检", start, status.version.as_deref(), &executable);
+        let executable = executable?;
+
+        report(SummaryStage::WaitingForModel);
+        let start = Instant::now();
+        let drafts = self.generate_drafts(data, &executable, control);
+        self.log_elapsed("生成", start, status.version.as_deref(), &drafts);
+        let (draft, sources) = drafts?;
+
+        report(SummaryStage::CheckingCitations);
+        let start = Instant::now();
+        let checked = draft.checked(data, &sources, control);
+        self.log_elapsed("校验引用", start, status.version.as_deref(), &checked);
+        checked
+    }
+
+    fn generate_drafts(
+        &self,
+        data: &MeetingData,
+        executable: &Environment,
+        control: &RunControl<'_>,
+    ) -> Result<(Draft, HashSet<Reference>), SummaryFailure> {
+        control.check()?;
         let directory = tempfile::tempdir()?;
         let path = directory.path();
         fs::write(path.join("schema.json"), SCHEMA)?;
         let mut parts = Vec::new();
         let mut source_references = HashSet::new();
-        for chunk in chunks(data)? {
+        for chunk in chunks(data, control)? {
             let draft = self.request(
-                &executable,
+                executable,
                 path,
                 &format!("整理这一批会议资料（每行一个 JSON 记录）：\n{chunk}"),
+                control,
             )?;
             source_references.extend(draft.references());
             parts.push(draft);
@@ -72,16 +120,17 @@ impl Codex {
                 };
                 let input =
                     serde_json::to_string(&[first, second]).map_err(|_| SummaryError::Execution)?;
-                merged.push(self.request(&executable, path, &format!(
+                merged.push(self.request(executable, path, &format!(
                     "合并以下连续资料的分段纪要，归并跨段议题和重复条目，保留不同观点、结论、待办和未决问题。必须原样复制所属条目的时间戳及观点发言人。不要新增引用。\n{input}"
-                ))?);
+                ), control)?);
             }
             parts = merged;
         }
-        Ok(parts
-            .pop()
-            .expect("non-empty transcript")
-            .checked(data, &source_references))
+        control.check()?;
+        Ok((
+            parts.pop().expect("non-empty transcript"),
+            source_references,
+        ))
     }
 
     fn request(
@@ -89,11 +138,13 @@ impl Codex {
         executable: &Environment,
         path: &Path,
         task: &str,
+        control: &RunControl<'_>,
     ) -> Result<Draft, SummaryFailure> {
         let output = path.join("answer.json");
         let input = path.join("input.txt");
         let mut last_failure = SummaryFailure::from(SummaryError::InvalidOutput);
         for attempt in 0..2 {
+            control.check()?;
             match fs::remove_file(&output) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
                 _ => {}
@@ -106,32 +157,36 @@ impl Codex {
             let prompt = format!("{PROMPT}{correction}\n{task}");
             fs::write(&input, &prompt)?;
             let mut command = executable.command(path);
-            command
-                .args([
-                    "exec",
-                    "--skip-git-repo-check",
-                    "--ephemeral",
-                    "--ignore-user-config",
-                    "--ignore-rules",
-                    "--sandbox",
-                    "read-only",
-                    "-c",
-                    "approval_policy=\"never\"",
-                    "-c",
-                    "model_provider=\"openai\"",
-                    "-c",
-                    "features.shell_tool=false",
-                    "-c",
-                    "web_search=\"disabled\"",
-                    "--json",
-                    "--output-schema",
-                    "schema.json",
-                    "--output-last-message",
-                    "answer.json",
-                    "-",
-                ])
-                .stdin(File::open(&input)?);
-            let response = Invocation::run(&mut command, "生成纪要", self.timeout)?;
+            command.args([
+                "exec",
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--sandbox",
+                "read-only",
+                "-c",
+                "approval_policy=\"never\"",
+                "-c",
+                "model_provider=\"openai\"",
+                "-c",
+                "features.shell_tool=false",
+                "-c",
+                "web_search=\"disabled\"",
+                "--json",
+                "--output-schema",
+                "schema.json",
+                "--output-last-message",
+                "answer.json",
+                "-",
+            ]);
+            let response = Invocation::run(
+                &mut command,
+                Some(File::open(&input)?),
+                "生成纪要",
+                self.timeout,
+                control,
+            )?;
             if !response.status.success() {
                 return Err(response.failure(response.classify(), ""));
             }
@@ -170,7 +225,7 @@ impl Codex {
     }
 }
 
-fn chunks(data: &MeetingData) -> Result<Vec<String>, SummaryError> {
+fn chunks(data: &MeetingData, control: &RunControl<'_>) -> Result<Vec<String>, SummaryError> {
     #[derive(Serialize)]
     struct Row<'a> {
         #[serde(rename = "来源")]
@@ -190,6 +245,7 @@ fn chunks(data: &MeetingData) -> Result<Vec<String>, SummaryError> {
         .words
         .chunk_by(|left, right| left.start_ms / 12_000 == right.start_ms / 12_000)
     {
+        control.check()?;
         for segment in export::transcript_words(data, words) {
             rows.push((
                 segment.start_ms,
@@ -226,6 +282,7 @@ fn chunks(data: &MeetingData) -> Result<Vec<String>, SummaryError> {
             .skip(1)
             .map(|(index, _)| index);
         for end in ends.chain(std::iter::once(row.text.len())) {
+            control.check()?;
             let encoded = serde_json::to_string(&Row {
                 text: &row.text[offset..end],
                 ..row
@@ -341,11 +398,18 @@ impl Draft {
             }))
     }
 
-    fn checked(self, data: &MeetingData, sources: &HashSet<Reference>) -> Summary {
+    fn checked(
+        self,
+        data: &MeetingData,
+        sources: &HashSet<Reference>,
+        control: &RunControl<'_>,
+    ) -> Result<Summary, SummaryFailure> {
+        control.check()?;
         let item = |text, spans: Vec<Span>, speaker: Option<String>| {
             let citations = spans
                 .into_iter()
                 .map(|span| {
+                    control.check()?;
                     let mut citation = Citation {
                         start_ms: span.start,
                         end_ms: span.end,
@@ -358,41 +422,45 @@ impl Draft {
                     if citation.verified {
                         check_citation(data, &mut citation, speaker.as_deref());
                     }
-                    citation
+                    Ok(citation)
                 })
-                .collect();
-            SummaryItem {
+                .collect::<Result<_, SummaryError>>()?;
+            Ok::<_, SummaryError>(SummaryItem {
                 text,
                 citations,
                 speaker,
-            }
+            })
         };
         let entries = |entries: Vec<Entry>| {
             entries
                 .into_iter()
                 .map(|entry| item(entry.text, entry.spans, None))
-                .collect()
+                .collect::<Result<Vec<_>, _>>()
         };
-        Summary {
-            overview: vec![item(self.overview.text, self.overview.spans, None)],
-            topics: entries(self.topics),
-            conclusions: entries(self.conclusions),
-            open_questions: entries(self.open_questions),
+        let summary = Summary {
+            overview: vec![item(self.overview.text, self.overview.spans, None)?],
+            topics: entries(self.topics)?,
+            conclusions: entries(self.conclusions)?,
+            open_questions: entries(self.open_questions)?,
             viewpoints: self
                 .viewpoints
                 .into_iter()
                 .map(|entry| item(entry.text, entry.spans, Some(entry.speaker)))
-                .collect(),
+                .collect::<Result<_, _>>()?,
             actions: self
                 .actions
                 .into_iter()
-                .map(|entry| ActionItem {
-                    item: item(entry.text, entry.spans, None),
-                    owner: entry.owner,
-                    due: entry.due,
+                .map(|entry| {
+                    Ok::<_, SummaryError>(ActionItem {
+                        item: item(entry.text, entry.spans, None)?,
+                        owner: entry.owner,
+                        due: entry.due,
+                    })
                 })
-                .collect(),
-        }
+                .collect::<Result<_, _>>()?,
+        };
+        control.check()?;
+        Ok(summary)
     }
 }
 
@@ -487,28 +555,44 @@ pub fn refresh_citations(data: &MeetingData, summary: &mut Summary) {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    use std::{os::unix::fs::PermissionsExt, process::Command, thread, time::Duration};
 
     use super::*;
     use crate::{model::Word, store::Store};
 
-    #[test]
-    fn timed_out_fake_codex_preserves_exit_and_safe_warning() {
-        let dir = tempfile::tempdir().unwrap();
-        let executable = dir.path().join("codex");
+    fn hanging_codex(dir: &Path, stage: &str) -> Codex {
+        let executable = dir.join("codex");
         fs::write(
             &executable,
-            r#"#!/bin/sh
+            format!(
+                r#"#!/bin/sh
+set -eu
+if [ "$1" = exec ]; then
+  echo 'WARN: connection refused at private.example' >&2
+  cat >&2
+elif read -r unexpected; then
+  exit 70
+fi
+if [ "$1" = "{stage}" ]; then
+  sleep 600 &
+  echo "$$ $!" > "$0.pids"
+  wait
+fi
 case "$1" in
   --version) echo 'codex-cli 0.173.0' ;;
   login) echo 'Logged in using ChatGPT' >&2 ;;
-  exec) echo 'WARN: connection refused at private.example' >&2; cat >&2; sleep 30 ;;
+  exec) exit 71 ;;
 esac
-"#,
+"#
+            ),
         )
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut store = Store::open(":memory:", dir.path()).unwrap();
+        Codex::new(executable)
+    }
+
+    fn data(dir: &Path) -> MeetingData {
+        let mut store = Store::open(":memory:", dir).unwrap();
         let meeting = store.create_meeting("test", 0).unwrap();
         store
             .replace_transcript(
@@ -516,11 +600,41 @@ esac
                 vec![Word::new("不应进入日志的会议内容", 0, 100)],
             )
             .unwrap();
-        let mut codex = Codex::new(executable);
-        codex.timeout = Duration::from_millis(400);
-        let error = codex
-            .generate(&store.meeting_data(meeting.id).unwrap())
-            .unwrap_err();
+        store.meeting_data(meeting.id).unwrap()
+    }
+
+    fn assert_group_stopped(dir: &Path) {
+        let pids = fs::read_to_string(dir.join("codex.pids")).unwrap();
+        assert_eq!(pids.split_whitespace().count(), 2);
+        let running = |pid: &str| {
+            let output = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .unwrap();
+            let state = String::from_utf8(output.stdout).unwrap();
+            let state = state.trim();
+            // A killed grandchild may briefly be a zombie until the OS reaps it.
+            !state.is_empty() && !state.starts_with('Z')
+        };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while pids.split_whitespace().any(running) {
+            assert!(
+                Instant::now() < deadline,
+                "process group still running: {pids}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn timed_out_fake_codex_preserves_exit_and_safe_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut codex = hanging_codex(dir.path(), "exec");
+        codex.timeout = Duration::from_secs(1);
+        let start = Instant::now();
+        let error = codex.generate(&data(dir.path())).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_group_stopped(dir.path());
         assert_eq!(error.kind, SummaryError::Timeout);
         assert!(error.to_string().contains("响应超时"));
         assert!(error.detail.contains("WARN: 连接被拒绝"));
@@ -528,5 +642,58 @@ esac
         assert!(error.detail.contains("TIMEOUT"));
         assert!(error.detail.contains("退出码："));
         assert!(!error.detail.contains("不应进入日志的会议内容"));
+    }
+
+    fn assert_preflight_timeout(target: &str, stage: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = hanging_codex(dir.path(), target).with_storage(dir.path().to_owned());
+        let start = Instant::now();
+        let status = codex.inspect();
+        assert!((Duration::from_secs(10)..Duration::from_secs(13)).contains(&start.elapsed()));
+        assert_eq!(status.error_code, Some("TIMEOUT"));
+        let log = fs::read_to_string(dir.path().join("bubo-codex.log")).unwrap();
+        assert!(log.contains(stage));
+        assert!(log.contains("耗时："));
+        assert_group_stopped(dir.path());
+    }
+
+    #[test]
+    fn version_probe_times_out_and_kills_the_group() {
+        assert_preflight_timeout("--version", "检查版本");
+    }
+
+    #[test]
+    fn login_probe_times_out_and_kills_the_group() {
+        assert_preflight_timeout("login", "检查登录状态");
+    }
+
+    #[test]
+    fn cancelling_a_running_summary_kills_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = hanging_codex(dir.path(), "exec");
+        let cancel = Cancellation::default();
+        let data = data(dir.path());
+        let pid_file = dir.path().join("codex.pids");
+        thread::scope(|scope| {
+            let generated = scope.spawn(|| codex.generate_controlled(&data, &cancel, |_| {}));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !fs::read_to_string(&pid_file)
+                .is_ok_and(|text| text.split_whitespace().count() == 2)
+            {
+                if Instant::now() >= deadline {
+                    cancel.cancel();
+                    panic!("fake Codex did not enter exec");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let start = Instant::now();
+            cancel.cancel();
+            assert_eq!(
+                generated.join().unwrap().unwrap_err().kind,
+                SummaryError::Cancelled
+            );
+            assert!(start.elapsed() < Duration::from_secs(1));
+        });
+        assert_group_stopped(dir.path());
     }
 }

@@ -1,5 +1,18 @@
-import { useRef, useState, type ReactNode } from 'react'
-import { timestamp, type MeetingView, type SummaryItem } from './api'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { timestamp, type MeetingView, type SummaryItem, type SummaryStage } from './api'
+
+const stageLabels: Record<SummaryStage, string> = {
+  preflight: '预检中', waiting_for_model: '等待模型', checking_citations: '校验引用',
+}
+
+function Elapsed({ started }: { started: number }) {
+  const [elapsed, setElapsed] = useState(() => performance.now() - started)
+  useEffect(() => {
+    const timer = window.setInterval(() => setElapsed(performance.now() - started), 250)
+    return () => window.clearInterval(timer)
+  }, [started])
+  return <span> · 已用时 {timestamp(elapsed)}</span>
+}
 
 function citationTime(ms: number) {
   const absolute = Math.abs(ms)
@@ -29,48 +42,52 @@ function SummarySection({ title, items }: { title: string; items: SummaryItem[] 
   </>
 }
 
-export function MeetingSummary({ view, enabled, pending, blocked, onGenerate, onToggle }: {
+export function MeetingSummary({ view, enabled, pending, blocked, job, onGenerate, onCancel, onToggle }: {
   view: MeetingView
   enabled: boolean
   pending: boolean
+  job: { started: number; stage: SummaryStage | null; cancelling: boolean } | null
   onGenerate: () => Promise<boolean>
+  onCancel: () => void
   blocked: boolean
   onToggle: (enabled: boolean) => Promise<boolean>
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
-  const [generating, setGenerating] = useState(false)
   const { summary, summary_error: error, summary_error_detail: detail } = view
 
-  async function generate() {
+  function generate() {
     dialog.current?.close()
-    setGenerating(true)
-    try { await onGenerate() } finally { setGenerating(false) }
+    void onGenerate()
   }
 
   return <section className="summary" aria-labelledby="summary-title">
     <h2 id="summary-title">纪要</h2>
     <label className="checkbox"><input type="checkbox" checked={enabled} disabled={pending}
       onChange={event => void onToggle(event.target.checked)} />启用 Codex 纪要</label>
-    <p className={error && enabled ? 'job-error' : 'muted'} role="status">
-      {!enabled ? '纪要功能已关闭' : generating ? '正在检查 Codex 并生成纪要…' :
-        error ? `待生成 · ${error}` : summary ? '已生成' :
-          view.segments.length ? '待生成' : '待生成 · 请先生成转录稿'}
+    <p className={error && enabled && !job ? 'job-error' : 'muted'}>
+      <span role="status">
+        {!enabled ? '纪要功能已关闭' : job ? job.cancelling ? '正在取消生成…' : stageLabels[job.stage ?? 'preflight'] :
+          error ? `待生成 · ${error}` : summary ? '已生成' :
+            view.segments.length ? '待生成' : '待生成 · 请先生成转录稿'}
+      </span>
+      {job && <Elapsed started={job.started} />}
     </p>
-    {enabled && !generating && error && detail && <details className="summary-error-detail">
+    {enabled && !job && error && detail && <details className="summary-error-detail">
       <summary>查看错误详情</summary>
       <pre>{detail}</pre>
     </details>}
-    {enabled && <button type="button" disabled={pending || blocked || !view.segments.length}
+    {enabled && <button type="button" disabled={pending || blocked || job !== null || !view.segments.length}
       onClick={() => dialog.current?.showModal()}>
       {error ? '重试纪要' : summary ? '重新生成纪要' : '生成纪要'}
     </button>}
+    {job && <button type="button" disabled={job.stage === null || job.cancelling} onClick={onCancel}>取消生成</button>}
     <dialog ref={dialog} className="summary-dialog" aria-labelledby="summary-consent-title">
       <h3 id="summary-consent-title">确认生成纪要</h3>
       <p>转录文本（含发言人和时间戳）及已保存的手动笔记将通过 Codex 发送至云端推理。音频不出本机。</p>
       <div className="summary-dialog-actions">
         <button type="button" className="quiet" autoFocus onClick={() => dialog.current?.close()}>取消</button>
         <button type="button" className="primary" disabled={!enabled || pending || blocked}
-          onClick={() => void generate()}>确认并生成</button>
+          onClick={generate}>确认并生成</button>
       </div>
     </dialog>
     {summary && <div className="summary-content">

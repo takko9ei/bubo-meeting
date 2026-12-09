@@ -1,12 +1,14 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 use serde::{Deserialize, Serialize};
 
-use super::{Invocation, PROBE_TIMEOUT, SummaryError, SummaryFailure, version_line};
+use super::{
+    DISCOVERY_TIMEOUT, Invocation, RunControl, SummaryError, SummaryFailure, version_line,
+};
 
 pub(crate) const BRIDGE_FILE: &str = "codex-bridge.json";
 pub(crate) const CACHE_FILE: &str = "codex-runtime.json";
@@ -58,6 +60,7 @@ pub(super) fn resolve(
     root: Option<&Path>,
     refresh: bool,
     directory: &Path,
+    control: &RunControl<'_>,
 ) -> Result<Resolved, SummaryFailure> {
     Discovery {
         shell: if cfg!(target_os = "macos") || Path::new("/bin/zsh").is_file() {
@@ -83,7 +86,7 @@ pub(super) fn resolve(
             .map(PathBuf::from)
             .into(),
     }
-    .resolve(configured, root, refresh, directory)
+    .resolve(configured, root, refresh, directory, control)
 }
 
 impl Discovery {
@@ -93,7 +96,9 @@ impl Discovery {
         root: Option<&Path>,
         refresh: bool,
         directory: &Path,
+        control: &RunControl<'_>,
     ) -> Result<Resolved, SummaryFailure> {
+        control.check()?;
         let manual = configured.map(|path| match (path.strip_prefix("~"), &self.home) {
             (Ok(relative), Some(home)) => home.join(relative),
             _ => path.to_owned(),
@@ -125,7 +130,8 @@ impl Discovery {
             return Ok(cached);
         }
 
-        let (shell_program, shell_path) = self.login_shell(directory);
+        let (shell_program, shell_path) = self.login_shell(directory, control);
+        control.check()?;
         let mut primary: Vec<_> = self
             .home
             .iter()
@@ -153,16 +159,18 @@ impl Discovery {
             }
         }
 
+        let installed = || {
+            shell_program
+                .or_else(|| find("codex", &primary))
+                .or_else(|| find("codex", &prefix_bins))
+                .or_else(|| npm_codex(directory, &bins, control))
+                .or_else(|| find("codex", &home_bins))
+                .or_else(|| find("codex", &self.ambient))
+                .or_else(|| find("codex", &self.system))
+        };
         let (program, source) = if let Some(manual) = manual {
             (manual, CodexSource::Manual)
-        } else if let Some(program) = shell_program
-            .or_else(|| find("codex", &primary))
-            .or_else(|| find("codex", &prefix_bins))
-            .or_else(|| npm_codex(directory, &bins))
-            .or_else(|| find("codex", &home_bins))
-            .or_else(|| find("codex", &self.ambient))
-            .or_else(|| find("codex", &self.system))
-        {
+        } else if let Some(program) = installed() {
             (program, CodexSource::Auto)
         } else if let Some(bridge) = bridge {
             return Ok(Resolved {
@@ -170,6 +178,7 @@ impl Discovery {
                 source: CodexSource::Bridge,
             });
         } else {
+            control.check()?;
             return Err(SummaryFailure::new(
                 SummaryError::Missing,
                 "退出码：未启动\n已检查登录 shell、常见安装位置、npm 全局目录和桥接配置。",
@@ -192,13 +201,23 @@ impl Discovery {
         })
     }
 
-    fn login_shell(&self, directory: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
+    fn login_shell(
+        &self,
+        directory: &Path,
+        control: &RunControl<'_>,
+    ) -> (Option<PathBuf>, Vec<PathBuf>) {
         let mut command = Command::new(&self.shell);
-        command.current_dir(directory).stdin(Stdio::null()).args([
+        command.current_dir(directory).args([
             "-lc",
             r#"printf '\n__BUBO_CODEX__=%s\n__BUBO_PATH__=%s\n' "$(command -v codex)" "$PATH""#,
         ]);
-        let Ok(output) = Invocation::run(&mut command, "检查登录 shell", PROBE_TIMEOUT) else {
+        let Ok(output) = Invocation::run(
+            &mut command,
+            None,
+            "检查登录 shell",
+            DISCOVERY_TIMEOUT,
+            control,
+        ) else {
             return (None, Vec::new());
         };
         let field = |marker| {
@@ -229,7 +248,6 @@ impl Environment {
         let mut command = Command::new(&self.path);
         command
             .current_dir(directory)
-            .stdin(Stdio::null())
             .env("PATH", &self.path_env)
             .env_remove("OPENAI_API_KEY")
             .env_remove("CODEX_API_KEY")
@@ -238,7 +256,7 @@ impl Environment {
     }
 }
 
-fn npm_codex(directory: &Path, bins: &[PathBuf]) -> Option<PathBuf> {
+fn npm_codex(directory: &Path, bins: &[PathBuf], control: &RunControl<'_>) -> Option<PathBuf> {
     let npm = Environment {
         path: find("npm", bins)?,
         path_env: join_path(bins).ok()?,
@@ -246,7 +264,14 @@ fn npm_codex(directory: &Path, bins: &[PathBuf]) -> Option<PathBuf> {
     };
     let mut command = npm.command(directory);
     command.args(["prefix", "--global"]);
-    let output = Invocation::run(&mut command, "检查 npm 全局目录", PROBE_TIMEOUT).ok()?;
+    let output = Invocation::run(
+        &mut command,
+        None,
+        "检查 npm 全局目录",
+        DISCOVERY_TIMEOUT,
+        control,
+    )
+    .ok()?;
     let candidate = Path::new(output.stdout.lines().last()?.trim()).join("bin/codex");
     (output.status.success() && is_executable(&candidate)).then_some(candidate)
 }
@@ -352,7 +377,9 @@ mod tests {
             ),
         );
 
-        let manual_result = probe.resolve(Some(&manual), None, true, root).unwrap();
+        let manual_result = probe
+            .resolve(Some(&manual), None, true, root, &RunControl::default())
+            .unwrap();
         assert_eq!(manual_result.source, CodexSource::Manual);
         assert_eq!(manual_result.environment.path, manual);
         assert!(
@@ -361,7 +388,13 @@ mod tests {
         );
         assert_eq!(
             probe
-                .resolve(Some(&root.join("missing")), None, true, root)
+                .resolve(
+                    Some(&root.join("missing")),
+                    None,
+                    true,
+                    root,
+                    &RunControl::default()
+                )
                 .unwrap_err()
                 .kind,
             SummaryError::Missing
@@ -370,13 +403,18 @@ mod tests {
         for expected in [
             login, local, opt, prefix, npm, npm_global, dot_codex, ambient,
         ] {
-            let resolved = probe.resolve(None, None, true, root).unwrap();
+            let resolved = probe
+                .resolve(None, None, true, root, &RunControl::default())
+                .unwrap();
             assert_eq!(resolved.source, CodexSource::Auto);
             assert_eq!(resolved.environment.path, expected);
             fs::remove_file(expected).unwrap();
         }
         assert_eq!(
-            probe.resolve(None, None, true, root).unwrap_err().kind,
+            probe
+                .resolve(None, None, true, root, &RunControl::default())
+                .unwrap_err()
+                .kind,
             SummaryError::Missing
         );
     }
@@ -399,14 +437,20 @@ mod tests {
             &probe.home.as_ref().unwrap().join(".local/bin/codex"),
             "exit 0",
         );
-        let auto = probe.resolve(None, Some(root), true, root).unwrap();
+        let auto = probe
+            .resolve(None, Some(root), true, root, &RunControl::default())
+            .unwrap();
         assert_eq!(auto.source, CodexSource::Auto);
         auto.save(root).unwrap();
 
-        let bridge_cached_or_auto = probe.resolve(None, Some(root), false, root).unwrap();
+        let bridge_cached_or_auto = probe
+            .resolve(None, Some(root), false, root, &RunControl::default())
+            .unwrap();
         assert_eq!(bridge_cached_or_auto.environment.path, auto_path);
         fs::remove_file(auto_path).unwrap();
-        let fallback = probe.resolve(None, Some(root), false, root).unwrap();
+        let fallback = probe
+            .resolve(None, Some(root), false, root, &RunControl::default())
+            .unwrap();
         assert_eq!(fallback.source, CodexSource::Bridge);
         assert_eq!(fallback.environment, bridge);
         fallback.save(root).unwrap();
@@ -418,7 +462,7 @@ mod tests {
         fs::write(&bridge_file, serde_json::to_vec(&changed).unwrap()).unwrap();
         assert_eq!(
             probe
-                .resolve(None, Some(root), false, root)
+                .resolve(None, Some(root), false, root, &RunControl::default())
                 .unwrap()
                 .environment,
             changed
@@ -427,7 +471,13 @@ mod tests {
         let manual = executable(&root.join("manual"), "exit 0");
         assert_eq!(
             probe
-                .resolve(Some(&manual), Some(root), false, root)
+                .resolve(
+                    Some(&manual),
+                    Some(root),
+                    false,
+                    root,
+                    &RunControl::default()
+                )
                 .unwrap()
                 .source,
             CodexSource::Manual
@@ -438,7 +488,7 @@ mod tests {
         );
         assert_eq!(
             probe
-                .resolve(None, Some(root), true, root)
+                .resolve(None, Some(root), true, root, &RunControl::default())
                 .unwrap()
                 .environment
                 .path,
@@ -465,11 +515,15 @@ mod tests {
                 cli.display(),
             ),
         );
-        let discovered = probe.resolve(None, Some(root), true, root).unwrap();
+        let discovered = probe
+            .resolve(None, Some(root), true, root, &RunControl::default())
+            .unwrap();
         discovered.save(root).unwrap();
         fs::remove_file(&probe.shell).unwrap();
 
-        let restored = probe.resolve(None, Some(root), false, root).unwrap();
+        let restored = probe
+            .resolve(None, Some(root), false, root, &RunControl::default())
+            .unwrap();
         assert_eq!(restored.environment, discovered.environment);
         let output = restored.environment.command(root).output().unwrap();
         assert!(output.status.success());

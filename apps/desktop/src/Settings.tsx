@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react'
 import { api, ASR_MODELS, type AsrModel, type CodexStatus, type Preferences } from './api'
 
 const codexSources = { auto: '自动探测', bridge: '桥接脚本', manual: '手动指定' }
-const codexStates: Record<string, string> = { CODEX_UNAVAILABLE: '未找到 Codex', NOT_LOGGED_IN: '未登录' }
+const codexStates: Record<string, string> = {
+  CODEX_UNAVAILABLE: '未找到 Codex', NOT_LOGGED_IN: '未登录', TIMEOUT: '检查超时',
+}
 
 export function Settings({ preferences, model, pending, onClose, onSave, onSetModel }: {
   preferences: Preferences
@@ -13,6 +15,7 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
   onSetModel: (model: AsrModel) => Promise<boolean>
 }) {
   const [path, setPath] = useState(preferences.codex_path)
+  const [timeout, setTimeoutSeconds] = useState(String(preferences.summary_timeout_secs))
   const [chinesePrompt, setChinesePrompt] = useState(preferences.chinese_prompt)
   const [restorePunctuation, setRestorePunctuation] = useState(preferences.restore_punctuation)
   const [glossary, setGlossary] = useState(preferences.glossary.join('\n'))
@@ -32,12 +35,14 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
   }, [check])
 
   const terms = glossary.split('\n').map(term => term.trim()).filter(Boolean)
-  const changed = path.trim() !== preferences.codex_path || chinesePrompt !== preferences.chinese_prompt ||
+  const changed = path.trim() !== preferences.codex_path || Number(timeout) !== preferences.summary_timeout_secs ||
+    chinesePrompt !== preferences.chinese_prompt ||
     restorePunctuation !== preferences.restore_punctuation || terms.join('\n') !== preferences.glossary.join('\n')
 
   async function save() {
     const result = await onSave({
-      codex_path: path.trim(), chinese_prompt: chinesePrompt, restore_punctuation: restorePunctuation, glossary: terms,
+      codex_path: path.trim(), summary_timeout_secs: Number(timeout),
+      chinese_prompt: chinesePrompt, restore_punctuation: restorePunctuation, glossary: terms,
     })
     if (result) {
       setSaved(true)
@@ -68,6 +73,9 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
         </> : '正在检查 Codex…'}
       </div>
       <div><button type="button" disabled={pending} onClick={() => setCheck(value => value + 1)}>重新检查</button></div>
+      <label htmlFor="summary-timeout">纪要生成总超时（秒）</label>
+      <input id="summary-timeout" type="number" min={1} max={4294967295} step={1} required
+        value={timeout} disabled={pending} onChange={event => { setTimeoutSeconds(event.target.value); setSaved(false) }} />
       <h2>转录</h2>
       <label className="checkbox"><input type="checkbox" checked={chinesePrompt} disabled={pending}
         onChange={event => { setChinesePrompt(event.target.checked); setSaved(false) }} />中文 Whisper 标点提示（选择中文时生效）</label>

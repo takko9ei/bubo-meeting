@@ -46,6 +46,7 @@ fn main() {
             commands::set_preferences,
             commands::codex_status,
             commands::generate_summary,
+            commands::cancel_summary,
             commands::export_meeting,
         ])
         .build(tauri::generate_context!())

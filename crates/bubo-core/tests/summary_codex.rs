@@ -1,6 +1,11 @@
 #![cfg(unix)]
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use bubo_core::{
     model::{Note, Word},
@@ -111,9 +116,17 @@ fn generates_strict_json_with_notes_and_persists_checks_in_sqlite() {
     let path = directory.path();
     let (mut store, data) = database(path, &[3000]);
     write_fixture(path, "valid", &draft(1000, 5500, "小林"));
-    let codex = fake(path, CHATGPT, r#"cp "$fixtures/valid" "$output""#);
+    fake(path, CHATGPT, r#"cp "$fixtures/valid" "$output""#);
+    let (paths, _) = AppPaths::open(&path.join("app-data")).unwrap();
+    let mut preferences = paths.preferences().unwrap();
+    preferences.codex_path = path.join("codex").to_str().unwrap().to_owned();
+    paths.set_preferences(&preferences).unwrap();
 
-    let summary = codex.generate(&data).unwrap();
+    let summary = paths.codex().unwrap().generate(&data).unwrap();
+    let log = fs::read_to_string(paths.root.join("bubo-codex.log")).unwrap();
+    for stage in ["预检", "生成", "校验引用"] {
+        assert!(log.contains(&format!("阶段：{stage}\n耗时：")));
+    }
     let prompt = fs::read_to_string(path.join("prompt")).unwrap();
     assert!(prompt.contains("发言 3000"));
     assert!(prompt.contains("笔记优先事项"));
@@ -130,6 +143,39 @@ fn generates_strict_json_with_notes_and_persists_checks_in_sqlite() {
     let saved = reopened.meeting_data(data.meeting.id).unwrap();
     assert_eq!(saved.summary, Some(summary));
     assert_eq!(saved.summary_error, None);
+}
+
+#[test]
+fn configured_summary_deadline_covers_format_retries() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (_, data) = database(path, &[3000]);
+    fake(
+        path,
+        CHATGPT,
+        r#"
+if [ "$(wc -l < "$fixtures/calls")" -eq 1 ]; then
+  sleep 1
+  echo invalid > "$output"
+else
+  exec sleep 600
+fi
+"#,
+    );
+    let (paths, _) = AppPaths::open(&path.join("app-data")).unwrap();
+    let mut preferences = paths.preferences().unwrap();
+    preferences.codex_path = path.join("codex").to_str().unwrap().to_owned();
+    preferences.summary_timeout_secs = 2;
+    paths.set_preferences(&preferences).unwrap();
+
+    let start = Instant::now();
+    let failure = paths.codex().unwrap().generate(&data).unwrap_err();
+    assert_eq!(failure.kind, SummaryError::Timeout);
+    assert!(start.elapsed() < Duration::from_millis(2800));
+    assert_eq!(
+        fs::read_to_string(path.join("calls")).unwrap(),
+        "exec\nexec\n"
+    );
 }
 
 #[test]

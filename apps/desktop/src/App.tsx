@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import {
   api, ASR_MODELS, timestamp, type AsrModel, type AudioError, type Bootstrap, type InputDevice, type Level, type LiveSwitch,
-  type Meeting, type MeetingView, type Progress, type Recording, type SaveFormat,
+  type Meeting, type MeetingView, type Progress, type Recording, type SaveFormat, type SummaryStage,
 } from './api'
 import { Notes, Participants, Transcript } from './MeetingDetails'
 import { RecordingPanel } from './RecordingPanel'
 import { Settings } from './Settings'
 import { MeetingSummary } from './MeetingSummary'
+
+type SummaryJob = { meeting: number; started: number; stage: SummaryStage | null; cancelling: boolean }
 
 const STAGES = {
   models: '准备本地模型', vad: '检测语音片段', transcribing: '正在转录', diarizing: '正在分离说话人',
@@ -28,6 +30,7 @@ export function App() {
   const [level, setLevel] = useState<Level | null>(null)
   const [progress, setProgress] = useState<Progress | null>(null)
   const [importing, setImporting] = useState<number | null>(null)
+  const [summaryJob, setSummaryJob] = useState<SummaryJob | null>(null)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const [microphoneError, setMicrophoneError] = useState('')
@@ -124,6 +127,29 @@ export function App() {
     setMicrophoneError('')
     return task()
   })
+
+  function generateSummary(meeting: number) {
+    return run(async () => {
+      setSummaryJob({ meeting, started: performance.now(), stage: null, cancelling: false })
+      try {
+        await api.generateSummary(meeting, stage => {
+          setSummaryJob(job => job?.meeting === meeting ? { ...job, stage } : job)
+        })
+      } finally {
+        setSummaryJob(null)
+      }
+    }, true)
+  }
+
+  async function cancelSummary(job: SummaryJob) {
+    setSummaryJob({ ...job, cancelling: true })
+    try {
+      await api.cancelSummary(job.meeting)
+    } catch (reason) {
+      showError(reason)
+      setSummaryJob(current => current?.started === job.started ? { ...current, cancelling: false } : current)
+    }
+  }
 
   const markSpeaker = useCallback(async (participant: number | null, at_ms: number, shortcut?: number) => {
     if (selected === null || recording?.meeting !== selected || recording.state !== 'recording') return
@@ -257,9 +283,9 @@ export function App() {
         <Notes view={open} pending={pending} run={run} />
         <MeetingSummary view={open} enabled={bootstrap.summary_enabled}
           pending={pending} blocked={currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected}
-          onGenerate={() => run(async () => {
-            await api.generateSummary(open.meeting.id)
-          }, true)}
+          job={summaryJob?.meeting === selected ? summaryJob : null}
+          onGenerate={() => generateSummary(open.meeting.id)}
+          onCancel={() => summaryJob && void cancelSummary(summaryJob)}
           onToggle={enabled => run(async () => {
             await api.setSummaryEnabled(enabled)
             setBootstrap(current => current && { ...current, summary_enabled: enabled })
