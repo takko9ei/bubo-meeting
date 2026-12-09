@@ -129,8 +129,8 @@ pub struct Note {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Citation {
-    pub start_ms: u64,
-    pub end_ms: u64,
+    pub start_ms: i64,
+    pub end_ms: i64,
     pub speaker: Option<SpeakerId>,
     pub verified: bool,
 }

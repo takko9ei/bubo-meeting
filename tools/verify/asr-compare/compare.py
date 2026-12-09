@@ -159,7 +159,10 @@ def setup_qwen(work, env):
     venv = work / "venv"
     python = venv / "bin" / "python"
     command([sys.executable, "-m", "venv", str(venv)], "准备验证 venv", timeout=240, env=env)
-    dependencies = ["mlx-qwen3-asr==0.4.4", "nagisa==0.3.2"]
+    dependencies = [
+        "mlx-qwen3-asr==0.4.4", "mlx==0.32.5", "nagisa==0.3.2",
+        "numpy==2.5.5", "huggingface-hub==2.6.0",
+    ]
     command(
         [str(python), "-m", "pip", "--disable-pip-version-check", "install",
          "--only-binary=:all:", "--index-url", "https://pypi.org/simple", *dependencies],
@@ -178,8 +181,12 @@ def setup_whisper(work, env):
         work / WHISPER_WEIGHTS, WHISPER_HF + WHISPER_WEIGHTS,
         "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69", env,
     )
+    def complete_encoder(directory):
+        required = ("coremldata.bin", "model.mil", "weights/weight.bin")
+        return all((directory / name).is_file() and (directory / name).stat().st_size > 0 for name in required)
+
     encoder = work / COREML_MODEL
-    if not (encoder / "coremldata.bin").is_file():
+    if not complete_encoder(encoder):
         filename = COREML_MODEL + ".zip"
         archive = download(
             work / filename, WHISPER_HF + filename,
@@ -190,7 +197,7 @@ def setup_whisper(work, env):
                 files = [item for item in bundle.namelist() if item.startswith(COREML_MODEL + "/")]
                 bundle.extractall(staging, files)
             extracted = Path(staging) / COREML_MODEL
-            if not (extracted / "coremldata.bin").is_file():
+            if not complete_encoder(extracted):
                 raise StageError("CoreML 压缩包中找不到编译好的编码器")
             if encoder.exists():
                 shutil.rmtree(encoder)

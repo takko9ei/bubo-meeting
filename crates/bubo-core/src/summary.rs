@@ -179,6 +179,8 @@ impl Codex {
                     "model_provider=\"openai\"",
                     "-c",
                     "features.shell_tool=false",
+                    "-c",
+                    "web_search=\"disabled\"",
                     "--output-schema",
                     "schema.json",
                     "--output-last-message",
@@ -202,11 +204,14 @@ impl Codex {
                     },
                 );
             }
+            let mut payload = Vec::new();
             if let Ok(file) = File::open(&output)
-                && let Ok(draft) =
-                    serde_json::from_reader::<_, Draft>(file.take(RESPONSE_BYTES + 1))
-                && let Ok(encoded) = serde_json::to_vec(&draft)
-                && encoded.len() as u64 <= RESPONSE_BYTES
+                && file
+                    .take(RESPONSE_BYTES + 1)
+                    .read_to_end(&mut payload)
+                    .is_ok()
+                && payload.len() as u64 <= RESPONSE_BYTES
+                && let Ok(draft) = serde_json::from_slice::<Draft>(&payload)
             {
                 return Ok(draft);
             }
@@ -446,8 +451,8 @@ impl Draft {
                 .into_iter()
                 .map(|span| {
                     let mut citation = Citation {
-                        start_ms: u64::try_from(span.start).unwrap_or(0),
-                        end_ms: u64::try_from(span.end).unwrap_or(0),
+                        start_ms: span.start,
+                        end_ms: span.end,
                         speaker: None,
                         verified: false,
                     };
@@ -496,11 +501,21 @@ impl Draft {
 }
 
 fn check_citation(data: &MeetingData, citation: &mut Citation, claimed: Option<&str>) {
-    let start = nearest_words(data, citation.start_ms, true);
-    let end = nearest_words(data, citation.end_ms, citation.start_ms == citation.end_ms);
     citation.speaker = None;
-    citation.verified = start.is_some() && end.is_some();
-    if let (Some(claimed), Some(start), Some(end)) = (claimed, start, end) {
+    let Ok(start_ms) = u64::try_from(citation.start_ms) else {
+        citation.verified = false;
+        return;
+    };
+    let Ok(end_ms) = u64::try_from(citation.end_ms) else {
+        citation.verified = false;
+        return;
+    };
+    let start = nearest_words(data, start_ms, true);
+    let end = nearest_words(data, end_ms, start_ms == end_ms);
+    citation.verified = start_ms <= end_ms && start.is_some() && end.is_some();
+    if citation.verified
+        && let (Some(claimed), Some(start), Some(end)) = (claimed, start, end)
+    {
         let mut words = start.chain(end);
         let speaker = words
             .next()

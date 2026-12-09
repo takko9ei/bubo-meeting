@@ -173,6 +173,7 @@ fn marks_mismatched_speaker_and_timestamps_independently() {
     assert!(!result.viewpoints[0].citations[0].verified);
     assert!(!result.topics[0].citations[0].verified);
     assert!(!result.open_questions[0].citations[0].verified);
+    assert_eq!(result.open_questions[0].citations[0].start_ms, -1);
 }
 
 #[test]

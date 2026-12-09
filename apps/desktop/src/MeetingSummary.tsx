@@ -2,7 +2,8 @@ import { useRef, useState, type ReactNode } from 'react'
 import { timestamp, type MeetingView, type SummaryItem } from './api'
 
 function citationTime(ms: number) {
-  return `${timestamp(ms)}.${String(ms % 1000).padStart(3, '0')}`
+  const absolute = Math.abs(ms)
+  return `${ms < 0 ? '−' : ''}${timestamp(absolute)}.${String(absolute % 1000).padStart(3, '0')}`
 }
 
 function SummaryEntry({ item, children }: { item: SummaryItem; children?: ReactNode }) {

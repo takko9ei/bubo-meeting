@@ -124,6 +124,24 @@ jobs:
             -DWHISPER_COREML=ON -DWHISPER_COREML_ALLOW_FALLBACK=OFF
           cmake --build "$build_dir" --target whisper-cli --parallel 3
           cargo build --locked --release -p bubo-core --example summary_smoke
+      - name: Smoke-test audio normalization on macOS
+        run: |
+          PYTHONPATH="$PWD/tools/verify/asr-compare" python3 -B - <<'PY'
+          import os
+          import tempfile
+          import wave
+          from pathlib import Path
+          from compare import Sample, environment, normalize
+
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
+              root = Path(directory)
+              source = root / "source.wav"
+              with wave.open(str(source), "wb") as audio:
+                  audio.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+                  audio.writeframes(bytes(48000 * 4))
+              sample = normalize(Sample("sample", "en", source, "test"), root, environment(root, root))
+              assert abs(sample.duration_s - 1) < .01
+          PY
       - name: Verify and archive the comparison package
         run: |
           staging="$RUNNER_TEMP/bubo-asr-compare"
