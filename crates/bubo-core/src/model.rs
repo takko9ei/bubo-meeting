@@ -24,7 +24,15 @@ pub enum TimestampPrecision {
     #[default]
     Unknown,
     TokenAligned,
+    TokenEstimated,
     SegmentEstimated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsrFlag {
+    RepeatedSegment,
+    LowConfidence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +60,8 @@ pub struct Word {
     pub attribution: Attribution,
     #[serde(default)]
     pub timestamp_precision: TimestampPrecision,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asr_flags: Vec<AsrFlag>,
 }
 
 impl Word {
@@ -63,6 +73,7 @@ impl Word {
             speaker: None,
             attribution: Attribution::Uncertain,
             timestamp_precision: TimestampPrecision::Unknown,
+            asr_flags: Vec::new(),
         }
     }
 }
@@ -79,17 +90,18 @@ pub struct Segment {
 
 impl Segment {
     pub fn project(words: &[Word]) -> Vec<Self> {
-        words.chunk_by(|left, right| {
-            left.speaker == right.speaker && left.attribution == right.attribution
-        })
-        .map(|chunk| Self {
-            start_ms: chunk.iter().map(|word| word.start_ms).min().unwrap(),
-            end_ms: chunk.iter().map(|word| word.end_ms).max().unwrap(),
-            speaker: chunk[0].speaker.clone(),
-            attribution: chunk[0].attribution,
-            words: chunk.to_vec(),
-        })
-        .collect()
+        words
+            .chunk_by(|left, right| {
+                left.speaker == right.speaker && left.attribution == right.attribution
+            })
+            .map(|chunk| Self {
+                start_ms: chunk.iter().map(|word| word.start_ms).min().unwrap(),
+                end_ms: chunk.iter().map(|word| word.end_ms).max().unwrap(),
+                speaker: chunk[0].speaker.clone(),
+                attribution: chunk[0].attribution,
+                words: chunk.to_vec(),
+            })
+            .collect()
     }
 }
 

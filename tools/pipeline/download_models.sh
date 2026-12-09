@@ -6,6 +6,10 @@ mkdir -p models samples
 releases=https://github.com/k2-fsa/sherpa-onnx/releases/download
 whisper_version=v1.8.3
 whisper_model=${WHISPER_MODEL:-base}
+if [[ ! "$whisper_model" =~ ^[a-z0-9][a-z0-9.-]*$ ]]; then
+    echo "无效的 WHISPER_MODEL 模型名称" >&2
+    exit 2
+fi
 
 download() {
     local url=$1 dest=$2
@@ -19,7 +23,10 @@ if [[ ! -s models/sherpa-onnx-pyannote-segmentation-3-0/model.onnx ]]; then
     archive=models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2
     download "$releases/speaker-segmentation-models/${archive##*/}" "$archive"
     # 只解压运行所需的模型文件。
-    tar --no-same-owner -xjf "$archive" -C models sherpa-onnx-pyannote-segmentation-3-0/model.onnx
+    model_dir=models/sherpa-onnx-pyannote-segmentation-3-0
+    mkdir -p "$model_dir"
+    tar -xOjf "$archive" sherpa-onnx-pyannote-segmentation-3-0/model.onnx > "$model_dir/model.onnx.part"
+    mv -- "$model_dir/model.onnx.part" "$model_dir/model.onnx"
 fi
 download "$releases/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx" \
     models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx

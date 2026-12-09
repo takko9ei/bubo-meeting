@@ -31,7 +31,12 @@ pub struct AudioManifest {
 impl AudioManifest {
     fn push(&mut self, file: String, samples: u32) {
         let duration_ms = u64::from(samples) * 1_000 / u64::from(SAMPLE_RATE);
-        self.chunks.push(AudioChunk { sequence: self.chunks.len(), file, samples, duration_ms });
+        self.chunks.push(AudioChunk {
+            sequence: self.chunks.len(),
+            file,
+            samples,
+            duration_ms,
+        });
         self.total_duration_ms += duration_ms;
     }
 }
@@ -48,17 +53,30 @@ impl WavChunkWriter {
     pub fn create(directory: impl AsRef<Path>) -> io::Result<Self> {
         let directory = directory.as_ref();
         fs::create_dir_all(directory)?;
-        File::open(directory.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new(".")))?
-            .sync_all()?;
+        File::open(
+            directory
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?
+        .sync_all()?;
         if directory.join(chunk_name(0)).exists() {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "会议已有录音"));
         }
         let manifest = AudioManifest::default();
-        let mut file = OpenOptions::new().write(true).create_new(true).open(directory.join(MANIFEST_NAME))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(directory.join(MANIFEST_NAME))?;
         serde_json::to_writer_pretty(&mut file, &manifest)?;
         file.sync_all()?;
         File::open(directory)?.sync_all()?;
-        Ok(Self { directory: directory.into(), pcm: Vec::with_capacity(CHUNK_SAMPLES), manifest, failed: false })
+        Ok(Self {
+            directory: directory.into(),
+            pcm: Vec::with_capacity(CHUNK_SAMPLES),
+            manifest,
+            failed: false,
+        })
     }
 
     /// 正常停止时提交不足五秒的尾片。直接丢弃写入器只保留已提交的分片。
@@ -110,7 +128,9 @@ impl PcmSink for WavChunkWriter {
             let count = (CHUNK_SAMPLES - self.pcm.len()).min(samples.len());
             self.pcm.extend_from_slice(&samples[..count]);
             samples = &samples[count..];
-            if self.pcm.len() == CHUNK_SAMPLES && let Err(error) = self.commit_chunk() {
+            if self.pcm.len() == CHUNK_SAMPLES
+                && let Err(error) = self.commit_chunk()
+            {
                 self.failed = true;
                 return Err(error);
             }
@@ -161,7 +181,8 @@ fn chunk_name(sequence: usize) -> String {
 
 fn wav_header(samples: u32) -> [u8; HEADER_SIZE] {
     let payload = samples * 2;
-    let mut header = *b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\0\0\0\0\0\0\0\0\x02\0\x10\0data\0\0\0\0";
+    let mut header =
+        *b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\0\0\0\0\0\0\0\0\x02\0\x10\0data\0\0\0\0";
     header[4..8].copy_from_slice(&(36 + payload).to_le_bytes());
     header[24..28].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
     header[28..32].copy_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
@@ -177,23 +198,31 @@ mod tests {
     fn writes_full_chunks_and_final_partial_chunk() {
         let dir = tempfile::tempdir().unwrap();
         let mut writer = WavChunkWriter::create(dir.path()).unwrap();
-        writer.write_pcm(&vec![-1; CHUNK_SAMPLES + SAMPLE_RATE as usize / 2]).unwrap();
+        writer
+            .write_pcm(&vec![-1; CHUNK_SAMPLES + SAMPLE_RATE as usize / 2])
+            .unwrap();
         let manifest = writer.finish().unwrap();
         assert_eq!(manifest.chunks.len(), 2);
         assert_eq!(manifest.chunks[0].duration_ms, 5_000);
         assert_eq!(manifest.chunks[1].duration_ms, 500);
         assert_eq!(manifest.total_duration_ms, 5_500);
-        let disk: AudioManifest = serde_json::from_reader(File::open(dir.path().join(MANIFEST_NAME)).unwrap()).unwrap();
+        let disk: AudioManifest =
+            serde_json::from_reader(File::open(dir.path().join(MANIFEST_NAME)).unwrap()).unwrap();
         assert_eq!(disk, manifest);
         assert_eq!(recover(dir.path()).unwrap(), manifest);
-        assert_eq!(&fs::read(dir.path().join(chunk_name(0))).unwrap()[44..48], &[255; 4]);
+        assert_eq!(
+            &fs::read(dir.path().join(chunk_name(0))).unwrap()[44..48],
+            &[255; 4]
+        );
     }
 
     #[test]
     fn recovers_after_interruption_during_a_wav_write() {
         let dir = tempfile::tempdir().unwrap();
         let mut writer = WavChunkWriter::create(dir.path()).unwrap();
-        writer.write_pcm(&vec![1; CHUNK_SAMPLES + CHUNK_SAMPLES / 2]).unwrap();
+        writer
+            .write_pcm(&vec![1; CHUNK_SAMPLES + CHUNK_SAMPLES / 2])
+            .unwrap();
         drop(writer);
         let mut halfway = wav_header(CHUNK_SAMPLES as u32).to_vec();
         halfway.resize(HEADER_SIZE + CHUNK_SAMPLES, 0);
@@ -201,7 +230,11 @@ mod tests {
         assert_eq!(recover(dir.path()).unwrap().total_duration_ms, 5_000);
 
         fs::write(dir.path().join(chunk_name(1)), halfway).unwrap();
-        fs::copy(dir.path().join(chunk_name(0)), dir.path().join(chunk_name(2))).unwrap();
+        fs::copy(
+            dir.path().join(chunk_name(0)),
+            dir.path().join(chunk_name(2)),
+        )
+        .unwrap();
         assert_eq!(recover(dir.path()).unwrap().total_duration_ms, 5_000);
     }
 
