@@ -112,6 +112,12 @@ pub struct SpeakerMark {
     pub end_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingSwitch {
+    pub at_ms: u64,
+    pub participant: Option<ParticipantId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiarizationInterval {
     pub speaker_label: String,

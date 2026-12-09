@@ -17,6 +17,14 @@ use crate::{
     pipeline::Cancellation,
 };
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsrModel {
+    #[default]
+    LargeV3Turbo,
+    Base,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LanguagePolicy {
@@ -111,6 +119,8 @@ impl AsrEngine for WhisperCli {
             .args([
                 "--language",
                 language,
+                "--beam-size",
+                "5",
                 "--threads",
                 &self.threads.to_string(),
             ])

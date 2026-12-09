@@ -41,6 +41,7 @@ fn main() {
             commands::merge_speakers,
             commands::save_notes,
             commands::set_summary_enabled,
+            commands::set_asr_model,
             commands::generate_summary,
             commands::export_meeting,
         ])

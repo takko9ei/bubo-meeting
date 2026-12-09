@@ -6,10 +6,11 @@ use std::{
 };
 
 use bubo_core::{
+    asr::AsrModel,
     audio::{self, AudioManifest},
     capture::{self, CaptureControl, CaptureError, CaptureEvent, CaptureHandle, InputDevice},
     export::{self, ExportFormat, TranscriptSegment},
-    model::{Meeting, MeetingId, Note, ParticipantId},
+    model::{Meeting, MeetingId, Note, Participant, ParticipantId, RecordingSwitch},
     paths::AppPaths,
     pipeline::{Cancellation, Progress, ProgressTracker, Stage},
     recording::{Level, RecordingState},
@@ -20,6 +21,11 @@ use bubo_core::{
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
+
+const SPEAKER_COLORS: [&str; 9] = [
+    "#536a48", "#997246", "#79658e", "#417c84", "#995c5b", "#5d6e90", "#8b663d", "#615a89",
+    "#5d7270",
+];
 
 pub struct Desktop {
     pub paths: AppPaths,
@@ -47,6 +53,12 @@ pub struct RecordingStatus {
     meeting: MeetingId,
     state: RecordingState,
     elapsed_ms: u64,
+}
+
+#[derive(Serialize)]
+pub struct MarkResult {
+    at_ms: u64,
+    resolved: Option<Participant>,
 }
 
 #[derive(Clone, Serialize)]
@@ -99,10 +111,12 @@ pub struct Bootstrap {
     acknowledged: bool,
     meetings: Vec<Meeting>,
     recording: Option<RecordingStatus>,
+    recording_switches: Vec<RecordingSwitch>,
     processing: Option<PipelineProgress>,
     importing: Option<MeetingId>,
     summary_enabled: bool,
     codex_reason: Option<String>,
+    asr_model: AsrModel,
 }
 
 #[derive(Serialize)]
@@ -220,10 +234,17 @@ pub async fn bootstrap(app: AppHandle) -> Result<Bootstrap> {
         let state = app.state::<Desktop>();
         let codex_reason = Codex::default().status().err().map(display);
         let activity = state.activity()?;
+        let store = state.store()?;
+        let recording = activity.recording_status();
+        let recording_switches = match &recording {
+            Some(active) => store.recording_switches(active.meeting).map_err(display)?,
+            None => Vec::new(),
+        };
         Ok(Bootstrap {
             acknowledged: state.paths.root.join("privacy-acknowledged").is_file(),
-            meetings: state.store()?.list_meetings().map_err(display)?,
-            recording: activity.recording_status(),
+            meetings: store.list_meetings().map_err(display)?,
+            recording,
+            recording_switches,
             processing: activity.processing.as_ref().map(|job| PipelineProgress {
                 meeting: job.meeting,
                 progress: job.progress.clone(),
@@ -231,10 +252,17 @@ pub async fn bootstrap(app: AppHandle) -> Result<Bootstrap> {
             importing: activity.importing,
             summary_enabled: state.summary_enabled()?,
             codex_reason,
+            asr_model: state.paths.asr_model().map_err(display)?,
         })
     })
     .await
     .map_err(display)?
+}
+
+#[tauri::command]
+pub fn set_asr_model(state: State<'_, Desktop>, model: AsrModel) -> Result<()> {
+    let _activity = state.activity()?;
+    state.paths.set_asr_model(model).map_err(display)
 }
 
 #[tauri::command]
@@ -475,17 +503,37 @@ pub fn mark_speaker(
     state: State<'_, Desktop>,
     meeting: MeetingId,
     participant: Option<ParticipantId>,
-) -> Result<()> {
+    shortcut: Option<u8>,
+) -> Result<MarkResult> {
     let activity = state.activity()?;
     let (_, handle) = activity
         .recording
         .as_ref()
         .filter(|(id, handle)| *id == meeting && handle.state() == RecordingState::Recording)
         .ok_or_else(|| "开始录音后才能标记发言人".to_string())?;
-    state
-        .store()?
-        .record_speaker_switch(meeting, handle.elapsed_ms(), participant)
-        .map_err(display)
+    let at_ms = handle.elapsed_ms();
+    let mut store = state.store()?;
+    let resolved = match shortcut {
+        Some(number @ 1..=3) if participant.is_none() => Some(
+            store
+                .record_shortcut_switch(
+                    meeting,
+                    at_ms,
+                    number,
+                    &format!("发言人 {number}"),
+                    SPEAKER_COLORS[usize::from(number - 1)],
+                )
+                .map_err(display)?,
+        ),
+        Some(_) => return Err("无效的发言人编号".into()),
+        None => {
+            store
+                .record_speaker_switch(meeting, at_ms, participant)
+                .map_err(display)?;
+            None
+        }
+    };
+    Ok(MarkResult { at_ms, resolved })
 }
 
 #[tauri::command]
@@ -524,7 +572,11 @@ pub async fn import_audio(window: WebviewWindow, meeting: MeetingId) -> Result<b
 }
 
 #[tauri::command]
-pub fn start_pipeline(app: AppHandle, meeting: MeetingId, options: SpeechOptions) -> Result<()> {
+pub fn start_pipeline(
+    app: AppHandle,
+    meeting: MeetingId,
+    mut options: SpeechOptions,
+) -> Result<()> {
     let state = app.state::<Desktop>();
     let mut activity = state.activity()?;
     activity.require_idle()?;
@@ -533,6 +585,7 @@ pub fn start_pipeline(app: AppHandle, meeting: MeetingId, options: SpeechOptions
     if audio_status(&directory)?.chunks.is_empty() {
         return Err("请先录音或导入 WAV".into());
     }
+    options.model = state.paths.asr_model().map_err(display)?;
     let cancel = Arc::new(Cancellation::default());
     let initial = Progress {
         stage: Stage::Models,
@@ -614,14 +667,13 @@ pub fn add_participant(state: State<'_, Desktop>, meeting: MeetingId, name: Stri
             .iter()
             .any(|person| person.shortcut == Some(*number))
     });
-    const COLORS: [&str; 6] = [
-        "#536a48", "#997246", "#79658e", "#417c84", "#995c5b", "#5d6e90",
-    ];
     store
         .add_participant(
             meeting,
             title(&name)?,
-            COLORS[data.participants.len() % COLORS.len()],
+            SPEAKER_COLORS[shortcut
+                .map_or(data.participants.len(), |number| usize::from(number - 1))
+                % SPEAKER_COLORS.len()],
             shortcut,
         )
         .map_err(display)?;

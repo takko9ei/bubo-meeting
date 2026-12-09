@@ -19,7 +19,8 @@ vi.mock('@tauri-apps/api/event', () => ({
 }))
 
 const meeting = { id: 17, title: '设计周会', created_at_ms: 1796781600000 }
-const participant = { id: 42, name: '小林', shortcut: 1 }
+const participant = { id: 42, name: '小林', shortcut: 1, color: '#536a48' }
+const secondParticipant = { id: 43, name: '发言人 2', shortcut: 2, color: '#997246' }
 const segment = { start_ms: 1250, end_ms: 3000, speaker: null, speaker_name: '未标记', text: '确认设计方案。', uncertain: true }
 let view: MeetingView
 let initial: Bootstrap
@@ -29,11 +30,15 @@ beforeEach(() => {
     meeting, participants: [participant], segments: [], audio: { chunks: [], total_duration_ms: 0 },
     notes: [], diarization_intervals: [], speaker_mappings: {}, summary: null,
   }
-  initial = { acknowledged: true, meetings: [meeting], recording: null, processing: null, importing: null, summary_enabled: true, codex_reason: null }
-  vi.mocked(invoke).mockImplementation(async command => {
+  initial = {
+    acknowledged: true, meetings: [meeting], recording: null, recording_switches: [], processing: null, importing: null,
+    summary_enabled: true, codex_reason: null, asr_model: 'large_v3_turbo',
+  }
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'bootstrap') return initial
     if (command === 'open_meeting') return view
     if (command === 'list_inputs') return [{ id: 'input', name: '测试麦克风', is_default: true }]
+    if (command === 'mark_speaker') return { at_ms: 3500, resolved: 'shortcut' in (args as object) ? secondParticipant : null }
     return undefined
   })
 })
@@ -98,7 +103,7 @@ describe('Bubo Meeting', () => {
     expect(invoke).toHaveBeenCalledWith('set_summary_enabled', { enabled: false })
   })
 
-  it('starts recording and maps digits to the participant and unassigned while leaving text input editable', async () => {
+  it('shows live levels and marks from digits or clicks while leaving text input editable', async () => {
     render(<App />)
     const start = await screen.findByRole('button', { name: '开始录音' })
     await waitFor(() => expect((start as HTMLButtonElement).disabled).toBe(false))
@@ -108,16 +113,86 @@ describe('Bubo Meeting', () => {
     act(() => events.get('recording-state')?.({ payload: recording }))
     expect(await screen.findByText('正在录音')).toBeTruthy()
     expect(screen.getByLabelText('录音时长').textContent).toBe('00:00:02')
+    const indicator = screen.getByRole('region', { name: '当前发言人' })
+    const history = screen.getByRole('region', { name: '标记时间线' })
+    const chips = screen.getByRole('group', { name: '发言人快捷键' })
+    expect(within(indicator).getByText('未标记')).toBeTruthy()
+    act(() => events.get('recording-level')?.({ payload: { meeting: 17, elapsed_ms: 3000, rms: 0.25, peak: 0.5 } }))
+    expect((screen.getByLabelText('麦克风电平') as HTMLMeterElement).value).toBe(0.25)
 
     fireEvent.keyDown(window, { key: '1' })
+    expect(within(indicator).getByText('发言人 1')).toBeTruthy()
+    expect(within(indicator).getByText('小林')).toBeTruthy()
+    expect(indicator.querySelector('.speaker-pulse')).toBeTruthy()
+    expect(within(chips).getByRole('button', { name: /小林/, pressed: true })).toBeTruthy()
+    expect(within(history).getByText('发言人 1 · 小林')).toBeTruthy()
+    expect(await screen.findByText('已切换到发言人 1 · 小林 · 00:03')).toBeTruthy()
+
+    fireEvent.blur(window)
+    expect(screen.getByText('点击窗口后可用数字键切换')).toBeTruthy()
+    fireEvent.focus(window)
+    expect(screen.queryByText('点击窗口后可用数字键切换')).toBeNull()
+    fireEvent.click(within(chips).getByRole('button', { name: /发言人 2/ }))
+    expect(within(indicator).getByText('发言人 2')).toBeTruthy()
+    expect(within(chips).getByRole('button', { name: /发言人 2/, pressed: true })).toBeTruthy()
+    expect(within(history).getAllByRole('listitem').map(item => item.textContent)).toEqual([
+      '00:03发言人 1 · 小林', '00:03发言人 2',
+    ])
+    expect(await screen.findByText('已切换到发言人 2 · 00:03')).toBeTruthy()
+
     fireEvent.keyDown(window, { key: '0' })
+    expect(within(indicator).getByText('未标记')).toBeTruthy()
+    await screen.findByText('已清除发言人 · 00:03')
     fireEvent.keyDown(screen.getByRole('textbox', { name: '手动笔记' }), { key: '1' })
     expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'mark_speaker')).toEqual([
       ['mark_speaker', { meeting: 17, participant: 42 }],
+      ['mark_speaker', { meeting: 17, participant: null, shortcut: 2 }],
       ['mark_speaker', { meeting: 17, participant: null }],
     ])
     fireEvent.click(screen.getByRole('button', { name: '暂停' }))
     expect(invoke).toHaveBeenCalledWith('control_recording', { meeting: 17, control: 'pause' })
+  })
+
+  it('restores the current mark and rolls back a switch that could not be saved', async () => {
+    initial.recording = { meeting: 17, state: 'recording', elapsed_ms: 6000 }
+    initial.recording_switches = [{ at_ms: 4000, participant: 42 }]
+    const fallback = vi.mocked(invoke).getMockImplementation()!
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'mark_speaker') throw '保存发言人失败'
+      return fallback(command, args)
+    })
+    render(<App />)
+    const indicator = await screen.findByRole('region', { name: '当前发言人' })
+    expect(within(indicator).getByText('小林')).toBeTruthy()
+    fireEvent.keyDown(window, { key: '3' })
+    expect(within(indicator).getByText('发言人 3')).toBeTruthy()
+    expect((await screen.findByRole('alert')).textContent).toContain('保存发言人失败')
+    expect(within(indicator).getByText('小林')).toBeTruthy()
+    expect(within(screen.getByRole('region', { name: '标记时间线' })).getAllByRole('listitem')).toHaveLength(1)
+  })
+
+  it('changes the ASR model and exposes download progress and retry for an existing transcript', async () => {
+    view.audio = { chunks: [{}], total_duration_ms: 5000 }
+    view.segments = [segment]
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '设置' }))
+    const setting = screen.getByLabelText('ASR 模型') as HTMLSelectElement
+    expect(setting.value).toBe('large_v3_turbo')
+    fireEvent.change(setting, { target: { value: 'base' } })
+    await waitFor(() => expect(setting.value).toBe('base'))
+    expect(invoke).toHaveBeenCalledWith('set_asr_model', { model: 'base' })
+    fireEvent.click(screen.getByRole('button', { name: '返回会议' }))
+    expect(screen.getByText('ASR 模型 · Whisper base')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '重新处理' }))
+    const progress: Progress = { meeting: 17, stage: 'models', percent: 9, message: '下载 ggml-base.bin · 52% · 第 2/3 次' }
+    act(() => events.get('pipeline-progress')?.({ payload: progress }))
+    expect(within(screen.getByRole('region', { name: '转录与分离' })).getByRole('status').textContent).toContain('52% · 第 2/3 次')
+    act(() => events.get('pipeline-progress')?.({ payload: { ...progress, stage: 'failed', message: '下载或校验模型 ggml-base.bin 失败' } }))
+    expect(screen.getByRole('alert').textContent).toContain('下载或校验模型 ggml-base.bin 失败')
+    const retry = screen.getByRole('button', { name: '重试处理' }) as HTMLButtonElement
+    await waitFor(() => expect(retry.disabled).toBe(false))
+    fireEvent.click(retry)
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'start_pipeline')).toHaveLength(2)
   })
 
   it('starts processing imported audio and supports transcript reassignment and Markdown export', async () => {
@@ -189,7 +264,7 @@ describe('Bubo Meeting', () => {
     fireEvent.change(select, { target: { value: 'input' } })
     fireEvent.click(screen.getByRole('button', { name: '麦克风测试' }))
     expect(invoke).toHaveBeenCalledWith('test_microphone', { device: 'input', levels: expect.anything() })
-    expect(screen.getByRole('status').textContent).toContain('3 秒')
+    expect(within(screen.getByRole('region', { name: '录音' })).getByRole('status').textContent).toContain('3 秒')
     expect((screen.getByRole('button', { name: '开始录音' }) as HTMLButtonElement).disabled).toBe(true)
     act(() => receiveLevel?.({ elapsed_ms: 50, rms: 0.25, peak: 0.5 }))
     expect((screen.getByLabelText('麦克风电平') as HTMLMeterElement).value).toBe(0.25)

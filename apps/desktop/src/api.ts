@@ -1,7 +1,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 
 export type Meeting = { id: number; title: string; created_at_ms: number }
-export type Participant = { id: number; name: string; shortcut: number | null }
+export type Participant = { id: number; name: string; shortcut: number | null; color: string }
 export type Segment = {
   start_ms: number
   end_ms: number
@@ -40,6 +40,8 @@ export type Recording = {
   state: 'idle' | 'recording' | 'paused' | 'finalizing'
   elapsed_ms: number
 }
+export type RecordingSwitch = { at_ms: number; participant: number | null }
+export type LiveSwitch = RecordingSwitch & { id: number; shortcut?: number; confirmed?: boolean }
 export type InputLevel = { rms: number; peak: number; elapsed_ms: number }
 export type Level = InputLevel & { meeting: number }
 export type AudioError = { message: string; microphone: boolean }
@@ -53,10 +55,18 @@ export type Bootstrap = {
   acknowledged: boolean
   meetings: Meeting[]
   recording: Recording | null
+  recording_switches: RecordingSwitch[]
   processing: Progress | null
   importing: number | null
   summary_enabled: boolean
   codex_reason: string | null
+  asr_model: AsrModel
+}
+
+export type AsrModel = 'large_v3_turbo' | 'base'
+export const ASR_MODELS: Record<AsrModel, string> = {
+  large_v3_turbo: 'Whisper large-v3-turbo · q5_0',
+  base: 'Whisper base',
 }
 
 export type SaveFormat = 'markdown' | 'txt' | 'json'
@@ -65,6 +75,7 @@ export type CaptureControl = 'pause' | 'resume' | 'stop'
 export const api = {
   bootstrap: () => invoke<Bootstrap>('bootstrap'),
   setSummaryEnabled: (enabled: boolean) => invoke("set_summary_enabled", { enabled }),
+  setAsrModel: (model: AsrModel) => invoke('set_asr_model', { model }),
   generateSummary: (meeting: number) => invoke("generate_summary", { meeting, consent: true }),
   acceptPrivacy: () => invoke('accept_privacy'),
   listMeetings: () => invoke<Meeting[]>('list_meetings'),
@@ -77,7 +88,10 @@ export const api = {
     invoke('test_microphone', { device, levels: new Channel(onLevel) }),
   openMicrophoneSettings: () => invoke('open_microphone_settings'),
   control: (meeting: number, control: CaptureControl) => invoke('control_recording', { meeting, control }),
-  mark: (meeting: number, participant: number | null) => invoke('mark_speaker', { meeting, participant }),
+  mark: (meeting: number, participant: number | null, shortcut?: number) =>
+    invoke<{ at_ms: number; resolved: Participant | null }>('mark_speaker', {
+      meeting, participant, ...(shortcut === undefined ? {} : { shortcut }),
+    }),
   importAudio: (meeting: number) => invoke<boolean>('import_audio', { meeting }),
   process: (meeting: number, language: string, expectedSpeakers: number | null, fresh: boolean) =>
     invoke('start_pipeline', {

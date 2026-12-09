@@ -17,10 +17,10 @@ use sherpa_onnx::{
 use tempfile::NamedTempFile;
 
 use crate::{
-    asr::{AsrEngine, AsrError, TranscribeOptions, WhisperCli},
+    asr::{AsrEngine, AsrError, AsrModel, TranscribeOptions, WhisperCli},
     audio::{AudioManifest, SAMPLE_RATE, read_chunk, recover, samples_to_ms, write_clip},
     model::{DiarizationInterval, MeetingId, Word},
-    models::{EMBEDDING, SEGMENTATION, VAD, WHISPER},
+    models::{EMBEDDING, SEGMENTATION, VAD},
     pipeline::{Cancellation, ClipMerger, Progress, ProgressTracker, Stage, split_speech},
     store::{Store, StoreError},
 };
@@ -33,8 +33,21 @@ const WINDOW: usize = 512;
 pub struct SpeechOptions {
     #[serde(flatten)]
     pub transcription: TranscribeOptions,
+    pub model: AsrModel,
     pub expected_speakers: Option<u8>,
     pub fresh: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AsrCheckpointOptions {
+    #[serde(flatten)]
+    transcription: TranscribeOptions,
+    #[serde(default = "legacy_asr_model")]
+    model: AsrModel,
+}
+
+fn legacy_asr_model() -> AsrModel {
+    AsrModel::Base
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -196,7 +209,11 @@ pub fn process(
         fresh: options.fresh,
     };
     let cached_clips: Option<Vec<Range<usize>>> = checkpoints.load("vad.json", &());
-    let cached_words: Option<Vec<Word>> = checkpoints.load("asr.json", &options.transcription);
+    let asr_options = AsrCheckpointOptions {
+        transcription: options.transcription.clone(),
+        model: options.model,
+    };
+    let cached_words: Option<Vec<Word>> = checkpoints.load("asr.json", &asr_options);
     let vad_model = if cached_clips.is_none() {
         progress(Stage::Models, 0.0, Some("准备 Silero 模型".into()));
         Some(VAD.ensure(models, cancel)?)
@@ -204,8 +221,26 @@ pub fn process(
         None
     };
     let whisper_model = if cached_words.is_none() {
-        progress(Stage::Models, 0.35, Some("准备 Whisper 模型".into()));
-        Some(WHISPER.ensure(models, cancel)?)
+        let weights = options.model.weights();
+        progress(
+            Stage::Models,
+            0.35,
+            Some(format!("正在校验 {}", weights.file)),
+        );
+        let mut high_water = 0;
+        Some(
+            weights.ensure_with_progress(models, cancel, |attempt, attempts, percent| {
+                high_water = high_water.max(percent);
+                progress(
+                    Stage::Models,
+                    0.35 + 0.65 * f32::from(high_water) / 100.0,
+                    Some(format!(
+                        "下载 {} · {}% · 第 {attempt}/{attempts} 次",
+                        weights.file, percent
+                    )),
+                );
+            })?,
+        )
     } else {
         None
     };
@@ -259,7 +294,7 @@ pub fn process(
                 );
             }
             let words = merger.into_words();
-            checkpoints.save("asr.json", &options.transcription, &words)?;
+            checkpoints.save("asr.json", &asr_options, &words)?;
             words
         }
         _ => return Err(SpeechError::Engine("缺少转录模型")),
@@ -306,6 +341,41 @@ pub fn process(
         words,
         diarization,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_models_invalidates_only_the_asr_checkpoint() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = AudioManifest::default();
+        let checkpoints = Checkpoints {
+            directory: root.path().into(),
+            audio: &manifest,
+            fresh: false,
+        };
+        let transcription = TranscribeOptions::default();
+        let words = vec![Word::new("会议", 0, 500)];
+        checkpoints
+            .save("asr.json", &transcription, &words)
+            .unwrap();
+        checkpoints.save("vad.json", &(), &vec![0..100]).unwrap();
+
+        let mut options = AsrCheckpointOptions {
+            transcription,
+            model: AsrModel::Base,
+        };
+        assert_eq!(checkpoints.load("asr.json", &options), Some(words.clone()));
+        options.model = AsrModel::LargeV3Turbo;
+        assert_eq!(checkpoints.load::<_, Vec<Word>>("asr.json", &options), None);
+        assert_eq!(checkpoints.load("vad.json", &()), Some(vec![0..100]));
+        checkpoints.save("asr.json", &options, &words).unwrap();
+        assert_eq!(checkpoints.load("asr.json", &options), Some(words));
+        options.model = AsrModel::Base;
+        assert_eq!(checkpoints.load::<_, Vec<Word>>("asr.json", &options), None);
+    }
 }
 
 fn model_path(path: &Path) -> Result<Option<String>, SpeechError> {

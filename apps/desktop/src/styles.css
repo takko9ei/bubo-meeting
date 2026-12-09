@@ -42,6 +42,8 @@ time, .timer { font-variant-numeric: tabular-nums; }
 .sidebar { background: var(--shell); border-right: 1px solid var(--line); padding: 32px 16px; }
 .wordmark { font: 650 1.35rem Georgia, serif; letter-spacing: -.035em; }
 .sidebar .wordmark { margin: 0 8px 48px; }
+.settings-link { display: block; width: 100%; text-align: left; margin-bottom: 12px; }
+.settings-link[aria-current] { background: #e8e4d9; color: var(--ink); }
 .sidebar-heading { display: flex; align-items: center; justify-content: space-between; padding: 0 8px 10px; }
 .sidebar-heading h2 { color: var(--muted); font-size: .9rem; }
 .new-button { border-color: transparent; background: transparent; font-size: .88rem; }
@@ -57,6 +59,10 @@ time, .timer { font-variant-numeric: tabular-nums; }
 
 .main-pane { position: relative; }
 .meeting-content { width: min(100%, 790px); margin-inline: auto; padding: 42px clamp(23px, 5vw, 72px) 70px; }
+.settings-pane { display: grid; justify-items: start; gap: 10px; }
+.settings-pane .meeting-header { margin-bottom: 18px; }
+.settings-pane label { font-weight: 650; }
+.settings-pane > button { margin-top: 8px; }
 .meeting-header > time { display: block; font-size: .85rem; margin-bottom: 13px; }
 .meeting-header h1, .welcome h1, .empty-meetings h1 {
   font-family: Georgia, "Songti SC", "Noto Serif CJK SC", serif;
@@ -84,6 +90,37 @@ time, .timer { font-variant-numeric: tabular-nums; }
 .timer { font: 500 clamp(2.65rem, 6vw, 4rem)/1.1 Georgia, serif; font-variant-numeric: tabular-nums; margin-top: 6px; letter-spacing: -.055em; }
 .waveform { display: block; width: min(94%, 360px); height: 58px; margin: 9px auto 13px; }
 .waveform line { stroke: #89967b; stroke-width: 3.5; stroke-linecap: round; }
+.recording-monitor { position: sticky; top: 0; z-index: 1; background: var(--paper); padding-block: 8px; }
+.current-speaker { margin: 10px auto; max-width: 360px; }
+.current-speaker > p:first-child { color: var(--muted); font-size: .85rem; margin-bottom: 4px; }
+.speaker-value {
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  border: 2px solid var(--speaker-color);
+  border-radius: 8px;
+  background: var(--shell);
+  background: color-mix(in srgb, var(--speaker-color) 12%, var(--paper));
+  padding: 8px 12px;
+  color: var(--speaker-color);
+  overflow-wrap: anywhere;
+}
+.speaker-value strong { font-size: clamp(1.35rem, 3vw, 1.8rem); }
+.speaker-value span { font-size: 1.12rem; font-weight: 650; color: var(--ink); }
+.speaker-pulse { animation: speaker-pulse .62s ease-out; }
+@keyframes speaker-pulse {
+  from {
+    background: color-mix(in srgb, var(--speaker-color) 32%, var(--paper));
+    box-shadow: 0 0 0 4px var(--speaker-color);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--speaker-color) 42%, transparent);
+  }
+  to { box-shadow: 0 0 0 9px transparent; }
+}
+@media (prefers-reduced-motion: reduce) { .speaker-pulse { animation: none; } }
+.level-meter { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px; color: var(--muted); font-size: .85rem; margin-top: 7px; }
+.level-meter meter { width: min(100%, 150px); }
 .device-row, .record-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; }
 .device-row { margin-bottom: 11px; }
 .device-row select { max-width: 65%; }
@@ -93,13 +130,25 @@ time, .timer { font-variant-numeric: tabular-nums; }
 .record-dot { border-radius: 100%; }
 .recording-panel > .muted { margin-top: 9px; }
 .shortcuts { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 16px; }
-.shortcuts button { display: flex; align-items: center; gap: 6px; padding: 4px 8px; }
-.shortcuts button[aria-pressed="true"]:not(:disabled) { border-color: #81926e; background: #eaf0e2; }
+.shortcuts button { --speaker-color: var(--muted); display: flex; align-items: center; gap: 6px; padding: 4px 8px; overflow-wrap: anywhere; }
+.shortcuts button[aria-pressed="true"] {
+  border-color: var(--speaker-color);
+  background: var(--shell);
+  background: color-mix(in srgb, var(--speaker-color) 16%, var(--paper));
+  box-shadow: inset 0 0 0 1px var(--speaker-color);
+  font-weight: 650;
+  opacity: 1;
+}
+.switch-toast { min-height: 1.4em; margin: 8px auto; color: var(--green); font-size: .9rem; font-weight: 650; }
+.switch-history { text-align: left; margin: 0 auto; max-width: 360px; }
+.switch-history ol { max-height: 110px; overflow-y: auto; margin: 5px 0 0; padding: 0; list-style: none; }
+.switch-history li { display: flex; gap: 10px; padding: 4px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 kbd { display: inline-grid; place-items: center; min-width: 18px; min-height: 18px; border-radius: 4px; background: #eeeae1; color: #5b584e; font: .78rem monospace; }
 
 .audio-actions { margin: 28px 0 0; border-block: 1px solid var(--line); padding: 17px 0; }
 .audio-time { margin-bottom: 12px; font-size: .91rem; }
 .audio-time time { margin-left: 8px; }
+.transcription-model { margin-bottom: 8px; }
 .process-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
 .process-form > label { display: grid; gap: 4px; color: var(--muted); font-size: .86rem; }
 .process-form input[type=number] { width: 76px; }
