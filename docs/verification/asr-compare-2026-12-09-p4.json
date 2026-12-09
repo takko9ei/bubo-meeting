@@ -1,0 +1,359 @@
+{
+  "version": 2,
+  "started_at": "2026-12-09T09:12:22+00:00",
+  "platform": {
+    "system": "Darwin",
+    "arch": "arm64",
+    "version": "27.2.1"
+  },
+  "options": {
+    "qwen_profile": "both",
+    "warmup": true,
+    "long_zh": true,
+    "meeting_only": false
+  },
+  "setup": {
+    "host": {
+      "status": "ok"
+    },
+    "glossary": {
+      "status": "ok"
+    },
+    "qwen_mlx": {
+      "status": "ok"
+    },
+    "qwen3-asr-1.7b-mlx+forcedaligner-0.6b": {
+      "status": "ok"
+    },
+    "qwen3-asr-1.7b-8bit-mlx+forcedaligner-0.6b": {
+      "status": "ok"
+    },
+    "whisper-large-v3-turbo-metal": {
+      "status": "ok"
+    }
+  },
+  "samples": {
+    "sherpa-four-speakers-zh": {
+      "kind": "public",
+      "status": "ok",
+      "language": "zh"
+    },
+    "sherpa-four-speakers-zh-600s": {
+      "kind": "synthetic",
+      "status": "ok",
+      "language": "zh"
+    },
+    "librispeech-1089-134686-0000": {
+      "kind": "public",
+      "status": "ok",
+      "language": "en"
+    },
+    "fleurs-ja-dev-10411584430488337925": {
+      "kind": "public",
+      "status": "ok",
+      "language": "ja"
+    }
+  },
+  "runs": [
+    {
+      "sample": "sherpa-four-speakers-zh",
+      "language": "zh",
+      "engine": "qwen3-asr-1.7b-mlx+forcedaligner-0.6b",
+      "status": "ok",
+      "asr_s": 5.017995333037106,
+      "alignment_s": 0.8225188749784138,
+      "model_load_s": 12.34540350001771,
+      "warmup_s": 6.67984487497597,
+      "chunks": 3,
+      "aligned_chunks": 3,
+      "truncated_chunks": 0,
+      "mlx_peak_active_bytes": 6306855126,
+      "asr_rtf": 0.08825069751464237,
+      "alignment_rtf": 0.014465510551176747,
+      "audio_s": 56.8606875,
+      "process_wall_s": 25.73446883301949,
+      "peak_rss_bytes": 2274394112,
+      "warnings": [],
+      "inference_s": 5.84051420801552,
+      "rtf": 0.10271620806581912,
+      "error_rate": {
+        "name": "CER",
+        "edits": 1,
+        "reference_units": 133,
+        "value": 0.007518796992481203
+      },
+      "word_onset_error": null,
+      "slower_stage": "asr",
+      "alignment_share": 0.1408298731384968,
+      "meets_zh_rtf_target": true
+    },
+    {
+      "sample": "sherpa-four-speakers-zh-600s",
+      "language": "zh",
+      "engine": "qwen3-asr-1.7b-mlx+forcedaligner-0.6b",
+      "status": "ok",
+      "asr_s": 50.04247566705453,
+      "alignment_s": 8.769253582926467,
+      "model_load_s": 3.0326412080030423,
+      "warmup_s": 1.1770297500188462,
+      "chunks": 31,
+      "aligned_chunks": 31,
+      "truncated_chunks": 0,
+      "mlx_peak_active_bytes": 6368272832,
+      "asr_rtf": 0.08340412611175756,
+      "alignment_rtf": 0.014615422638210779,
+      "audio_s": 600.0,
+      "process_wall_s": 63.456633333000354,
+      "peak_rss_bytes": 4123623424,
+      "warnings": [],
+      "inference_s": 58.811729249981,
+      "rtf": 0.09801954874996834,
+      "error_rate": {
+        "name": "CER",
+        "edits": 11,
+        "reference_units": 1330,
+        "value": 0.008270676691729323
+      },
+      "word_onset_error": null,
+      "slower_stage": "asr",
+      "alignment_share": 0.14910722222862202,
+      "meets_zh_rtf_target": true
+    },
+    {
+      "sample": "librispeech-1089-134686-0000",
+      "language": "en",
+      "engine": "qwen3-asr-1.7b-mlx+forcedaligner-0.6b",
+      "status": "ok",
+      "asr_s": 1.9260502080142032,
+      "alignment_s": 0.17443399998592213,
+      "model_load_s": 3.8025491660228,
+      "warmup_s": 2.0256328329851385,
+      "chunks": 1,
+      "aligned_chunks": 1,
+      "truncated_chunks": 0,
+      "mlx_peak_active_bytes": 6202645862,
+      "asr_rtf": 0.18457596626873055,
+      "alignment_rtf": 0.016716243410246488,
+      "audio_s": 10.435,
+      "process_wall_s": 8.320190333004575,
+      "peak_rss_bytes": 4068655104,
+      "warnings": [],
+      "inference_s": 2.1004842080001254,
+      "rtf": 0.201292209678977,
+      "error_rate": {
+        "name": "WER",
+        "edits": 0,
+        "reference_units": 28,
+        "value": 0.0
+      },
+      "word_onset_error": {
+        "matched_words": 26,
+        "reference_words": 28,
+        "mae_ms": 22.307692307692307,
+        "median_ms": 20.0,
+        "max_ms": 60
+      }
+    },
+    {
+      "sample": "fleurs-ja-dev-10411584430488337925",
+      "language": "ja",
+      "engine": "qwen3-asr-1.7b-mlx+forcedaligner-0.6b",
+      "status": "ok",
+      "asr_s": 1.532492500031367,
+      "alignment_s": 0.19714854197809473,
+      "model_load_s": 3.793472791003296,
+      "warmup_s": 4.437240749975899,
+      "chunks": 1,
+      "aligned_chunks": 1,
+      "truncated_chunks": 0,
+      "mlx_peak_active_bytes": 6221668082,
+      "asr_rtf": 0.1264432755801458,
+      "alignment_rtf": 0.01626638135132795,
+      "audio_s": 12.12,
+      "process_wall_s": 10.47158962499816,
+      "peak_rss_bytes": 3770859520,
+      "warnings": [],
+      "inference_s": 1.7296410420094617,
+      "rtf": 0.14270965693147375,
+      "error_rate": {
+        "name": "CER",
+        "edits": 0,
+        "reference_units": 43,
+        "value": 0.0
+      },
+      "word_onset_error": null
+    },
+    {
+      "sample": "sherpa-four-speakers-zh",
+      "language": "zh",
+      "engine": "qwen3-asr-1.7b-8bit-mlx+forcedaligner-0.6b",
+      "status": "ok",
+      "asr_s": 3.479896540986374,
+      "alignment_s": 0.8185364590317477,
+      "model_load_s": 1.1784816659928765,
+      "warmup_s": 1.3442485419800505,
+      "chunks": 3,
+      "aligned_chunks": 3,
+      "truncated_chunks": 0,
+      "mlx_peak_active_bytes": 4434286548,
+      "asr_rtf": 0.06120039510578155,
+      "alignment_rtf": 0.01439547242603684,
+      "audio_s": 56.8606875,
+      "process_wall_s": 7.042748625011882,
+      "peak_rss_bytes": 3795173376,
+      "warnings": [],
+      "inference_s": 4.298433000018122,
+      "rtf": 0.07559586753181839,
+      "error_rate": {
+        "name": "CER",
+        "edits": 1,
+        "reference_units": 133,
+        "value": 0.007518796992481203
+      },
+      "word_onset_error": null,
+      "slower_stage": "asr",
+      "alignment_share": 0.1904267110894358,
+      "meets_zh_rtf_target": true
+    },
+    {
+      "sample": "sherpa-four-speakers-zh-600s",
+      "language": "zh",
+      "engine": "qwen3-asr-1.7b-8bit-mlx+forcedaligner-0.6b",
+      "status": "ok",
+      "asr_s": 34.83228324892116,
+      "alignment_s": 8.73038275106228,
+      "model_load_s": 1.631152457994176,
+      "warmup_s": 0.5925299579976127,
+      "chunks": 31,
+      "aligned_chunks": 31,
+      "truncated_chunks": 0,
+      "mlx_peak_active_bytes": 4494007266,
+      "asr_rtf": 0.0580538054148686,
+      "alignment_rtf": 0.014550637918437132,
+      "audio_s": 600.0,
+      "process_wall_s": 46.1081945830083,
+      "peak_rss_bytes": 3779248128,
+      "warnings": [],
+      "inference_s": 43.56266599998344,
+      "rtf": 0.07260444333330573,
+      "error_rate": {
+        "name": "CER",
+        "edits": 11,
+        "reference_units": 1330,
+        "value": 0.008270676691729323
+      },
+      "word_onset_error": null,
+      "slower_stage": "asr",
+      "alignment_share": 0.2004097442306584,
+      "meets_zh_rtf_target": true
+    },
+    {
+      "sample": "librispeech-1089-134686-0000",
+      "language": "en",
+      "engine": "qwen3-asr-1.7b-8bit-mlx+forcedaligner-0.6b",
+      "status": "ok",
+      "asr_s": 1.1414555000374094,
+      "alignment_s": 0.1735877079772763,
+      "model_load_s": 0.9936213750042953,
+      "warmup_s": 0.8115559579746332,
+      "chunks": 1,
+      "aligned_chunks": 1,
+      "truncated_chunks": 0,
+      "mlx_peak_active_bytes": 4296303830,
+      "asr_rtf": 0.1093872065201159,
+      "alignment_rtf": 0.0166351421156949,
+      "audio_s": 10.435,
+      "process_wall_s": 3.3581067500053905,
+      "peak_rss_bytes": 3995041792,
+      "warnings": [],
+      "inference_s": 1.3150432080146857,
+      "rtf": 0.1260223486358108,
+      "error_rate": {
+        "name": "WER",
+        "edits": 0,
+        "reference_units": 28,
+        "value": 0.0
+      },
+      "word_onset_error": {
+        "matched_words": 26,
+        "reference_words": 28,
+        "mae_ms": 22.307692307692307,
+        "median_ms": 20.0,
+        "max_ms": 60
+      }
+    },
+    {
+      "sample": "fleurs-ja-dev-10411584430488337925",
+      "language": "ja",
+      "engine": "qwen3-asr-1.7b-8bit-mlx+forcedaligner-0.6b",
+      "status": "ok",
+      "asr_s": 1.0858561670174822,
+      "alignment_s": 0.1967105410003569,
+      "model_load_s": 1.1534127079939935,
+      "warmup_s": 0.7614490000123624,
+      "chunks": 1,
+      "aligned_chunks": 1,
+      "truncated_chunks": 0,
+      "mlx_peak_active_bytes": 4315326050,
+      "asr_rtf": 0.08959209298824111,
+      "alignment_rtf": 0.016230242656795124,
+      "audio_s": 12.12,
+      "process_wall_s": 3.542364875000203,
+      "peak_rss_bytes": 4183539712,
+      "warnings": [],
+      "inference_s": 1.2825667080178391,
+      "rtf": 0.10582233564503624,
+      "error_rate": {
+        "name": "CER",
+        "edits": 0,
+        "reference_units": 43,
+        "value": 0.0
+      },
+      "word_onset_error": null
+    },
+    {
+      "sample": "sherpa-four-speakers-zh",
+      "language": "zh",
+      "engine": "whisper-large-v3-turbo-metal",
+      "status": "failed",
+      "reason": "Whisper 推理：进程退出码 -9（SIGKILL）",
+      "returncode": -9,
+      "peak_rss_bytes": 32768,
+      "stderr_tail": "",
+      "stdout_tail": ""
+    },
+    {
+      "sample": "librispeech-1089-134686-0000",
+      "language": "en",
+      "engine": "whisper-large-v3-turbo-metal",
+      "status": "failed",
+      "reason": "Whisper 推理：进程退出码 -9（SIGKILL）",
+      "returncode": -9,
+      "peak_rss_bytes": 32768,
+      "stderr_tail": "",
+      "stdout_tail": ""
+    },
+    {
+      "sample": "fleurs-ja-dev-10411584430488337925",
+      "language": "ja",
+      "engine": "whisper-large-v3-turbo-metal",
+      "status": "ok",
+      "metal_active": true,
+      "audio_s": 12.12,
+      "process_wall_s": 11.777715124975657,
+      "peak_rss_bytes": 1831469056,
+      "warnings": [],
+      "inference_s": 1.98841475,
+      "rtf": 0.16406062293729373,
+      "error_rate": {
+        "name": "CER",
+        "edits": 0,
+        "reference_units": 43,
+        "value": 0.0
+      },
+      "word_onset_error": null
+    }
+  ],
+  "glossary_terms": 11,
+  "status": "partial"
+}
