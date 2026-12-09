@@ -9,12 +9,19 @@
 
 - Tauri 使用 `entitlements.plist` 对应用签入 `com.apple.security.device.audio-input = true`。macOS CI 提取应用签名内的 entitlement 并检查布尔值。 [Tauri 2 打包规范](https://v2.tauri.app/distribute/macos-application-bundle/#entitlements)
 - 开始录音与麦克风测试在打开输入前检查 macOS 授权状态。首次使用由 AVFoundation 显式发起授权，采集计时从输入流启动后开始。 [Apple 授权流程](https://developer.apple.com/documentation/bundleresources/requesting-authorization-for-media-capture-on-macos)
-- 打开设备、启动流、收到输入错误或启动后两秒持续零电平时，界面显示「麦克风未授权或不可用」和诊断详情。「打开系统设置」进入 macOS 麦克风隐私页。零电平提示出现后录音仍会继续，以便保留随后收到的音频。
+- 打开设备、启动流、收到输入错误或启动后两秒持续零电平时，界面显示「麦克风未授权或不可用」和诊断详情。「打开系统设置」进入 macOS 麦克风隐私页。设备列表为空时也可尝试系统默认输入并查看错误。零电平提示出现后录音仍会继续，以便保留随后收到的音频。
 - 「麦克风测试」使用所选输入设备采集三秒，经与录音相同的电平计算每 50 ms 更新波形，PCM 仅在内存中处理。测试无信号或输入失败时显示同一诊断横幅。
 
 ## 验证
 
-macOS Actions 结果及签名摘录待本 PR 构建完成后补入。
+- Linux 上 `cargo test --locked` 通过 22 项，`BUBO_EXPECT_NO_AUDIO=1 cargo test --locked -p bubo-core --all-features` 通过 26 项，含无回调、零电平时限、非零样本和底层错误映射测试。`cargo check --locked -p bubo-desktop` 通过。
+- `npm --prefix apps/desktop test` 通过 5 项，覆盖设置入口、麦克风测试电平和失败横幅。`npm --prefix apps/desktop run build` 和 `actionlint .github/workflows/build-macos.yml` 均通过。 [Linux CI](https://github.com/takko9ei/bubo-meeting/actions/runs/48247739580/job/148110441812)
+
+macOS Actions 在 `f5e4174` 上完成 arm64 应用构建、麦克风 entitlement 校验和签名验证，成功上传 ZIP。日志中 `codesign -d --entitlements - --xml` 的输出摘录如下。 [Actions run](https://github.com/takko9ei/bubo-meeting/actions/runs/48247739580) · [macOS 日志](https://github.com/takko9ei/bubo-meeting/actions/runs/48247739580/job/148110441492) · [应用 ZIP](https://github.com/takko9ei/bubo-meeting/actions/runs/48247739580/artifacts/16256943191)
+
+```xml
+<dict><key>com.apple.security.device.audio-input</key><true/></dict>
+```
 
 ## 待实机验证
 
