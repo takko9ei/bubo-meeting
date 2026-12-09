@@ -201,7 +201,6 @@ pub fn list_meetings(state: State<'_, Desktop>) -> Result<Vec<Meeting>> {
 pub fn open_meeting(state: State<'_, Desktop>, meeting: MeetingId) -> Result<MeetingView> {
     let activity = state.activity()?;
     let mut store = state.store()?;
-    let data = store.meeting_data(meeting).map_err(display)?;
     let directory = store.meeting_directory(meeting).map_err(display)?;
     let audio = audio_status(&directory)?;
     if activity
@@ -212,6 +211,7 @@ pub fn open_meeting(state: State<'_, Desktop>, meeting: MeetingId) -> Result<Mee
             .finalize_recording_marks(meeting, audio.total_duration_ms)
             .map_err(display)?;
     }
+    let data = store.meeting_data(meeting).map_err(display)?;
     let segments = export::transcript(&data);
     Ok(MeetingView {
         data,
@@ -261,13 +261,13 @@ pub async fn start_recording(
         drop(store);
         let events = app.clone();
         let handle = CaptureHandle::start(directory, device, move |event| match event {
-            CaptureEvent::State(state) => {
+            CaptureEvent::State(state, elapsed_ms) => {
                 let _ = events.emit(
                     "recording-state",
                     RecordingStatus {
                         meeting,
                         state,
-                        elapsed_ms: 0,
+                        elapsed_ms,
                     },
                 );
             }

@@ -128,7 +128,7 @@ impl Checkpoints<'_> {
         serde_json::to_writer(
             &mut body,
             &Checkpoint {
-                audio: self.audio,
+                audio: self.audio.clone(),
                 options,
                 value,
             },

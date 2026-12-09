@@ -316,8 +316,10 @@ impl Store {
 
     pub fn finalize_recording_marks(&mut self, id: MeetingId, duration_ms: u64) -> Result<()> {
         self.update_data(id, |tx| {
-            append_recording_marks(tx, id, duration_ms)?;
-            realign_words(tx, id)
+            if append_recording_marks(tx, id, duration_ms)? {
+                realign_words(tx, id)?;
+            }
+            Ok(())
         })
     }
 
@@ -782,7 +784,7 @@ fn project_words(connection: &Connection, id: MeetingId, words: &mut [Word]) -> 
     Ok(())
 }
 
-fn append_recording_marks(tx: &Transaction<'_>, id: MeetingId, duration_ms: u64) -> Result<()> {
+fn append_recording_marks(tx: &Transaction<'_>, id: MeetingId, duration_ms: u64) -> Result<bool> {
     let switches: Vec<(u64, Option<ParticipantId>)> = select(
         tx,
         "SELECT at_ms, participant_id FROM recording_switches WHERE meeting_id=?1 AND at_ms<?2 ORDER BY at_ms",
@@ -793,14 +795,16 @@ fn append_recording_marks(tx: &Transaction<'_>, id: MeetingId, duration_ms: u64)
         "INSERT INTO speaker_marks(meeting_id, position, participant_id, start_ms, end_ms)
          SELECT ?1, COALESCE(MAX(position)+1,0), ?2, ?3, ?4 FROM speaker_marks WHERE meeting_id=?1",
     )?;
+    let mut added = false;
     for (index, (start, participant)) in switches.iter().enumerate() {
         if let Some(participant) = participant {
             let end = switches.get(index + 1).map_or(duration_ms, |next| next.0);
             insert.execute(params![id, participant, start, end])?;
+            added = true;
         }
     }
     tx.execute("DELETE FROM recording_switches WHERE meeting_id=?1", [id])?;
-    Ok(())
+    Ok(added)
 }
 
 fn realign_words(tx: &Transaction<'_>, id: MeetingId) -> Result<()> {

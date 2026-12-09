@@ -13,10 +13,10 @@ use std::{
 };
 
 use cpal::{
-    Device, DeviceId, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
+    Device, DeviceId, FromSample, Host, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     audio::{Resampler, WavChunkWriter, clear_empty_recording},
@@ -31,7 +31,9 @@ pub struct InputDevice {
 }
 
 pub fn input_devices() -> Vec<InputDevice> {
-    let host = cpal::default_host();
+    let Ok(host) = audio_host() else {
+        return Vec::new();
+    };
     let default = host
         .default_input_device()
         .and_then(|device| device.id().ok());
@@ -41,6 +43,11 @@ pub fn input_devices() -> Vec<InputDevice> {
     devices
         .filter_map(|device| {
             let id = device.id().ok()?;
+            // ALSA may advertise capture hints whose PCM cannot actually be opened.
+            #[cfg(target_os = "linux")]
+            if id.id() == "null" || device.default_input_config().is_err() {
+                return None;
+            }
             let description = device.description().ok()?;
             Some(InputDevice {
                 is_default: Some(&id) == default.as_ref(),
@@ -51,6 +58,17 @@ pub fn input_devices() -> Vec<InputDevice> {
         .collect()
 }
 
+fn audio_host() -> std::result::Result<Host, cpal::Error> {
+    #[cfg(target_os = "linux")]
+    return cpal::host_from_id(cpal::HostId::Alsa);
+
+    #[cfg(target_os = "macos")]
+    return cpal::host_from_id(cpal::HostId::CoreAudio);
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Ok(cpal::default_host())
+}
+
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureControl {
@@ -59,10 +77,8 @@ pub enum CaptureControl {
     Stop,
 }
 
-use serde::Deserialize;
-
 pub enum CaptureEvent {
-    State(RecordingState),
+    State(RecordingState, u64),
     Level(Level),
     Error(String),
 }
@@ -161,7 +177,7 @@ struct Input {
 }
 
 fn selected_device(selected: Option<&str>) -> io::Result<Device> {
-    let host = cpal::default_host();
+    let host = audio_host().map_err(io::Error::other)?;
     let device = match selected {
         Some(id) => host.device_by_id(&id.parse().map_err(io::Error::other)?),
         None => host.default_input_device(),
@@ -269,7 +285,10 @@ fn drive(
 ) {
     let state = |state: RecordingState, code| {
         snapshot.state.store(code, Ordering::Release);
-        emit(CaptureEvent::State(state));
+        emit(CaptureEvent::State(
+            state,
+            snapshot.elapsed_ms.load(Ordering::Acquire),
+        ));
     };
     let ingest = |session: &mut Recording<WavChunkWriter>, pcm: &[i16]| {
         session.input(pcm, |level| emit(CaptureEvent::Level(level)))?;
