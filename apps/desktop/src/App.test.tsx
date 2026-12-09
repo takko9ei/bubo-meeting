@@ -35,7 +35,7 @@ beforeEach(() => {
   initial = {
     acknowledged: true, meetings: [meeting], recording: null, recording_switches: [], processing: null, importing: null,
     summary_enabled: true, asr_model: 'large_v3_turbo',
-    preferences: { codex_path: '', summary_timeout_secs: 300, chinese_prompt: true, restore_punctuation: true, glossary: ['SSQ', 'ROS'] },
+    preferences: { codex_path: '', codex_model: '', summary_timeout_secs: 300, chinese_prompt: true, restore_punctuation: true, glossary: ['SSQ', 'ROS'] },
   }
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'bootstrap') return initial
@@ -244,6 +244,7 @@ describe('Bubo Meeting', () => {
           view.meeting = { ...view.meeting, title: '设计方案确认' }
           view.summary = {
             title: '设计方案确认',
+            codex_fallback_model: 'gpt-6-luna',
             overview: [], topics: [], conclusions: [], actions: [], open_questions: [],
             viewpoints: [{
               text: '建议确认设计方案。', speaker: '小林',
@@ -270,6 +271,7 @@ describe('Bubo Meeting', () => {
     fireEvent.click(screen.getByRole('button', { name: '重试纪要' }))
     fireEvent.click(screen.getByRole('button', { name: '确认并生成' }))
     expect(await screen.findByText(/引用未核实/)).toBeTruthy()
+    expect(screen.getByText('gpt-6-luna')).toBeTruthy()
     expect(screen.getByRole('heading', { name: '设计方案确认' })).toBeTruthy()
     expect(within(screen.getByRole('navigation', { name: '选择会议' })).getByRole('button', { name: /设计方案确认/ })).toBeTruthy()
     expect(invoke).toHaveBeenCalledWith('generate_summary', { meeting: 17, consent: true, progress: expect.anything() })
@@ -312,8 +314,8 @@ describe('Bubo Meeting', () => {
     expect(screen.getByText(/已用时 00:00:00/)).toBeTruthy()
     act(() => report('waiting_for_model'))
     expect(screen.getByText('等待模型')).toBeTruthy()
-    act(() => report({ trying_connection: 2 }))
-    expect(screen.getByText('正在尝试备用连接方式（第 2 组）')).toBeTruthy()
+    act(() => report({ checking_connection: 2 }))
+    expect(screen.getByText('正在自检 Codex 连接（第 2 组）')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /另一场会议/ }))
     await screen.findByRole('heading', { name: '另一场会议' })
     act(() => report('checking_citations'))
@@ -349,9 +351,12 @@ describe('Bubo Meeting', () => {
     expect(await screen.findByText('未找到 Codex')).toBeTruthy()
     expect(screen.getByText('纪要参数组 默认参数 · 应用默认')).toBeTruthy()
     expect((screen.getByLabelText('术语表') as HTMLTextAreaElement).value).toBe('SSQ\nROS')
-    expect((screen.getByLabelText('每组纪要生成超时（秒）') as HTMLInputElement).value).toBe('300')
+    expect((screen.getByLabelText('纪要生成总时限（秒）') as HTMLInputElement).value).toBe('300')
     fireEvent.change(screen.getByLabelText('Codex CLI 路径'), { target: { value: '/opt/test/bin/codex' } })
-    fireEvent.change(screen.getByLabelText('每组纪要生成超时（秒）'), { target: { value: '90' } })
+    expect((screen.getByLabelText('Codex 模型') as HTMLSelectElement).value).toBe('auto')
+    fireEvent.change(screen.getByLabelText('Codex 模型'), { target: { value: 'fixed' } })
+    fireEvent.change(screen.getByLabelText('模型名称'), { target: { value: 'gpt-6.2-sol' } })
+    fireEvent.change(screen.getByLabelText('纪要生成总时限（秒）'), { target: { value: '90' } })
     fireEvent.change(screen.getByLabelText('术语表'), { target: { value: ' HRV \n\nSRT' } })
     fireEvent.click(screen.getByLabelText(/中文 Whisper 标点提示/))
     fireEvent.click(screen.getByLabelText('转录后自动补全中文标点'))
@@ -362,7 +367,7 @@ describe('Bubo Meeting', () => {
     expect(screen.getByText('来源 手动指定')).toBeTruthy()
     expect(screen.getByText('纪要参数组 允许用户配置 · 桥接脚本验证')).toBeTruthy()
     expect(saved).toEqual({
-      codex_path: '/opt/test/bin/codex', summary_timeout_secs: 90,
+      codex_path: '/opt/test/bin/codex', codex_model: 'gpt-6.2-sol', summary_timeout_secs: 90,
       chinese_prompt: false, restore_punctuation: false, glossary: ['HRV', 'SRT'],
     })
   })
@@ -382,7 +387,7 @@ describe('Bubo Meeting', () => {
         report = (args as { progress: { onmessage: (stage: SummaryStage) => void } }).progress.onmessage
         return new Promise(resolve => {
           finish = () => resolve({ ...status, summary_profile: 'respect_user_rules', summary_profile_source: 'auto',
-            connection_report: text, connection_options: { plain_output: true } })
+            connection_report: text, fallback_model: 'gpt-6.1-sol', connection_options: { plain_output: true } })
         })
       }
       return fallback(command, args)
@@ -399,6 +404,7 @@ describe('Bubo Meeting', () => {
     expect(await screen.findByText('纪要参数组 允许用户规则 · 自动探测')).toBeTruthy()
     expect(button.disabled).toBe(false)
     expect(screen.getByText('普通输出')).toBeTruthy()
+    expect(screen.getByText('gpt-6.1-sol')).toBeTruthy()
     fireEvent.click(screen.getByText('查看连接自检报告'))
     fireEvent.click(screen.getByRole('button', { name: '复制诊断文本' }))
     expect(await screen.findByText('已复制')).toBeTruthy()

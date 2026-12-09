@@ -8,7 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::discovery::PROXY_NAMES;
+use super::{
+    SummaryError, classify_message, discovery::PROXY_NAMES, error_event, model_id,
+    stream_disconnected,
+};
 
 const EVENT_LIMIT: usize = 50;
 
@@ -141,6 +144,25 @@ impl LaunchDiagnostics {
         diagnostic
     }
 
+    pub(super) fn record_model(&mut self, model: Option<&str>, provider: &str, https: bool) {
+        let model = self.redact_secrets(model.unwrap_or("由 CLI 选择"));
+        let provider = self.redact_secrets(provider);
+        let transport = if https {
+            "强制 HTTPS"
+        } else {
+            "provider 默认"
+        };
+        self.description.push_str(&format!(
+            "\n生效模型：{model}\n模型提供方：{provider}\n传输设置：{transport}"
+        ));
+    }
+
+    fn matches_prompt(&self, line: &str) -> bool {
+        self.redaction
+            .as_ref()
+            .is_none_or(|pattern| pattern.is_match(line))
+    }
+
     pub(super) fn redact(&self, message: &str) -> String {
         if self
             .redaction
@@ -184,19 +206,17 @@ fn input_fragments(value: &serde_json::Value, patterns: &mut Vec<String>) {
 }
 
 #[derive(Default)]
-pub(super) struct Events {
-    types: Vec<&'static str>,
-    first_agent_message: Option<Duration>,
+pub(super) struct OutputLines {
     pending: Vec<u8>,
     scanned: u64,
 }
 
-impl Events {
+impl OutputLines {
     pub(super) fn read(
         &mut self,
         reader: &mut BufReader<std::fs::File>,
-        start: Instant,
         finished: bool,
+        mut visit: impl FnMut(&[u8]),
     ) -> io::Result<()> {
         loop {
             let read = reader
@@ -210,38 +230,172 @@ impl Events {
             if !self.pending.ends_with(b"\n") && !finished {
                 return Ok(());
             }
-            if let Ok(event) = serde_json::from_slice::<serde_json::Value>(&self.pending)
-                && let Some(kind) = event["type"].as_str()
-            {
-                if self.types.len() < EVENT_LIMIT {
-                    self.types.push(event_type(kind));
-                }
-                if self.first_agent_message.is_none()
-                    && (kind == "agent_message"
-                        || (matches!(kind, "item.started" | "item.updated" | "item.completed")
-                            && event["item"]["type"] == "agent_message"))
-                {
-                    self.first_agent_message = Some(start.elapsed());
-                }
-            }
+            visit(&self.pending);
             self.pending.clear();
         }
     }
+}
 
-    pub(super) fn description(&self, json: bool) -> String {
-        let events = if !json {
-            "未启用 --json".into()
-        } else if self.types.is_empty() {
+#[derive(Default)]
+pub(super) struct Events {
+    types: Vec<&'static str>,
+    first_agent_message: Option<Duration>,
+    last_event: Option<Instant>,
+    turn_started: bool,
+    fallback: bool,
+    pub(super) classified_error: Option<SummaryError>,
+    pub(super) disconnects: usize,
+    human_header: bool,
+    pub(super) model: Option<String>,
+    provider: Option<String>,
+}
+
+impl Events {
+    fn record(&mut self, kind: &'static str) {
+        if self.types.len() < EVENT_LIMIT {
+            self.types.push(kind);
+        }
+    }
+
+    pub(super) fn observe_json(&mut self, line: &[u8], start: Instant) {
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
+            return;
+        };
+        let Some(kind) = event["type"].as_str() else {
+            return;
+        };
+        self.last_event = Some(Instant::now());
+        self.turn_started |= kind == "turn.started";
+        self.record(event_type(kind));
+        if self.first_agent_message.is_none()
+            && (kind == "agent_message"
+                || (matches!(kind, "item.started" | "item.updated" | "item.completed")
+                    && event["item"]["type"] == "agent_message"))
+        {
+            self.first_agent_message = Some(start.elapsed());
+        }
+        if let Some((_, message)) = error_event(&event) {
+            self.observe_diagnostic(message);
+            self.observe_reroute(message);
+        }
+    }
+
+    fn observe_reroute(&mut self, message: &str) {
+        if let Some((_, target)) = message
+            .strip_prefix("model rerouted: ")
+            .and_then(|message| message.split_once(" -> "))
+            && let Some(model) = target.split_whitespace().next().and_then(model_id)
+        {
+            self.model = Some(model.to_owned());
+        }
+    }
+
+    pub(super) fn observe_stderr(&mut self, line: &[u8], json: bool, launch: &LaunchDiagnostics) {
+        let Ok(line) = std::str::from_utf8(line) else {
+            return;
+        };
+        let line = line.trim();
+        if !json {
+            if line.starts_with("OpenAI Codex v") && super::version_line(line).is_some() {
+                self.human_header = true;
+                self.record("CLI 启动");
+            } else if line == "user" && self.human_header {
+                self.human_header = false;
+                self.record("已写出启动摘要");
+            } else if self.human_header {
+                for (prefix, observed) in [
+                    ("model: ", &mut self.model),
+                    ("provider: ", &mut self.provider),
+                ] {
+                    if let Some(value) = line.strip_prefix(prefix).and_then(model_id) {
+                        *observed = Some(value.to_owned());
+                    }
+                }
+            }
+            if !launch.matches_prompt(line) {
+                self.observe_reroute(line);
+            }
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(message) = lower
+            .strip_prefix("error: ")
+            .or_else(|| lower.strip_prefix("warning: "))
+            && !launch.matches_prompt(line)
+        {
+            if !json {
+                self.record(if lower.starts_with("error: ") {
+                    "error"
+                } else {
+                    "warning"
+                });
+            }
+            self.observe_diagnostic(message);
+        }
+    }
+
+    fn observe_diagnostic(&mut self, message: &str) {
+        self.fallback |= message
+            .to_ascii_lowercase()
+            .contains("falling back from websockets to https transport");
+        self.disconnects += usize::from(stream_disconnected(message));
+        let kind = classify_message(message);
+        if kind != SummaryError::Execution
+            && !matches!(
+                self.classified_error,
+                Some(SummaryError::Quota | SummaryError::LoggedOut)
+            )
+            && (self.classified_error != Some(SummaryError::Capacity)
+                || kind != SummaryError::InvalidOutput)
+        {
+            self.classified_error = Some(kind);
+        }
+    }
+
+    pub(super) fn immediate_error(&self) -> Option<SummaryError> {
+        self.classified_error.filter(|kind| {
+            matches!(
+                kind,
+                SummaryError::Quota | SummaryError::LoggedOut | SummaryError::Capacity
+            )
+        })
+    }
+
+    pub(super) fn silent(&self, timeout: Duration) -> bool {
+        self.turn_started
+            && self
+                .last_event
+                .is_some_and(|event| event.elapsed() >= timeout)
+    }
+
+    pub(super) fn description(&self, json: bool, launch: &LaunchDiagnostics) -> String {
+        let events = if self.types.is_empty() {
             "（无）".into()
         } else {
             self.types.join(" → ")
         };
         let first = match (json, self.first_agent_message) {
-            (false, _) => "不可观测（普通输出）".into(),
+            (false, _) => "普通输出无此事件".into(),
             (true, None) => "从未出现".into(),
             (true, Some(at)) => format!("{:.3} 秒", at.as_secs_f64()),
         };
-        format!("JSON 事件（前 50 条）：{events}\n首个 agent_message：{first}")
+        let format = if json { "JSON" } else { "普通输出" };
+        let fallback = if self.fallback { "有" } else { "未观察到" };
+        let mut description = format!(
+            "{format} 事件（前 50 条）：{events}\n首个 agent_message：{first}\nWebSocket → HTTPS fallback：{fallback}"
+        );
+        if let Some(model) = &self.model {
+            description.push_str(&format!(
+                "\nCLI 报告的模型：{}",
+                launch.redact_secrets(model)
+            ));
+        }
+        if let Some(provider) = &self.provider {
+            description.push_str(&format!(
+                "\nCLI 报告的提供方：{}",
+                launch.redact_secrets(provider)
+            ));
+        }
+        description
     }
 }
 

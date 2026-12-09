@@ -7,18 +7,28 @@ use std::{
 };
 
 use super::{
-    Codex, ConnectionOptions, Environment, Invocation, LaunchDiagnostics, RunControl,
+    Codex, CodexStatus, ConnectionOptions, Environment, Invocation, LaunchDiagnostics, RunControl,
     SummaryFailure, SummaryProfile, discovery::ShellRuntime,
 };
 
 pub(super) const ANSWER_FILE: &str = "answer.json";
 const SCHEMA_FILE: &str = "schema.json";
 
+#[derive(Clone, Copy)]
 pub(crate) struct Connection<'a> {
     pub(crate) environment: &'a Environment,
     pub(crate) profile: SummaryProfile,
     pub(crate) options: ConnectionOptions,
+    pub(crate) config: &'a super::ModelConfig,
+    pub(crate) model: Option<&'a str>,
     pub(crate) shell: Option<&'a ShellRuntime>,
+}
+
+impl<'a> Connection<'a> {
+    pub(crate) fn effective_model(&self) -> (Option<&'a str>, &'a str) {
+        self.config
+            .effective(self.profile, self.options, self.model)
+    }
 }
 
 pub(crate) struct Prompt<'a> {
@@ -43,6 +53,29 @@ impl Reply {
 }
 
 impl Codex {
+    pub(crate) fn primary_connection<'a>(
+        &'a self,
+        environment: &'a Environment,
+        status: &CodexStatus,
+        config: &'a super::ModelConfig,
+        shell: Option<&'a ShellRuntime>,
+    ) -> Connection<'a> {
+        let mut profile = status.summary_profile.unwrap_or_default();
+        if profile == SummaryProfile::Default {
+            profile = SummaryProfile::UserConfig;
+        }
+        let mut options = status.connection_options;
+        options.no_model_overrides |= profile.overrides_provider();
+        Connection {
+            environment,
+            profile,
+            options,
+            config,
+            model: self.selected_model.as_deref(),
+            shell,
+        }
+    }
+
     pub(crate) fn capture_shell(
         &self,
         environment: &Environment,
@@ -91,6 +124,17 @@ impl Codex {
         }
         let options = connection.options;
         options.apply_profile(connection.profile, &mut command);
+        let (model, provider) = connection.effective_model();
+        if let Some(model) = connection.model {
+            command.args(["-m", model]);
+        }
+        let https = options.force_https && connection.config.can_force_https(provider);
+        if https {
+            command.args([
+                "-c",
+                &format!("model_providers.{provider}.supports_websockets=false"),
+            ]);
+        }
         if !options.plain_output {
             command.arg("--json");
         }
@@ -103,32 +147,23 @@ impl Codex {
             .arg("--output-last-message")
             .arg(file_arg(ANSWER_FILE));
         let input = setup_input(&mut command, path, options.prompt_argument, prompt.text)?;
-        let launch = LaunchDiagnostics::capture(
+        let mut launch = LaunchDiagnostics::capture(
             &mut command,
             prompt.text,
             prompt.transcript_chars,
             input.is_none(),
         );
-        let mut result = Invocation::run_inner(
+        launch.record_model(model, provider, https);
+        let response = Invocation::run_inner(
             &mut command,
             input,
             Invocation::SUMMARY_STAGE,
             timeout,
             control,
-            Some((&launch, !options.plain_output)),
+            Some((&launch, !options.plain_output, super::SILENCE_TIMEOUT)),
         );
-        if let Err(error) = &mut result {
-            if fs::metadata(path.join(ANSWER_FILE)).is_ok_and(|file| file.len() > 0) {
-                error.retry_connection = false;
-            }
-            self.log_failure(
-                error.kind,
-                connection.environment.version.as_deref(),
-                &error.log_detail,
-            );
-        }
         Ok(Reply {
-            response: result?,
+            response: response?,
             directory,
         })
     }

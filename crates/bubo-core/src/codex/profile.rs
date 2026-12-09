@@ -24,6 +24,12 @@ pub(super) struct DetectedProfile {
     pub(super) options: ConnectionOptions,
     #[serde(default)]
     pub(super) version: Option<String>,
+    #[serde(default)]
+    pub(super) model: Option<String>,
+    #[serde(default)]
+    pub(super) provider: Option<String>,
+    #[serde(default)]
+    pub(super) requested_model: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -31,25 +37,13 @@ pub(super) struct ConnectionReport {
     pub(super) path: PathBuf,
     pub(super) version: String,
     pub(super) text: String,
+    #[serde(default)]
+    pub(super) fallback_model: Option<String>,
+    #[serde(default)]
+    pub(super) requested_model: Option<String>,
 }
 
 impl SummaryProfile {
-    pub(crate) fn alternatives(self) -> &'static [Self] {
-        const PROFILES: &[SummaryProfile] = &[
-            SummaryProfile::UserConfig,
-            SummaryProfile::RespectUserConfig,
-            SummaryProfile::RespectUserRules,
-            SummaryProfile::Minimal,
-        ];
-        match self {
-            Self::Default => PROFILES,
-            Self::UserConfig | Self::DefaultSandbox | Self::DefaultProvider => &PROFILES[1..],
-            Self::RespectUserConfig => &PROFILES[2..],
-            Self::RespectUserRules => &PROFILES[3..],
-            Self::Minimal => &[],
-        }
-    }
-
     pub(super) fn from_bridge<'a, D>(deserializer: D) -> Result<Option<Self>, D::Error>
     where
         D: serde::Deserializer<'a>,
@@ -87,9 +81,8 @@ impl SummaryProfile {
             .take_while(|arg| *arg != "--json")
     }
 
-    pub(crate) fn overrides_model(self) -> bool {
-        self.args()
-            .any(|arg| arg.starts_with("model_provider=") || matches!(arg, "-m" | "--model"))
+    pub(crate) fn overrides_provider(self) -> bool {
+        self.args().any(|arg| arg.starts_with("model_provider="))
     }
 }
 
@@ -102,6 +95,7 @@ pub struct ConnectionOptions {
     pub app_work_directory: bool,
     pub login_shell: bool,
     pub no_model_overrides: bool,
+    pub force_https: bool,
 }
 
 impl ConnectionOptions {

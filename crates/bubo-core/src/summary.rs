@@ -1,6 +1,9 @@
 mod connection_check;
 
-use std::{collections::HashSet, time::Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -22,7 +25,9 @@ pub use crate::codex::{
     Codex, CodexSource, CodexStatus, SummaryError, SummaryFailure, SummaryProfile,
 };
 
-use crate::codex::{Connection, ConnectionOptions, Prompt, Reply, RunControl};
+use crate::codex::{Connection, Prompt, Reply, RunControl};
+
+const FORMAL_GROUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,7 +35,6 @@ pub enum SummaryStage {
     Preflight,
     WaitingForModel,
     CheckingCitations,
-    TryingConnection(usize),
     CheckingConnection(usize),
     ConnectionAdjusted,
 }
@@ -95,105 +99,70 @@ impl Codex {
         if data.words.is_empty() {
             return Err(SummaryError::NoTranscript.into());
         }
-        let mut control = RunControl::new(self.timeout, cancel);
+        let control = RunControl::new(self.timeout, cancel);
         report(SummaryStage::Preflight);
-        let start = Instant::now();
+        let started = Instant::now();
         let executable = self.preflight(status, false, &control);
-        self.log_elapsed("预检", start, status.version.as_deref(), &executable);
-        let executable = executable?;
-        let first = status.summary_profile.unwrap_or_default();
-        let options = status.connection_options;
-        let shell = if options.login_shell {
+        self.log_elapsed("预检", started, status.version.as_deref(), &executable);
+        let (executable, config) = executable?;
+        let shell = if status.connection_options.login_shell {
             self.capture_shell(&executable, &control)
         } else {
             None
         };
-        let mut earlier_failures = Vec::new();
-        let alternatives = first.alternatives();
-        for (index, profile) in std::iter::once(first)
-            .chain(alternatives.iter().copied())
-            .enumerate()
-        {
-            if index == 0 {
-                report(SummaryStage::WaitingForModel);
-            } else {
-                control = RunControl::new(self.timeout, cancel);
-                control.check()?;
-                report(SummaryStage::TryingConnection(index + 1));
+        let connection = self.primary_connection(&executable, status, &config, shell.as_ref());
+        report(SummaryStage::WaitingForModel);
+        let mut trace = AttemptTrace::default();
+        let first = self.generate_for_connection(
+            data,
+            &connection,
+            &control.capped(FORMAL_GROUP_TIMEOUT),
+            &mut report,
+            Some(&mut trace),
+        );
+
+        let mut error = match first {
+            Ok(summary) => return Ok(summary),
+            Err(error)
+                if matches!(
+                    error.kind,
+                    SummaryError::Capacity
+                        | SummaryError::Timeout
+                        | SummaryError::Execution
+                        | SummaryError::InvalidOutput
+                ) =>
+            {
+                error
             }
-            let connection = Connection {
-                environment: &executable,
-                profile,
-                options,
-                shell: shell.as_ref(),
+            Err(error) => return Err(error),
+        };
+        if let Err(kind) = control.check() {
+            return if kind == SummaryError::Cancelled {
+                Err(kind.into())
+            } else {
+                Err(error)
             };
-            let mut failed_request = None;
-            self.log(
-                None,
-                status.version.as_deref(),
-                &format!("连接方式：第 {} 组（{profile:?}）", index + 1),
-            );
-            let result = self.generate_for_connection(
-                data,
-                &connection,
-                &control,
-                &mut report,
-                &mut failed_request,
-            );
-            match result {
-                Ok(summary) => {
-                    control.check()?;
-                    if index > 0 {
-                        self.save_summary_profile(&executable, profile, options, status)?;
-                    }
-                    return Ok(summary);
+        }
+        match self.diagnose(
+            data,
+            connection,
+            &control,
+            &mut report,
+            Some((&error, &trace)),
+        ) {
+            (Ok(summary), _) => {
+                report(SummaryStage::ConnectionAdjusted);
+                Ok(summary)
+            }
+            (Err(diagnostic_error), report) => {
+                if diagnostic_error.kind != SummaryError::Execution {
+                    error = diagnostic_error;
                 }
-                Err(mut error) => {
-                    let retry = if index == 0 {
-                        error.retry_connection
-                    } else {
-                        matches!(error.kind, SummaryError::Execution | SummaryError::Timeout)
-                    };
-                    if !retry || index == alternatives.len() {
-                        for (group, detail) in earlier_failures {
-                            error
-                                .detail
-                                .push_str(&format!("\n\n第 {group} 组错误\n{detail}"));
-                        }
-                        if self.has_app_work_directory()
-                            && (matches!(
-                                error.kind,
-                                SummaryError::Execution | SummaryError::InvalidOutput
-                            ) || error.retry_connection)
-                            && let Some(request) = failed_request
-                        {
-                            let checked = self.diagnose(
-                                data,
-                                &connection,
-                                &request,
-                                cancel,
-                                &mut report,
-                                true,
-                            );
-                            error.detail.push_str("\n\n");
-                            error.detail.push_str(&checked.report);
-                            cancel.check().map_err(|_| SummaryError::Cancelled)?;
-                            if let Some((selected, summary)) = checked.selected {
-                                self.save_summary_profile(&executable, profile, selected, status)?;
-                                if selected != options || profile != first {
-                                    report(SummaryStage::ConnectionAdjusted);
-                                }
-                                return Ok(summary);
-                            }
-                        }
-                        return Err(error);
-                    }
-                    self.log_failure(error.kind, status.version.as_deref(), &error.log_detail);
-                    earlier_failures.push((index + 1, error.detail));
-                }
+                error.detail.push_str("\n\n");
+                error.detail.push_str(&report);
+                Err(error)
             }
         }
-        unreachable!("the initial profile always runs")
     }
 
     fn generate_for_connection(
@@ -202,10 +171,10 @@ impl Codex {
         connection: &Connection<'_>,
         control: &RunControl<'_>,
         report: &mut impl FnMut(SummaryStage),
-        failed_request: &mut Option<Request>,
+        mut trace: Option<&mut AttemptTrace>,
     ) -> Result<Summary, SummaryFailure> {
         let start = Instant::now();
-        let drafts = self.generate_drafts(data, connection, control, failed_request);
+        let drafts = self.generate_drafts(data, connection, control, &mut trace);
         self.log_elapsed(
             "生成",
             start,
@@ -231,14 +200,14 @@ impl Codex {
         data: &MeetingData,
         connection: &Connection<'_>,
         control: &RunControl<'_>,
-        failed_request: &mut Option<Request>,
+        trace: &mut Option<&mut AttemptTrace>,
     ) -> Result<(Draft, HashSet<Reference>), SummaryFailure> {
         control.check()?;
         let mut parts = Vec::new();
         let mut source_references = HashSet::new();
         for chunk in chunks(data, control)? {
             let request = Request::for_chunk(chunk);
-            let draft = self.request(connection, request, control, failed_request)?;
+            let draft = self.request(connection, request, control, trace)?;
             source_references.extend(draft.references());
             parts.push(draft);
         }
@@ -259,7 +228,7 @@ impl Codex {
                     transcript_chars: 0,
                     correction: false,
                 };
-                merged.push(self.request(connection, request, control, failed_request)?);
+                merged.push(self.request(connection, request, control, trace)?);
             }
             parts = merged;
         }
@@ -275,23 +244,17 @@ impl Codex {
         connection: &Connection<'_>,
         mut request: Request,
         control: &RunControl<'_>,
-        failed_request: &mut Option<Request>,
+        trace: &mut Option<&mut AttemptTrace>,
     ) -> Result<Draft, SummaryFailure> {
         loop {
             control.check()?;
-            let result = self.draft_reply(connection, &request, control);
+            let result = self.draft_reply(connection, &request, control, trace.as_deref_mut());
             match result {
                 Ok(draft) => return Ok(draft),
-                Err(mut error) => {
-                    if request.correction {
-                        error.retry_connection = false;
-                    } else if error.retry_format {
-                        request.correction = true;
-                        continue;
-                    }
-                    *failed_request = Some(request);
-                    return Err(error);
+                Err(error) if error.retry_format && !request.correction => {
+                    request.correction = true
                 }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -301,9 +264,10 @@ impl Codex {
         connection: &Connection<'_>,
         request: &Request,
         control: &RunControl<'_>,
+        trace: Option<&mut AttemptTrace>,
     ) -> Result<Draft, SummaryFailure> {
         let text = request.prompt(connection.options.inline_schema);
-        let reply = self.invoke_summary(
+        let result = self.invoke_summary(
             connection,
             Prompt {
                 text: &text,
@@ -312,21 +276,60 @@ impl Codex {
             },
             self.timeout,
             control,
-        )?;
-        let parsed = read_draft(&reply);
-        match &parsed {
-            Ok(_) => self.log(
-                None,
-                connection.environment.version.as_deref(),
-                &reply.response.metadata(""),
-            ),
-            Err(error) => self.log_failure(
-                error.kind,
-                connection.environment.version.as_deref(),
-                &error.log_detail,
-            ),
-        };
-        parsed
+        );
+        match result {
+            Ok(reply) => {
+                let parsed = read_draft(&reply);
+                self.record_attempt(connection, &parsed, Some(&reply), trace);
+                parsed
+            }
+            Err(error) => {
+                let parsed = Err(error);
+                self.record_attempt(connection, &parsed, None, trace);
+                parsed
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct AttemptTrace {
+    details: String,
+    observed_model: Option<String>,
+}
+
+impl Codex {
+    fn record_attempt<T>(
+        &self,
+        connection: &Connection<'_>,
+        result: &Result<T, SummaryFailure>,
+        reply: Option<&Reply>,
+        trace: Option<&mut AttemptTrace>,
+    ) {
+        let version = connection.environment.version.as_deref();
+        match result {
+            Ok(_) => {
+                if let Some(reply) = reply {
+                    self.log(None, version, &reply.response.metadata(""));
+                }
+            }
+            Err(error) => {
+                self.log_failure(error.kind, version, &error.log_detail);
+            }
+        }
+        if let Some(trace) = trace {
+            if let Some(model) = reply.and_then(|reply| reply.response.observed_model.as_ref()) {
+                trace.observed_model = Some(model.clone());
+            }
+            let detail = match result {
+                Ok(_) => reply.map(|reply| reply.response.probe_detail()),
+                Err(error) => Some(error.detail.clone()),
+            };
+            if let Some(detail) = detail {
+                trace.details.push_str("\n");
+                trace.details.push_str(&detail);
+            }
+        }
     }
 }
 
@@ -609,6 +612,7 @@ impl Draft {
         };
         let summary = Summary {
             title: Some(self.title.trim().into()),
+            codex_fallback_model: None,
             overview: vec![item(self.overview.text, self.overview.spans, None)?],
             topics: entries(self.topics)?,
             conclusions: entries(self.conclusions)?,

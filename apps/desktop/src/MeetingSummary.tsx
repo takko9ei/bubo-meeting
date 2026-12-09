@@ -79,7 +79,7 @@ export function MeetingSummary({ view, enabled, pending, blocked, job, connectio
     {job && <button type="button" disabled={job.stage === null || job.cancelling} onClick={onCancel}>取消生成</button>}
     <dialog ref={dialog} className="summary-dialog" aria-labelledby="summary-consent-title">
       <h3 id="summary-consent-title">确认生成纪要</h3>
-      <p>转录文本（含发言人和时间戳）及已保存的手动笔记将通过 Codex 发送至云端推理。连接中断时可能重发部分转录文本用于自检。音频不出本机。</p>
+      <p>转录文本（含发言人和时间戳）及已保存的手动笔记将通过 Codex 发送至云端推理。连接异常时，自检可能重发转录文本及笔记。音频不出本机。</p>
       <div className="summary-dialog-actions">
         <button type="button" className="quiet" onClick={() => dialog.current?.close()}>取消</button>
         <button type="button" className="primary" disabled={!enabled || pending || blocked}
@@ -88,6 +88,7 @@ export function MeetingSummary({ view, enabled, pending, blocked, job, connectio
     </dialog>
     {summary && <div className="summary-content">
       {error && <p className="muted">上次生成的纪要</p>}
+      {summary.codex_fallback_model && <p className="muted">使用备选模型 <code>{summary.codex_fallback_model}</code> 生成</p>}
       {summary.title && summary.title !== view.meeting.title && <h3 className="summary-name">{summary.title}</h3>}
       <SummarySection title="概要" items={summary.overview} />
       <SummarySection title="议题" items={summary.topics} />

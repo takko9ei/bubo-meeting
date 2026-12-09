@@ -19,6 +19,7 @@ export type SummaryItem = {
 }
 export type Summary = {
   title?: string
+  codex_fallback_model?: string
   overview: SummaryItem[]
   topics: SummaryItem[]
   viewpoints: SummaryItem[]
@@ -70,6 +71,7 @@ export type Bootstrap = {
 
 export type Preferences = {
   codex_path: string
+  codex_model: string
   summary_timeout_secs: number
   chinese_prompt: boolean
   restore_punctuation: boolean
@@ -77,16 +79,15 @@ export type Preferences = {
 }
 
 export type SummaryStage = 'preflight' | 'waiting_for_model' | 'checking_citations' | 'connection_adjusted' |
-  { trying_connection: number } | { checking_connection: number }
+  { checking_connection: number }
 
 const summaryStageLabels = {
-  preflight: '预检中', waiting_for_model: '等待模型', checking_citations: '校验引用', connection_adjusted: '已保存自动选定的 Codex 连接设置',
+  preflight: '预检中', waiting_for_model: '等待模型', checking_citations: '校验引用', connection_adjusted: 'Codex 连接自检通过，已生成纪要',
 }
 
 export function summaryStageLabel(stage: SummaryStage) {
   if (typeof stage === 'string') return summaryStageLabels[stage]
-  if ('checking_connection' in stage) return `正在自检 Codex 连接（第 ${stage.checking_connection} 组）`
-  return `正在尝试备用连接方式（第 ${stage.trying_connection} 组）`
+  return `正在自检 Codex 连接（第 ${stage.checking_connection} 组）`
 }
 
 export type CodexStatus = {
@@ -100,8 +101,11 @@ export type CodexStatus = {
   error: string | null
   error_detail: string | null
   connection_report?: string | null
+  effective_model?: string | null
+  model_provider?: string | null
+  fallback_model?: string | null
   connection_options?: Partial<Record<'plain_output' | 'prompt_argument' | 'inline_schema' |
-    'app_work_directory' | 'login_shell' | 'no_model_overrides', boolean>>
+    'app_work_directory' | 'login_shell' | 'no_model_overrides' | 'force_https', boolean>>
 }
 
 export type AsrModel = 'large_v3_turbo' | 'base'
