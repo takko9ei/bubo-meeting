@@ -3,7 +3,7 @@ name: P2 desktop
 on:
   pull_request:
   push:
-    branches: [main, feat/p2-app-skeleton]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -77,6 +77,7 @@ jobs:
           target=$(rustc -vV | sed -n 's/^host: //p')
           mkdir -p apps/desktop/src-tauri/binaries
           install -m 755 "$build_dir/bin/whisper-cli" "apps/desktop/src-tauri/binaries/whisper-cli-$target"
+          install -m 644 "$source_dir/LICENSE" apps/desktop/src-tauri/binaries/whisper-license.txt
       - name: Build the ad-hoc signed app
         working-directory: apps/desktop
         run: npm ci && npm run tauri -- build --bundles app -- --locked

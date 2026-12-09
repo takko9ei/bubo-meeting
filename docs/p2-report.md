@@ -26,6 +26,7 @@ Linux x86_64，无 GPU，Rust 1.100.1、Node 24.22.1、npm 10.9.4。原先的 np
 | 验证 | 实际结果 |
 | --- | --- |
 | `cargo check --locked -p bubo-core` | 通过。 |
+| `cargo test --locked -j 2` | 20 个默认特性测试通过。 |
 | `BUBO_EXPECT_NO_AUDIO=1 cargo test --locked -p bubo-core --all-features -j 2` | 21 个测试通过，包括无设备枚举、假音频录音状态机、去重、进度与导出。 |
 | `npm --prefix apps/desktop test` | 3 个冒烟测试通过，覆盖隐私提示、数字键标注、转录进度、段落改派和 Markdown 导出入口。 |
 | `npm --prefix apps/desktop run build` | TypeScript 检查与 Vite 生产构建通过。 |
@@ -62,3 +63,4 @@ cargo run --locked -p bubo-core --features speech --example import_wav -- \
 - sherpa-onnx 的整段分离调用无法中途打断。分离期间点取消会在当前调用返回后结束任务，SQLite 保留此前的结果。长会议的峰值内存与所需时间待测。 [sherpa-onnx 上游跟踪](https://github.com/k2-fsa/sherpa-onnx/issues/4269)
 - 仍需在 macOS 实机验证麦克风权限、录音设备变更、长录音、暂停和恢复，以及应用内原生文件对话框。中文四人短样本用于功能验证，日文、真实混合语言及识别准确率待测。
 - 本工单的 Linux 验收通过无界面的 Rust 示例复用桌面导入、离线处理和导出入口。Tauri 桌面编译与 Actions 结果另行更新。
+- macOS 首次 Actions 在本机库校验步骤失败。runner 上的 `sha256sum` 与 GNU 参数不兼容，下载脚本已改为在 macOS 使用 `shasum -a 256`。 [首次 Actions](https://github.com/takko9ei/bubo-meeting/actions/runs/48241950160)

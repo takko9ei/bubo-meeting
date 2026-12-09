@@ -14,11 +14,13 @@ mkdir -p "$directory"
 stem="sherpa-onnx-v$version-$target-static-lib"
 archive="$directory/$stem.tar.bz2"
 verify() {
-  if command -v sha256sum >/dev/null; then
-    printf '%s  %s\n' "$hash" "$1" | sha256sum --check --status
+  local actual
+  if [[ "$(uname -s)" == Darwin ]]; then
+    actual=$(shasum -a 256 "$1") || return 1
   else
-    [[ "$(shasum -a 256 "$1" | cut -d ' ' -f 1)" == "$hash" ]]
+    actual=$(sha256sum "$1") || return 1
   fi
+  [[ "${actual%% *}" == "$hash" ]]
 }
 if [[ ! -f "$archive" ]] || ! verify "$archive"; then
   partial=$(mktemp "$directory/.native.XXXXXXXX")

@@ -1,5 +1,8 @@
 {
   "bundle": {
-    "externalBin": ["binaries/whisper-cli"]
+    "externalBin": ["binaries/whisper-cli"],
+    "resources": {
+      "binaries/whisper-license.txt": "licenses/whisper.cpp.txt"
+    }
   }
 }
