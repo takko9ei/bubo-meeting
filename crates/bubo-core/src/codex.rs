@@ -4,20 +4,24 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::PathBuf,
-    process::{Command, ExitStatus},
-    sync::{Arc, LazyLock, Mutex},
+    process::{Command, ExitStatus, Stdio},
+    sync::LazyLock,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
 
+use crate::pipeline::Cancellation;
+
 pub use discovery::CodexSource;
 pub(super) use discovery::Environment;
 use discovery::resolve;
 pub(crate) use discovery::{BRIDGE_FILE, CACHE_FILE};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_SUMMARY_TIMEOUT_SECS: u32 = 300;
 const LOG_BYTES: u64 = 8_192;
 const STREAM_LIMIT: u64 = 4 * 1024 * 1024;
 
@@ -31,8 +35,10 @@ pub enum SummaryError {
     LoggedOut,
     #[error("Codex 额度已用完，请稍后重试")]
     Quota,
-    #[error("Codex 响应超时。请检查网络后重试")]
+    #[error("Codex 响应超时（TIMEOUT）。请检查网络后重试")]
     Timeout,
+    #[error("已取消生成，可以重试")]
+    Cancelled,
     #[error("Codex 调用失败。请在设置中重新检查，或查看错误详情")]
     Execution,
     #[error("Codex 纪要未通过格式校验，请重试")]
@@ -51,12 +57,38 @@ impl SummaryError {
             Self::Missing => "CODEX_UNAVAILABLE",
             Self::LoggedOut => "NOT_LOGGED_IN",
             Self::Timeout => "TIMEOUT",
+            Self::Cancelled => "CANCELLED",
             Self::InvalidOutput => "SCHEMA_INVALID",
             Self::OutputTooLarge => "OUTPUT_TOO_LARGE",
             Self::Execution => "NONZERO_EXIT",
             Self::Quota => "QUOTA_EXCEEDED",
             Self::InputTooLarge => "INPUT_TOO_LARGE",
             Self::NoTranscript => "NO_TRANSCRIPT",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RunControl<'a> {
+    deadline: Option<Instant>,
+    cancel: Option<&'a Cancellation>,
+}
+
+impl<'a> RunControl<'a> {
+    pub(super) fn new(timeout: Duration, cancel: &'a Cancellation) -> Self {
+        Self {
+            deadline: Some(Instant::now() + timeout),
+            cancel: Some(cancel),
+        }
+    }
+
+    pub(super) fn check(&self) -> Result<(), SummaryError> {
+        if self.cancel.is_some_and(|cancel| cancel.check().is_err()) {
+            Err(SummaryError::Cancelled)
+        } else if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            Err(SummaryError::Timeout)
+        } else {
+            Ok(())
         }
     }
 }
@@ -104,7 +136,7 @@ pub struct CodexStatus {
 #[derive(Clone)]
 pub struct Codex {
     program: Option<PathBuf>,
-    storage: Option<(PathBuf, Arc<Mutex<()>>)>,
+    storage: Option<PathBuf>,
     pub(super) timeout: Duration,
 }
 
@@ -113,7 +145,7 @@ impl Default for Codex {
         Self {
             program: None,
             storage: None,
-            timeout: Duration::from_secs(300),
+            timeout: Duration::from_secs(u64::from(DEFAULT_SUMMARY_TIMEOUT_SECS)),
         }
     }
 }
@@ -126,14 +158,17 @@ impl Codex {
         }
     }
 
-    pub(crate) fn with_storage(mut self, root: PathBuf, gate: Arc<Mutex<()>>) -> Self {
-        self.storage = Some((root, gate));
+    pub(crate) fn with_storage(mut self, root: PathBuf) -> Self {
+        self.storage = Some(root);
         self
     }
 
     pub fn inspect(&self) -> CodexStatus {
         let mut status = CodexStatus::default();
-        if let Err(error) = self.preflight(&mut status, true) {
+        let start = Instant::now();
+        let result = self.preflight(&mut status, true, &RunControl::default());
+        self.log_elapsed("预检", start, status.version.as_deref(), &result);
+        if let Err(error) = result {
             self.log_failure(error.kind, status.version.as_deref(), &error.detail);
             status.error_code = Some(error.kind.code());
             status.error = Some(error.to_string());
@@ -145,26 +180,27 @@ impl Codex {
         &self,
         status: &mut CodexStatus,
         refresh: bool,
+        control: &RunControl<'_>,
     ) -> Result<Environment, SummaryFailure> {
-        let (root, _guard) = match &self.storage {
-            Some((root, gate)) => (
-                Some(root.as_path()),
-                Some(gate.lock().map_err(|_| SummaryError::Execution)?),
-            ),
-            None => (None, None),
-        };
+        let root = self.storage.as_deref();
         if let Some(program) = &self.program {
             status.source = Some(CodexSource::Manual);
             status.path = Some(program.clone());
         }
         let directory = tempfile::tempdir()?;
-        let mut resolved = resolve(self.program.as_deref(), root, refresh, directory.path())?;
+        let mut resolved = resolve(
+            self.program.as_deref(),
+            root,
+            refresh,
+            directory.path(),
+            control,
+        )?;
         status.path = Some(resolved.environment.path.clone());
         status.source = Some(resolved.source);
         let version = |environment: &Environment| {
             let mut command = environment.command(directory.path());
             command.arg("--version");
-            let response = Invocation::run(&mut command, "检查版本", PROBE_TIMEOUT)?;
+            let response = Invocation::run(&mut command, None, "检查版本", PROBE_TIMEOUT, control)?;
             if !response.status.success() {
                 return Err(response.failure(response.classify(), ""));
             }
@@ -177,7 +213,10 @@ impl Codex {
             Ok(version.to_owned())
         };
         let detected_version = match version(&resolved.environment) {
-            Err(first) if resolved.source == CodexSource::Auto => {
+            Err(first)
+                if resolved.source == CodexSource::Auto
+                    && !matches!(first.kind, SummaryError::Cancelled | SummaryError::Timeout) =>
+            {
                 match root.and_then(discovery::load_bridge) {
                     Some(bridge)
                         if bridge.environment.path != resolved.environment.path
@@ -202,7 +241,7 @@ impl Codex {
 
         let mut command = resolved.environment.command(directory.path());
         command.args(["login", "status"]);
-        let response = Invocation::run(&mut command, "检查登录状态", PROBE_TIMEOUT)?;
+        let response = Invocation::run(&mut command, None, "检查登录状态", PROBE_TIMEOUT, control)?;
         let message = response.message();
         if !response.status.success()
             || !message
@@ -220,6 +259,20 @@ impl Codex {
         Ok(resolved.environment)
     }
 
+    pub(super) fn log_elapsed<T>(
+        &self,
+        stage: &str,
+        start: Instant,
+        version: Option<&str>,
+        result: &Result<T, SummaryFailure>,
+    ) {
+        self.log(
+            result.as_ref().err().map(|error| error.kind),
+            version,
+            &format!("阶段：{stage}\n耗时：{} 毫秒", start.elapsed().as_millis()),
+        );
+    }
+
     pub(super) fn log_failure(
         &self,
         kind: SummaryError,
@@ -235,7 +288,7 @@ impl Codex {
         version: Option<&str>,
         metadata: &str,
     ) -> Option<String> {
-        let (root, _) = self.storage.as_ref()?;
+        let root = self.storage.as_ref()?;
         let mut options = OpenOptions::new();
         options.create(true).append(true).read(true);
         #[cfg(unix)]
@@ -263,17 +316,38 @@ pub(super) struct Invocation {
     stdout: String,
     stderr: String,
     stage: &'static str,
+    elapsed: Duration,
 }
 
 impl Invocation {
     pub(super) fn run(
         command: &mut Command,
+        input: Option<File>,
         stage: &'static str,
         timeout: Duration,
+        control: &RunControl<'_>,
     ) -> Result<Self, SummaryFailure> {
+        let start = Instant::now();
+        let invocation_end = start + timeout;
+        let end = control
+            .deadline
+            .map_or(invocation_end, |deadline| deadline.min(invocation_end));
+        let interrupted = || match control.check() {
+            Err(SummaryError::Timeout) => {
+                Some((SummaryError::Timeout, "达到纪要生成总时限。".into()))
+            }
+            Err(kind) => Some((kind, "已请求取消。".into())),
+            Ok(()) if Instant::now() >= end => Some((
+                SummaryError::Timeout,
+                format!("单次调用达到 {} 毫秒时限。", timeout.as_millis()),
+            )),
+            Ok(()) => None,
+        };
         let mut stdout = tempfile::tempfile()?;
         let mut stderr = tempfile::tempfile()?;
         command
+            // An input file reaches EOF independently of the parent process.
+            .stdin(input.map_or_else(Stdio::null, Stdio::from))
             .stdout(stdout.try_clone()?)
             .stderr(stderr.try_clone()?);
         #[cfg(unix)]
@@ -281,62 +355,80 @@ impl Invocation {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
+        if let Some((kind, note)) = interrupted() {
+            return Err(SummaryFailure::new(
+                kind,
+                &format!(
+                    "阶段：{stage}\n退出码：未启动\n耗时：{} 毫秒\n{note}",
+                    start.elapsed().as_millis()
+                ),
+            ));
+        }
         let mut child = command.spawn().map_err(|error| {
             let note = format!(
-                "阶段：{stage}\n退出码：未启动\n无法启动子进程（{:?}）。",
+                "阶段：{stage}\n退出码：未启动\n耗时：{} 毫秒\n无法启动子进程（{:?}）。",
+                start.elapsed().as_millis(),
                 error.kind()
             );
             SummaryFailure::new(SummaryError::Missing, &note)
         })?;
-        let start = Instant::now();
         let oversized = |file: &File| file.metadata().is_ok_and(|m| m.len() > STREAM_LIMIT);
-        let mut failure = None;
-        let status = loop {
-            let output_too_large = oversized(&stdout) || oversized(&stderr);
+        let failure = loop {
+            if let Some(failure) = interrupted() {
+                break failure;
+            }
+            if oversized(&stdout) || oversized(&stderr) {
+                break (SummaryError::OutputTooLarge, "CLI 输出超过 4 MiB。".into());
+            }
             match child.try_wait() {
-                Ok(Some(status)) if !output_too_large => break Some(status),
-                Ok(None) if !output_too_large && start.elapsed() < timeout => {
-                    thread::sleep(Duration::from_millis(25));
-                }
-                pending => {
-                    let (kind, note) = if output_too_large {
-                        (SummaryError::OutputTooLarge, "CLI 输出超过 4 MiB。".into())
-                    } else if let Err(error) = pending {
-                        (
-                            SummaryError::Execution,
-                            format!("无法等待子进程（{:?}）。", error.kind()),
-                        )
-                    } else {
-                        (
-                            SummaryError::Timeout,
-                            format!("等待超过 {} 毫秒。", timeout.as_millis()),
-                        )
+                Ok(Some(status)) => {
+                    // The child may have written after the last size check.
+                    let response = Self {
+                        status,
+                        stdout: tail(&mut stdout)?,
+                        stderr: tail(&mut stderr)?,
+                        stage,
+                        elapsed: start.elapsed(),
                     };
-                    failure = Some((kind, note));
-                    #[cfg(unix)]
-                    // npm shims can have descendants that hold the output files open.
-                    unsafe {
-                        libc::kill(-(child.id() as i32), libc::SIGKILL);
+                    if oversized(&stdout) || oversized(&stderr) {
+                        return Err(
+                            response.failure(SummaryError::OutputTooLarge, "CLI 输出超过 4 MiB。")
+                        );
                     }
-                    let _ = child.kill();
-                    break child.wait().ok();
+                    return Ok(response);
+                }
+                Ok(None) => {
+                    thread::sleep(
+                        end.saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(25)),
+                    );
+                }
+                Err(error) => {
+                    break (
+                        SummaryError::Execution,
+                        format!("无法等待子进程（{:?}）。", error.kind()),
+                    );
                 }
             }
         };
-        if let Some((kind, note)) = failure {
-            let stdout = tail(&mut stdout).unwrap_or_default();
-            let stderr = tail(&mut stderr).unwrap_or_default();
-            return Err(SummaryFailure::new(
-                kind,
-                &metadata(stage, status, &note, &stdout, &stderr),
-            ));
+        #[cfg(unix)]
+        // A CLI shim can leave descendants running with the output files open.
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
         }
-        Ok(Self {
-            status: status.expect("completed invocation has an exit status"),
-            stdout: tail(&mut stdout)?,
-            stderr: tail(&mut stderr)?,
-            stage,
-        })
+        let _ = child.kill();
+        let status = child.wait().ok();
+        Err(SummaryFailure::new(
+            failure.0,
+            &metadata(
+                stage,
+                status,
+                start.elapsed(),
+                &failure.1,
+                &tail(&mut stdout).unwrap_or_default(),
+                &tail(&mut stderr).unwrap_or_default(),
+            ),
+        ))
     }
 
     fn error_events(&self) -> impl Iterator<Item = String> + '_ {
@@ -385,6 +477,7 @@ impl Invocation {
         metadata(
             self.stage,
             Some(self.status),
+            self.elapsed,
             note,
             &self.stdout,
             &self.stderr,
@@ -406,14 +499,16 @@ fn error_event(line: &str) -> Option<String> {
 fn metadata(
     stage: &str,
     status: Option<ExitStatus>,
+    elapsed: Duration,
     note: &str,
     stdout: &str,
     stderr: &str,
 ) -> String {
     let status = status.map_or_else(|| "未知".into(), |status| status.to_string());
     let mut metadata = format!(
-        "阶段：{stage}\n退出码：{}",
-        status.strip_prefix("exit status: ").unwrap_or(&status)
+        "阶段：{stage}\n退出码：{}\n耗时：{} 毫秒",
+        status.strip_prefix("exit status: ").unwrap_or(&status),
+        elapsed.as_millis(),
     );
     if !note.is_empty() {
         metadata.push('\n');

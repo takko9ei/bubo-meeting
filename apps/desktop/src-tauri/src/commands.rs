@@ -16,7 +16,7 @@ use bubo_core::{
     recording::{Level, RecordingState},
     speech::{self, SpeechError, SpeechOptions},
     store::{ExportRecord, MeetingData, Store},
-    summary::CodexStatus,
+    summary::{CodexStatus, SummaryError, SummaryStage},
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, ipc::Channel};
@@ -39,7 +39,12 @@ pub struct Activity {
     testing_microphone: bool,
     processing: Option<Processing>,
     importing: Option<MeetingId>,
-    summarizing: Option<MeetingId>,
+    summarizing: Option<Summarizing>,
+}
+
+struct Summarizing {
+    meeting: MeetingId,
+    cancel: Arc<Cancellation>,
 }
 
 struct Processing {
@@ -154,6 +159,9 @@ impl Desktop {
             if let Some(job) = &activity.processing {
                 job.cancel.cancel();
             }
+            if let Some(job) = &activity.summarizing {
+                job.cancel.cancel();
+            }
             let recording = activity.recording.take();
             drop(activity);
             drop(recording);
@@ -194,7 +202,10 @@ impl Activity {
                 .as_ref()
                 .is_some_and(|job| job.meeting == meeting)
             || self.importing == Some(meeting)
-            || self.summarizing == Some(meeting)
+            || self
+                .summarizing
+                .as_ref()
+                .is_some_and(|job| job.meeting == meeting)
         {
             return Err("请先结束此会议正在运行的任务".into());
         }
@@ -337,12 +348,18 @@ pub fn set_summary_enabled(app: AppHandle, state: State<'_, Desktop>, enabled: b
 }
 
 #[tauri::command]
-pub async fn generate_summary(app: AppHandle, meeting: MeetingId, consent: bool) -> Result<()> {
+pub async fn generate_summary(
+    app: AppHandle,
+    meeting: MeetingId,
+    consent: bool,
+    progress: Channel<SummaryStage>,
+) -> Result<()> {
     if !consent {
         return Err("请先确认 Codex 云端推理提示".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Desktop>();
+        let cancel = Arc::new(Cancellation::default());
         let (snapshot, codex) = {
             let mut activity = state.activity()?;
             activity.require_meeting_idle(meeting)?;
@@ -354,14 +371,24 @@ pub async fn generate_summary(app: AppHandle, meeting: MeetingId, consent: bool)
             }
             let snapshot = state.store()?.meeting_data(meeting).map_err(display)?;
             let codex = state.paths.codex().map_err(display)?;
-            activity.summarizing = Some(meeting);
+            activity.summarizing = Some(Summarizing {
+                meeting,
+                cancel: cancel.clone(),
+            });
             (snapshot, codex)
         };
 
-        let generated = codex.generate(&snapshot);
+        let generated = codex.generate_controlled(&snapshot, &cancel, |stage| {
+            let _ = progress.send(stage);
+        });
         let mut activity = state.activity()?;
         activity.summarizing = None;
         let mut store = state.store()?;
+        if cancel.check().is_err() {
+            return store
+                .set_summary_error(meeting, &SummaryError::Cancelled.to_string())
+                .map_err(display);
+        }
         let current = store.meeting_data(meeting).map_err(display)?;
         if current.words != snapshot.words
             || current.notes != snapshot.notes
@@ -381,6 +408,17 @@ pub async fn generate_summary(app: AppHandle, meeting: MeetingId, consent: bool)
     })
     .await
     .map_err(display)?
+}
+
+#[tauri::command]
+pub fn cancel_summary(state: State<'_, Desktop>, meeting: MeetingId) -> Result<()> {
+    let activity = state.activity()?;
+    if let Some(job) = &activity.summarizing
+        && job.meeting == meeting
+    {
+        job.cancel.cancel();
+    }
+    Ok(())
 }
 
 #[tauri::command]

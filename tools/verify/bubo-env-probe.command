@@ -40,9 +40,37 @@ R_BREW=$(check_tool brew brew --version)
 
 CODEX_STATE="absent"
 if command -v codex >/dev/null 2>&1; then
-  CODEX_VER=$(codex --version 2>&1 | head -1)
-  if codex login status >/dev/null 2>&1; then
+  codex_probe() {
+    /usr/bin/perl -MPOSIX=setpgid -e '
+      my $pid = fork // die "fork: $!";
+      if (!$pid) {
+        setpgid(0, 0) == 0 or die "setpgid: $!";
+        exec @ARGV or die "exec: $!";
+      }
+      setpgid($pid, $pid);
+      $SIG{ALRM} = sub {
+        kill "KILL", -$pid;
+        waitpid($pid, 0);
+        exit 124;
+      };
+      alarm 10;
+      waitpid($pid, 0);
+      my $status = $?;
+      alarm 0;
+      exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);
+    ' codex "$@" </dev/null
+  }
+  if CODEX_VER=$(codex_probe --version 2>&1); then
+    CODEX_VER=$(printf '%s\n' "$CODEX_VER" | head -1)
+  elif [ "$?" -eq 124 ]; then
+    CODEX_VER="TIMEOUT（版本检查）"
+  else
+    CODEX_VER="版本不可用"
+  fi
+  if codex_probe login status >/dev/null 2>&1; then
     CODEX_LOGIN="已登录"
+  elif [ "$?" -eq 124 ]; then
+    CODEX_LOGIN="TIMEOUT（登录检查）"
   else
     CODEX_LOGIN="未登录或状态不可用"
   fi

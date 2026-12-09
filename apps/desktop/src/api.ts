@@ -67,10 +67,13 @@ export type Bootstrap = {
 
 export type Preferences = {
   codex_path: string
+  summary_timeout_secs: number
   chinese_prompt: boolean
   restore_punctuation: boolean
   glossary: string[]
 }
+
+export type SummaryStage = 'preflight' | 'waiting_for_model' | 'checking_citations'
 
 export type CodexStatus = {
   path: string | null
@@ -95,7 +98,9 @@ export const api = {
   setPreferences: (preferences: Preferences) => invoke<Preferences>('set_preferences', { preferences }),
   codexStatus: () => invoke<CodexStatus>('codex_status'),
   setAsrModel: (model: AsrModel) => invoke('set_asr_model', { model }),
-  generateSummary: (meeting: number) => invoke("generate_summary", { meeting, consent: true }),
+  generateSummary: (meeting: number, onProgress: (stage: SummaryStage) => void) =>
+    invoke('generate_summary', { meeting, consent: true, progress: new Channel(onProgress) }),
+  cancelSummary: (meeting: number) => invoke('cancel_summary', { meeting }),
   acceptPrivacy: () => invoke('accept_privacy'),
   listMeetings: () => invoke<Meeting[]>('list_meetings'),
   openMeeting: (meeting: number) => invoke<MeetingView>('open_meeting', { meeting }),

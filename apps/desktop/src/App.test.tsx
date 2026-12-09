@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { App } from './App'
-import type { Bootstrap, InputLevel, MeetingView, Progress, Recording } from './api'
+import type { Bootstrap, InputLevel, MeetingView, Progress, Recording, SummaryStage } from './api'
 
 const events = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>())
 vi.mock('@tauri-apps/api/core', () => ({
@@ -33,7 +33,7 @@ beforeEach(() => {
   initial = {
     acknowledged: true, meetings: [meeting], recording: null, recording_switches: [], processing: null, importing: null,
     summary_enabled: true, asr_model: 'large_v3_turbo',
-    preferences: { codex_path: '', chinese_prompt: true, restore_punctuation: true, glossary: ['SSQ', 'ROS'] },
+    preferences: { codex_path: '', summary_timeout_secs: 300, chinese_prompt: true, restore_punctuation: true, glossary: ['SSQ', 'ROS'] },
   }
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'bootstrap') return initial
@@ -106,11 +106,58 @@ describe('Bubo Meeting', () => {
     fireEvent.click(screen.getByRole('button', { name: '重试纪要' }))
     fireEvent.click(screen.getByRole('button', { name: '确认并生成' }))
     expect(await screen.findByText(/引用未核实/)).toBeTruthy()
-    expect(invoke).toHaveBeenCalledWith('generate_summary', { meeting: 17, consent: true })
+    expect(invoke).toHaveBeenCalledWith('generate_summary', { meeting: 17, consent: true, progress: expect.anything() })
     await waitFor(() => expect((screen.getByLabelText('启用 Codex 纪要') as HTMLInputElement).disabled).toBe(false))
     fireEvent.click(screen.getByLabelText('启用 Codex 纪要'))
     expect(await screen.findByText('纪要功能已关闭')).toBeTruthy()
     expect(invoke).toHaveBeenCalledWith('set_summary_enabled', { enabled: false })
+  })
+
+  it('shows summary stages across meeting navigation and waits for cancellation before allowing retry', async () => {
+    view.segments = [segment]
+    initial.meetings.push({ ...meeting, id: 18, title: '另一场会议' })
+    let report: (stage: SummaryStage) => void
+    let finish: () => void
+    const fallback = vi.mocked(invoke).getMockImplementation()!
+    vi.mocked(invoke).mockImplementation((command, args) => {
+      if (command === 'open_meeting' && (args as { meeting: number }).meeting === 18) {
+        return Promise.resolve({ ...view, meeting: initial.meetings[1] })
+      }
+      if (command === 'generate_summary') {
+        report = (args as { progress: { onmessage: (stage: SummaryStage) => void } }).progress.onmessage
+        return new Promise(resolve => {
+          finish = () => {
+            view = { ...view, summary_error: '已取消生成，可以重试' }
+            resolve(undefined)
+          }
+        })
+      }
+      return fallback(command, args)
+    })
+    render(<App />)
+    const start = await screen.findByRole('button', { name: '生成纪要' }) as HTMLButtonElement
+    const dialog = document.querySelector('dialog')!
+    dialog.showModal = () => dialog.setAttribute('open', '')
+    dialog.close = () => dialog.removeAttribute('open')
+    fireEvent.click(start)
+    fireEvent.click(screen.getByRole('button', { name: '确认并生成' }))
+    expect(start.disabled).toBe(true)
+    expect(screen.getByText('预检中')).toBeTruthy()
+    expect(screen.getByText(/已用时 00:00:00/)).toBeTruthy()
+    act(() => report('waiting_for_model'))
+    expect(screen.getByText('等待模型')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /另一场会议/ }))
+    await screen.findByRole('heading', { name: '另一场会议' })
+    act(() => report('checking_citations'))
+    fireEvent.click(screen.getByRole('button', { name: /设计周会/ }))
+    expect(await screen.findByText('校验引用')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '取消生成' }))
+    expect(invoke).toHaveBeenCalledWith('cancel_summary', { meeting: 17 })
+    expect(screen.getByText('正在取消生成…')).toBeTruthy()
+    expect((screen.getByRole('button', { name: '生成纪要' }) as HTMLButtonElement).disabled).toBe(true)
+    act(() => finish())
+    expect(await screen.findByText('待生成 · 已取消生成，可以重试')).toBeTruthy()
+    expect((screen.getByRole('button', { name: '重试纪要' }) as HTMLButtonElement).disabled).toBe(false)
   })
 
   it('shows Codex resolution and saves pronunciation and punctuation settings', async () => {
@@ -133,7 +180,9 @@ describe('Bubo Meeting', () => {
     fireEvent.click(await screen.findByRole('button', { name: '设置' }))
     expect(await screen.findByText('未找到 Codex')).toBeTruthy()
     expect((screen.getByLabelText('术语表') as HTMLTextAreaElement).value).toBe('SSQ\nROS')
+    expect((screen.getByLabelText('纪要生成总超时（秒）') as HTMLInputElement).value).toBe('300')
     fireEvent.change(screen.getByLabelText('Codex CLI 路径'), { target: { value: '/opt/test/bin/codex' } })
+    fireEvent.change(screen.getByLabelText('纪要生成总超时（秒）'), { target: { value: '90' } })
     fireEvent.change(screen.getByLabelText('术语表'), { target: { value: ' HRV \n\nSRT' } })
     fireEvent.click(screen.getByLabelText(/中文 Whisper 标点提示/))
     fireEvent.click(screen.getByLabelText('转录后自动补全中文标点'))
@@ -143,7 +192,8 @@ describe('Bubo Meeting', () => {
     expect(screen.getByText('已连接')).toBeTruthy()
     expect(screen.getByText('来源 手动指定')).toBeTruthy()
     expect(saved).toEqual({
-      codex_path: '/opt/test/bin/codex', chinese_prompt: false, restore_punctuation: false, glossary: ['HRV', 'SRT'],
+      codex_path: '/opt/test/bin/codex', summary_timeout_secs: 90,
+      chinese_prompt: false, restore_punctuation: false, glossary: ['HRV', 'SRT'],
     })
   })
 

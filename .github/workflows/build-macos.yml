@@ -71,7 +71,7 @@ jobs:
         run: |
           native_dir=$(tools/pipeline/fetch-native.sh "$RUNNER_TEMP/bubo-native")
           echo "SHERPA_ONNX_LIB_DIR=$native_dir" >> "$GITHUB_ENV"
-      - name: Test Codex discovery and summary diagnostics on macOS
+      - name: Test Codex discovery, summary timeouts, and process cleanup on macOS
         run: cargo test --locked -p bubo-core
       - name: Build whisper.cpp sidecar
         run: |
@@ -108,8 +108,8 @@ jobs:
           #!/bin/bash
           set -euo pipefail
           case "$1" in
-            --version) echo 'codex-cli 0.173.0';;
-            login) test "$2" = status; echo 'Logged in using ChatGPT' >&2;;
+            --version) if read -r line; then exit 70; fi; echo 'codex-cli 0.173.0';;
+            login) if read -r line; then exit 70; fi; test "$2" = status; echo 'Logged in using ChatGPT' >&2;;
             exec)
               while [[ $# -gt 0 ]]; do
                 case "$1" in
@@ -118,7 +118,8 @@ jobs:
                 esac
                 shift
               done
-              grep -q 'We agreed to publish the documentation on Friday.'
+              cat > smoke-input.txt
+              grep -q 'We agreed to publish the documentation on Friday.' smoke-input.txt
               printf '%s\n' '{"概要":{"内容":"周五发布文档。","时间戳":[{"开始毫秒":0,"结束毫秒":8000}]},"议题":[],"观点":[],"结论":[],"待办":[],"未决问题":[]}' > "$answer"
               ;;
             *) exit 64;;
@@ -126,7 +127,7 @@ jobs:
           SH
           chmod +x "$fixture/bin/codex"
           export BUBO_BRIDGE_TEST_PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-          env HOME="$fixture/home" PATH="$BUBO_BRIDGE_TEST_PATH" "$script"
+          env HOME="$fixture/home" PATH="$BUBO_BRIDGE_TEST_PATH" "$script" <<< 'must not be inherited'
           bridge="$fixture/home/Library/Application Support/com.takko9ei.bubo-meeting/codex-bridge.json"
           test "$(stat -f '%Lp' "$bridge")" = 600
           python3 - "$bridge" "$fixture/bin/codex" <<'PY'

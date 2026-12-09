@@ -1,13 +1,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     asr::{AsrModel, DEFAULT_GLOSSARY, TranscribeOptions},
-    codex::{BRIDGE_FILE, CACHE_FILE},
+    codex::{BRIDGE_FILE, CACHE_FILE, DEFAULT_SUMMARY_TIMEOUT_SECS},
     store::Store,
     summary::Codex,
 };
@@ -16,6 +16,7 @@ use crate::{
 #[serde(default)]
 pub struct Preferences {
     pub codex_path: String,
+    pub summary_timeout_secs: u32,
     pub chinese_prompt: bool,
     pub restore_punctuation: bool,
     pub glossary: Vec<String>,
@@ -25,6 +26,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             codex_path: String::new(),
+            summary_timeout_secs: DEFAULT_SUMMARY_TIMEOUT_SECS,
             chinese_prompt: true,
             restore_punctuation: true,
             glossary: DEFAULT_GLOSSARY.lines().map(str::to_owned).collect(),
@@ -43,18 +45,18 @@ pub struct AppPaths {
     pub root: PathBuf,
     pub models: PathBuf,
     _lock: File,
-    codex_gate: Arc<Mutex<()>>,
 }
 
 impl AppPaths {
     pub fn codex(&self) -> io::Result<Codex> {
         let preferences = self.preferences()?;
-        let codex = if preferences.codex_path.is_empty() {
+        let mut codex = if preferences.codex_path.is_empty() {
             Codex::default()
         } else {
             Codex::new(&preferences.codex_path)
         };
-        Ok(codex.with_storage(self.root.clone(), self.codex_gate.clone()))
+        codex.timeout = Duration::from_secs(u64::from(preferences.summary_timeout_secs));
+        Ok(codex.with_storage(self.root.clone()))
     }
 
     pub fn has_codex_bridge(&self) -> bool {
@@ -90,6 +92,12 @@ impl AppPaths {
     }
 
     pub fn set_preferences(&self, preferences: &Preferences) -> io::Result<()> {
+        if preferences.summary_timeout_secs == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "纪要生成超时至少为 1 秒",
+            ));
+        }
         let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
         serde_json::to_writer(file.as_file_mut(), preferences)?;
         file.as_file().sync_all()?;
@@ -130,7 +138,6 @@ impl AppPaths {
                 root,
                 models,
                 _lock: lock,
-                codex_gate: Arc::default(),
             },
             store,
         ))
@@ -153,5 +160,25 @@ mod tests {
         assert_eq!(paths.asr_model().unwrap(), AsrModel::Base);
         paths.set_asr_model(AsrModel::LargeV3Turbo).unwrap();
         assert_eq!(paths.asr_model().unwrap(), AsrModel::LargeV3Turbo);
+    }
+
+    #[test]
+    fn loads_existing_preferences_and_persists_summary_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, _) = AppPaths::open(dir.path()).unwrap();
+        fs::write(
+            paths.root.join("preferences.json"),
+            r#"{"glossary":["SSQ"]}"#,
+        )
+        .unwrap();
+        let mut preferences = paths.preferences().unwrap();
+        assert_eq!(preferences.glossary, ["SSQ"]);
+        assert_eq!(preferences.summary_timeout_secs, 300);
+        preferences.summary_timeout_secs = 90;
+        paths.set_preferences(&preferences).unwrap();
+        assert_eq!(paths.codex().unwrap().timeout, Duration::from_secs(90));
+        preferences.summary_timeout_secs = 0;
+        assert!(paths.set_preferences(&preferences).is_err());
+        assert_eq!(paths.preferences().unwrap().summary_timeout_secs, 90);
     }
 }
