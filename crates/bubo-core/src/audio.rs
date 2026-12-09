@@ -247,6 +247,43 @@ mod tests {
         fs::write(dir.path().join(MANIFEST_NAME), stale).unwrap();
         assert_eq!(recover(dir.path()).unwrap().total_duration_ms, 5_000);
     }
+
+    #[test]
+    fn imports_stereo_float_wav_as_recoverable_mono_pcm() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("stereo.wav");
+        let target = root.path().join("meeting");
+        let mut input = hound::WavWriter::create(
+            &source,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for _ in 0..48_000 {
+            input.write_sample(0.75_f32).unwrap();
+            input.write_sample(-0.25_f32).unwrap();
+        }
+        input.finalize().unwrap();
+        let manifest = import_wav(&source, &target).unwrap();
+        assert_eq!(manifest, recover(&target).unwrap());
+        assert_eq!(manifest.total_duration_ms, 1_000);
+        assert_eq!(manifest.chunks.len(), 1);
+        let mut output = hound::WavReader::open(target.join(&manifest.chunks[0].file)).unwrap();
+        assert_eq!(output.spec().channels, 1);
+        assert_eq!(output.spec().sample_rate, 16_000);
+        let samples = output
+            .samples::<i16>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(samples, vec![8192; 16_000]);
+
+        assert!(import_wav(&source, &target).is_err());
+        assert_eq!(recover(&target).unwrap(), manifest);
+    }
 }
 
 pub(crate) fn samples_to_ms(samples: usize) -> u64 {

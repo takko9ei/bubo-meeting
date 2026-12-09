@@ -917,6 +917,75 @@ mod tests {
     }
 
     #[test]
+    fn preserves_manual_recording_marks_and_corrections_across_pipeline_reruns() {
+        let (_dir, mut store) = setup();
+        let meeting = store.create_meeting("复盘", 100).unwrap().id;
+        let first = store
+            .add_participant(meeting, "甲", "#aabbcc", Some(1))
+            .unwrap()
+            .id;
+        let second = store
+            .add_participant(meeting, "乙", "#ccddee", Some(2))
+            .unwrap()
+            .id;
+        store
+            .record_speaker_switch(meeting, 0, Some(first))
+            .unwrap();
+        store.record_speaker_switch(meeting, 80, None).unwrap();
+        let words = vec![
+            Word::new("一", 0, 60),
+            Word::new("二", 100, 160),
+            Word::new("三", 200, 260),
+        ];
+        let intervals = [
+            DiarizationInterval {
+                start_ms: 0,
+                end_ms: 180,
+                ..interval("A")
+            },
+            DiarizationInterval {
+                start_ms: 180,
+                end_ms: 300,
+                ..interval("B")
+            },
+        ];
+        store
+            .apply_pipeline(meeting, 300, "first", words.clone(), &intervals)
+            .unwrap();
+        store.map_speaker(meeting, "B", Some(second)).unwrap();
+        store.merge_speakers(meeting, "B", "A").unwrap();
+        store
+            .correct_segment(meeting, 100, 160, Some(first))
+            .unwrap();
+
+        store
+            .apply_pipeline(meeting, 300, "first", words.clone(), &intervals)
+            .unwrap();
+        let data = store.meeting_data(meeting).unwrap();
+        assert_eq!(
+            data.speaker_marks,
+            [SpeakerMark {
+                participant: first,
+                start_ms: 0,
+                end_ms: 80
+            }]
+        );
+        assert_eq!(data.words[0].speaker, Some(SpeakerId::Participant(first)));
+        assert_eq!(data.words[1].speaker, Some(SpeakerId::Participant(first)));
+        assert_eq!(data.words[2].speaker, Some(SpeakerId::Label("A".into())));
+        assert_eq!(data.speaker_mappings.get("A"), Some(&second));
+
+        store
+            .apply_pipeline(meeting, 300, "fresh", words, &intervals)
+            .unwrap();
+        let data = store.meeting_data(meeting).unwrap();
+        assert!(data.speaker_mappings.is_empty());
+        assert_eq!(data.words[0].speaker, Some(SpeakerId::Participant(first)));
+        assert_eq!(data.words[1].speaker, Some(SpeakerId::Participant(first)));
+        assert_eq!(data.words[2].speaker, Some(SpeakerId::Label("B".into())));
+    }
+
+    #[test]
     fn deletes_meeting_rows_audio_and_export_cache_with_retry() {
         let (_dir, mut store) = setup();
         let a = store.create_meeting("待删会议", 100).unwrap();
