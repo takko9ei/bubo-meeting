@@ -20,16 +20,34 @@ const CHUNK_MS: u64 = 4 * 60_000;
 const RESPONSE_BYTES: u64 = 12 * 1024;
 const TOLERANCE_MS: u64 = 2_000;
 
-pub use crate::codex::{Codex, CodexStatus, SummaryError, SummaryFailure};
+pub use crate::codex::{Codex, CodexSource, CodexStatus, SummaryError, SummaryFailure};
 
-use crate::codex::{Executable, Invocation, login_error};
+use crate::codex::{Environment, Invocation};
 
 impl Codex {
     pub fn generate(&self, data: &MeetingData) -> Result<Summary, SummaryFailure> {
+        let mut status = CodexStatus::default();
+        self.generate_with_status(data, &mut status)
+            .map_err(|mut error| {
+                if let Some(tail) =
+                    self.log_failure(error.kind, status.version.as_deref(), &error.detail)
+                {
+                    error.detail.push_str("\n\nbubo-codex.log 尾部\n");
+                    error.detail.push_str(&tail);
+                }
+                error
+            })
+    }
+
+    fn generate_with_status(
+        &self,
+        data: &MeetingData,
+        status: &mut CodexStatus,
+    ) -> Result<Summary, SummaryFailure> {
         if data.words.is_empty() {
             return Err(SummaryError::NoTranscript.into());
         }
-        let executable = self.preflight(&mut CodexStatus::default())?;
+        let executable = self.preflight(status, false)?;
         let directory = tempfile::tempdir()?;
         let path = directory.path();
         fs::write(path.join("schema.json"), SCHEMA)?;
@@ -68,7 +86,7 @@ impl Codex {
 
     fn request(
         &self,
-        executable: &Executable,
+        executable: &Environment,
         path: &Path,
         task: &str,
     ) -> Result<Draft, SummaryFailure> {
@@ -113,40 +131,25 @@ impl Codex {
                     "-",
                 ])
                 .stdin(File::open(&input)?);
-            let response = Invocation::run(&mut command, "生成纪要", self.timeout, &prompt)?;
+            let response = Invocation::run(&mut command, "生成纪要", self.timeout)?;
             if !response.status.success() {
-                let message = response.message();
-                let kind = if ["usage limit", "quota", "rate limit"]
-                    .iter()
-                    .any(|hint| message.contains(hint))
-                {
-                    SummaryError::Quota
-                } else if login_error(&message) {
-                    SummaryError::LoggedOut
-                } else if [
-                    "invalid schema",
-                    "invalid json schema",
-                    "invalid_json_schema",
-                    "schema validation",
-                    "failed to load output schema",
-                ]
-                .iter()
-                .any(|hint| message.contains(hint))
-                {
-                    SummaryError::InvalidOutput
-                } else {
-                    SummaryError::Execution
-                };
-                return Err(response.failure(kind, "", &prompt));
+                return Err(response.failure(response.classify(), ""));
             }
             let mut payload = Vec::new();
             let note = match File::open(&output)
                 .and_then(|file| file.take(RESPONSE_BYTES + 1).read_to_end(&mut payload))
             {
-                Err(error) => format!("未能读取纪要输出：{error}"),
-                Ok(_) if payload.len() as u64 > RESPONSE_BYTES => "纪要输出超过大小限制。".into(),
+                Err(error) => format!("未能读取纪要输出（{:?}）。", error.kind()),
+                Ok(_) if payload.len() as u64 > RESPONSE_BYTES => {
+                    return Err(
+                        response.failure(SummaryError::OutputTooLarge, "纪要输出超过 12 KiB。")
+                    );
+                }
                 Ok(_) => match serde_json::from_slice::<Draft>(&payload) {
-                    Ok(draft) => return Ok(draft),
+                    Ok(draft) => {
+                        self.log(None, executable.version.as_deref(), &response.metadata(""));
+                        return Ok(draft);
+                    }
                     Err(error) => format!(
                         "纪要输出不符合 schema（第 {} 行，第 {} 列）。",
                         error.line(),
@@ -154,7 +157,14 @@ impl Codex {
                     ),
                 },
             };
-            last_failure = response.failure(SummaryError::InvalidOutput, &note, &prompt);
+            last_failure = response.failure(SummaryError::InvalidOutput, &note);
+            if attempt == 0 {
+                self.log_failure(
+                    last_failure.kind,
+                    executable.version.as_deref(),
+                    &last_failure.detail,
+                );
+            }
         }
         Err(last_failure)
     }
@@ -483,7 +493,7 @@ mod tests {
     use crate::{model::Word, store::Store};
 
     #[test]
-    fn timed_out_fake_codex_preserves_exit_and_redacted_stderr() {
+    fn timed_out_fake_codex_preserves_exit_and_safe_warning() {
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("codex");
         fs::write(
@@ -492,7 +502,7 @@ mod tests {
 case "$1" in
   --version) echo 'codex-cli 0.173.0' ;;
   login) echo 'Logged in using ChatGPT' >&2 ;;
-  exec) echo 'running slowly' >&2; cat >&2; sleep 30 ;;
+  exec) echo 'WARN: connection refused at private.example' >&2; cat >&2; sleep 30 ;;
 esac
 "#,
         )
@@ -513,7 +523,9 @@ esac
             .unwrap_err();
         assert_eq!(error.kind, SummaryError::Timeout);
         assert!(error.to_string().contains("响应超时"));
-        assert!(error.detail.contains("running slowly"));
+        assert!(error.detail.contains("WARN: 连接被拒绝"));
+        assert!(!error.detail.contains("private.example"));
+        assert!(error.detail.contains("TIMEOUT"));
         assert!(error.detail.contains("退出码："));
         assert!(!error.detail.contains("不应进入日志的会议内容"));
     }

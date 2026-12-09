@@ -4,6 +4,7 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 use bubo_core::{
     model::{Note, Word},
+    paths::AppPaths,
     store::{MeetingData, Store},
     summary::{Codex, SummaryError},
 };
@@ -297,12 +298,12 @@ fn logged_out_preflight_keeps_path_version_and_stderr() {
     let failure = codex.generate(&data).unwrap_err();
     assert_eq!(failure.kind, SummaryError::LoggedOut);
     assert!(failure.detail.contains("退出码：1"));
-    assert!(failure.detail.contains("Not logged in"));
+    assert!(failure.detail.contains("NOT_LOGGED_IN"));
     assert!(!path.join("calls").exists());
 }
 
 #[test]
-fn cli_schema_error_logs_stderr_and_error_events_without_prompt_or_credentials() {
+fn cli_schema_error_logs_only_allowlisted_metadata() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     let (mut store, data) = database(path, &[3000]);
@@ -310,20 +311,51 @@ fn cli_schema_error_logs_stderr_and_error_events_without_prompt_or_credentials()
         path,
         CHATGPT,
         r#"
-echo 'whisper-sidecar marker' >&2
-echo 'Authorization: Bearer secret-api-token' >&2
+echo 'WARN: 会议片段的改写与 private.example' >&2
+echo 'ERROR: Authorization: Bearer secret-api-token' >&2
 echo '笔记优先事项' >&2
-echo '{"type":"turn.failed","error":{"message":"invalid JSON schema"}}'
+echo '{"type":"turn.failed","error":{"message":"invalid JSON schema with confidential output"}}'
 exit 7
 "#,
     );
-    let failure = codex.generate(&data).unwrap_err();
+    assert!(codex.inspect().error.is_none());
+    let (paths, _) = AppPaths::open(&path.join("app-data")).unwrap();
+    let mut preferences = paths.preferences().unwrap();
+    preferences.codex_path = path.join("codex").to_str().unwrap().to_owned();
+    paths.set_preferences(&preferences).unwrap();
+    let failure = paths.codex().unwrap().generate(&data).unwrap_err();
     assert_eq!(failure.kind, SummaryError::InvalidOutput);
-    assert!(failure.detail.contains("whisper-sidecar marker"));
+    assert!(failure.detail.contains("WARN: 详细信息已隐藏"));
+    assert!(failure.detail.contains("SCHEMA_INVALID"));
     assert!(failure.detail.contains("退出码：7"));
-    assert!(failure.detail.contains("invalid JSON schema"));
+    assert!(failure.detail.contains("ERROR: JSON schema 无效"));
+    assert!(!failure.detail.contains("private.example"));
+    assert!(!failure.detail.contains("confidential output"));
     assert!(!failure.detail.contains("secret-api-token"));
     assert!(!failure.detail.contains("笔记优先事项"));
+    let log = fs::read_to_string(paths.root.join("bubo-codex.log")).unwrap();
+    assert!(failure.detail.contains("bubo-codex.log 尾部"));
+    for entry in [
+        "SCHEMA_INVALID",
+        "codex-cli 0.173.0",
+        "退出码：7",
+        "WARN: 详细信息已隐藏",
+    ] {
+        assert!(log.contains(entry), "{entry}");
+    }
+    for private in [
+        "secret-api-token",
+        "private.example",
+        "confidential output",
+        "笔记优先事项",
+    ] {
+        assert!(!log.contains(private), "{private}");
+    }
+    let file_mode = fs::metadata(paths.root.join("bubo-codex.log"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(file_mode & 0o777, 0o600);
     store
         .set_summary_failure(data.meeting.id, &failure.to_string(), Some(&failure.detail))
         .unwrap();
@@ -337,5 +369,27 @@ exit 7
     assert_eq!(
         reopened.summary_error_detail(data.meeting.id).unwrap(),
         None
+    );
+}
+
+#[test]
+fn rejects_oversized_summary_without_schema_retry() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (_, data) = database(path, &[3000]);
+    let codex = fake(
+        path,
+        CHATGPT,
+        r#"dd if=/dev/zero of="$output" bs=1024 count=13 2>/dev/null"#,
+    );
+    let error = codex.generate(&data).unwrap_err();
+    assert_eq!(error.kind, SummaryError::OutputTooLarge);
+    assert!(error.detail.contains("OUTPUT_TOO_LARGE"));
+    assert_eq!(
+        fs::read_to_string(path.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
     );
 }

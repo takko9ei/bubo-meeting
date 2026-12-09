@@ -2,7 +2,10 @@
   "bundle": {
     "externalBin": ["binaries/whisper-cli"],
     "resources": {
-      "binaries/whisper-license.txt": "licenses/whisper.cpp.txt"
+      "binaries/whisper-license.txt": "licenses/whisper.cpp.txt",
+      "../../../tools/setup/bubo-codex-setup.command": "codex-setup/bubo-codex-setup.command",
+      "../../../crates/bubo-core/src/summary.schema.json": "codex-setup/summary.schema.json",
+      "../../../crates/bubo-core/src/summary-prompt.txt": "codex-setup/summary-prompt.txt"
     }
   }
 }

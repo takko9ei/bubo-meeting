@@ -48,7 +48,8 @@ jobs:
 
       - name: Check ASR comparison and environment probe scripts
         run: |
-          shellcheck tools/verify/asr-compare/bubo-asr-compare.command tools/verify/bubo-env-probe.command
+          shellcheck tools/verify/asr-compare/bubo-asr-compare.command tools/verify/bubo-env-probe.command \
+            tools/setup/bubo-codex-setup.command
           tools/verify/asr-compare/bubo-asr-compare.command --dry-run
           python3 -B -m unittest discover -s tools/verify/asr-compare
 
@@ -70,6 +71,8 @@ jobs:
         run: |
           native_dir=$(tools/pipeline/fetch-native.sh "$RUNNER_TEMP/bubo-native")
           echo "SHERPA_ONNX_LIB_DIR=$native_dir" >> "$GITHUB_ENV"
+      - name: Test Codex discovery and summary diagnostics on macOS
+        run: cargo test --locked -p bubo-core
       - name: Build whisper.cpp sidecar
         run: |
           source_dir="$RUNNER_TEMP/whisper.cpp"
@@ -94,6 +97,51 @@ jobs:
           codesign -d --entitlements - --xml "$app" > "$entitlements"
           cat "$entitlements"
           test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$entitlements")" = true
+      - name: Test the packaged Codex bridge with fake Codex
+        run: |
+          set -euo pipefail
+          script="target/release/bundle/macos/Bubo Meeting.app/Contents/Resources/codex-setup/bubo-codex-setup.command"
+          test -x "$script"
+          fixture="$RUNNER_TEMP/bubo-codex-smoke"
+          mkdir -p "$fixture/bin" "$fixture/home"
+          cat > "$fixture/bin/codex" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          case "$1" in
+            --version) echo 'codex-cli 0.173.0';;
+            login) test "$2" = status; echo 'Logged in using ChatGPT' >&2;;
+            exec)
+              while [[ $# -gt 0 ]]; do
+                case "$1" in
+                  --output-schema) shift; test -s "$1";;
+                  --output-last-message) shift; answer="$1";;
+                esac
+                shift
+              done
+              grep -q 'We agreed to publish the documentation on Friday.'
+              printf '%s\n' '{"概要":{"内容":"周五发布文档。","时间戳":[{"开始毫秒":0,"结束毫秒":8000}]},"议题":[],"观点":[],"结论":[],"待办":[],"未决问题":[]}' > "$answer"
+              ;;
+            *) exit 64;;
+          esac
+          SH
+          chmod +x "$fixture/bin/codex"
+          export BUBO_BRIDGE_TEST_PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          env HOME="$fixture/home" PATH="$BUBO_BRIDGE_TEST_PATH" "$script"
+          bridge="$fixture/home/Library/Application Support/com.takko9ei.bubo-meeting/codex-bridge.json"
+          test "$(stat -f '%Lp' "$bridge")" = 600
+          python3 - "$bridge" "$fixture/bin/codex" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          bridge = json.loads(Path(sys.argv[1]).read_text())
+          assert bridge == {
+              "path": sys.argv[2],
+              "path_env": os.environ["BUBO_BRIDGE_TEST_PATH"],
+              "version": "codex-cli 0.173.0",
+          }
+          PY
       - name: Verify and archive the app
         run: |
           app="target/release/bundle/macos/Bubo Meeting.app"

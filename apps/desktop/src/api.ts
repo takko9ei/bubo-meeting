@@ -72,7 +72,13 @@ export type Preferences = {
   glossary: string[]
 }
 
-export type CodexStatus = { path: string | null; version: string | null; error: string | null }
+export type CodexStatus = {
+  path: string | null
+  version: string | null
+  source: 'auto' | 'bridge' | 'manual' | null
+  error_code: string | null
+  error: string | null
+}
 
 export type AsrModel = 'large_v3_turbo' | 'base'
 export const ASR_MODELS: Record<AsrModel, string> = {
