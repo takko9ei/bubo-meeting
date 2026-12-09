@@ -1,0 +1,8 @@
+/target/
+/.p1-work/
+/.venv/
+__pycache__/
+*.py[cod]
+/tools/pipeline/models/
+/tools/pipeline/samples/
+/tools/pipeline/output/
