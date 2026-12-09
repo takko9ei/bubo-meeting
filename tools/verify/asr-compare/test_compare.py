@@ -32,6 +32,16 @@ class MetricsTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_saved_glossary_overrides_default_including_an_empty_list(self):
+        with tempfile.TemporaryDirectory() as path:
+            home = Path(path)
+            self.assertIn("SSQ", compare.read_glossary(home))
+            settings = home / "Library/Application Support/com.takko9ei.bubo-meeting/preferences.json"
+            settings.parent.mkdir(parents=True)
+            for glossary in (["HRV", "晕动症"], []):
+                settings.write_text(json.dumps({"glossary": glossary}), encoding="utf-8")
+                self.assertEqual(compare.read_glossary(home), glossary)
+
     def test_independent_failures_and_no_private_payload_in_reports(self):
         secret = "private-filename-and-reference"
         with tempfile.TemporaryDirectory() as path:
@@ -57,8 +67,8 @@ class RunnerTests(unittest.TestCase):
                 ]
 
             def smoke(turns, source, _):
-                self.assertEqual(turns[0]["text"], "public transcript")
-                self.assertEqual(source, compare.WHISPER)
+                self.assertNotEqual(turns[0]["text"], "public transcript")
+                self.assertEqual(source, "public_librispeech_reference")
                 return {"status": "skipped", "reason": "未确认发送"}
 
             with (
@@ -67,6 +77,7 @@ class RunnerTests(unittest.TestCase):
                 patch.object(compare, "public_sample", side_effect=public),
                 patch.object(compare, "normalize", side_effect=lambda sample, *_: sample),
                 patch.object(compare, "setup_qwen", side_effect=broken_setup),
+                patch.object(compare, "read_glossary", return_value=[secret]),
                 patch.object(compare, "setup_whisper", return_value=True),
                 patch.object(compare, "evaluate", side_effect=evaluate),
                 patch.object(compare, "optional_smoke", side_effect=smoke),
@@ -78,6 +89,7 @@ class RunnerTests(unittest.TestCase):
             self.assertNotIn("public transcript", json_report + md_report)
             report = json.loads(json_report)
             self.assertEqual(report["status"], "partial")
+            self.assertEqual(report["glossary_terms"], 1)
             self.assertEqual(report["samples"][compare.ZH]["status"], "failed")
             self.assertEqual(report["samples"]["private-001"]["status"], "failed")
             runs = {(row["sample"], row["engine"]): row["status"] for row in report["runs"]}

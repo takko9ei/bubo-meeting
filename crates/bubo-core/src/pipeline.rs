@@ -136,8 +136,44 @@ pub fn split_speech(regions: impl IntoIterator<Item = Range<usize>>) -> Vec<Rang
     clips
 }
 
+/// Append sentence marks to recognized Chinese words without changing their alignment.
+pub fn restore_chinese_punctuation(words: &mut [Word]) {
+    const PAUSE: u64 = 600;
+    const SENTENCE_PAUSE: u64 = 1_200;
+    const MARKS: &str = "，。？！、；：…,.?!;:";
+    const CLOSING: &str = r#"”’」』）】》"')]}"#;
+    for index in 0..words.len() {
+        let (left, right) = words.split_at_mut(index + 1);
+        let word = &mut left[index];
+        let next = right.first();
+        let end_of_turn = next.is_none_or(|next| next.speaker != word.speaker);
+        let pause = next.map_or(0, |next| next.start_ms.saturating_sub(word.end_ms));
+        let text = word
+            .text
+            .trim_end_matches(|c: char| c.is_whitespace() || CLOSING.contains(c));
+        let Some(last) = text.chars().last() else {
+            continue;
+        };
+        if MARKS.contains(last)
+            || next
+                .and_then(|next| next.text.trim_start().chars().next())
+                .is_some_and(|c| MARKS.contains(c) || CLOSING.contains(c))
+        {
+            continue;
+        }
+        let mark = match last {
+            '吗' | '嗎' | '呢' | '么' | '麼' if end_of_turn || pause > PAUSE => '？',
+            '啊' | '呀' | '哇' if end_of_turn || pause > PAUSE => '！',
+            _ if end_of_turn || pause > SENTENCE_PAUSE => '。',
+            _ if pause > PAUSE => '，',
+            _ => continue,
+        };
+        word.text.insert(text.len(), mark);
+    }
+}
+
 pub struct ClipMerger {
-    words: Vec<Word>,
+    words: Vec<(Word, bool)>,
     previous_end: usize,
 }
 
@@ -149,7 +185,16 @@ impl ClipMerger {
         }
     }
 
-    pub fn append(&mut self, range: &Range<usize>, mut words: Vec<Word>) {
+    pub fn append(&mut self, range: &Range<usize>, words: Vec<Word>) {
+        self.append_with_language(range, words, false);
+    }
+
+    pub(crate) fn append_with_language(
+        &mut self,
+        range: &Range<usize>,
+        mut words: Vec<Word>,
+        chinese: bool,
+    ) {
         let left = samples_to_ms(range.start);
         let right = samples_to_ms(range.end);
         for word in &mut words {
@@ -162,12 +207,25 @@ impl ClipMerger {
         } else {
             0
         };
-        self.words.extend(words.into_iter().skip(duplicates));
+        self.words.extend(
+            words
+                .into_iter()
+                .skip(duplicates)
+                .map(|word| (word, chinese)),
+        );
         self.previous_end = range.end;
     }
 
-    pub fn into_words(mut self) -> Vec<Word> {
-        self.words.sort_by_key(|word| (word.start_ms, word.end_ms));
+    pub fn into_words(self) -> Vec<Word> {
+        self.into_words_with_language()
+            .into_iter()
+            .map(|(word, _)| word)
+            .collect()
+    }
+
+    pub(crate) fn into_words_with_language(mut self) -> Vec<(Word, bool)> {
+        self.words
+            .sort_by_key(|(word, _)| (word.start_ms, word.end_ms));
         self.words
     }
 }
@@ -178,7 +236,7 @@ impl Default for ClipMerger {
     }
 }
 
-fn duplicate_prefix(previous: &[Word], next: &[Word], left: u64, right: u64) -> usize {
+fn duplicate_prefix(previous: &[(Word, bool)], next: &[Word], left: u64, right: u64) -> usize {
     // Accept a small timestamp tolerance for Whisper's estimated word boundaries.
     const TOLERANCE: u64 = 180;
     let limit = previous.len().min(next.len()).min(32);
@@ -188,7 +246,7 @@ fn duplicate_prefix(previous: &[Word], next: &[Word], left: u64, right: u64) -> 
             previous[previous.len() - count..]
                 .iter()
                 .zip(&next[..count])
-                .all(|(old, new)| {
+                .all(|((old, _), new)| {
                     let a = normalized(&old.text);
                     let b = normalized(&new.text);
                     let old_center = old.start_ms + (old.end_ms - old.start_ms) / 2;
@@ -213,6 +271,52 @@ fn normalized(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chinese_punctuation_uses_pauses_and_particles_without_touching_alignment() {
+        use crate::model::{AsrFlag, Attribution, SpeakerId, TimestampPrecision};
+
+        let mut words = vec![
+            Word::new("开始", 0, 100),
+            Word::new("讨论", 700, 800),
+            Word::new("好吗", 1_401, 1_600),
+            Word::new("当然！", 2_300, 2_400),
+            Word::new("很棒呀", 2_500, 2_600),
+            Word::new("下次见", 4_000, 4_200),
+        ];
+        for (index, word) in words.iter_mut().enumerate() {
+            word.speaker = Some(SpeakerId::Participant(if index < 5 { 1 } else { 2 }));
+            word.attribution = Attribution::Manual;
+            word.timestamp_precision = TimestampPrecision::TokenAligned;
+            word.asr_flags.push(AsrFlag::LowConfidence);
+        }
+        let original = words.clone();
+        restore_chinese_punctuation(&mut words);
+        assert_eq!(
+            words
+                .iter()
+                .map(|word| word.text.as_str())
+                .collect::<Vec<_>>(),
+            ["开始", "讨论，", "好吗？", "当然！", "很棒呀！", "下次见。"]
+        );
+        let punctuated = words.clone();
+        restore_chinese_punctuation(&mut words);
+        assert_eq!(words, punctuated);
+        for (word, original) in words.iter_mut().zip(&original) {
+            word.text.clone_from(&original.text);
+        }
+        assert_eq!(words, original);
+    }
+
+    #[test]
+    fn words_clamped_to_a_clip_boundary_keep_the_clip_language() {
+        let mut merger = ClipMerger::new();
+        merger.append_with_language(&(0..16_000), vec![Word::new("中", 1_100, 1_200)], true);
+        merger.append_with_language(&(16_000..32_000), vec![Word::new("you", 0, 100)], false);
+        let words = merger.into_words_with_language();
+        assert_eq!(words[0], (Word::new("中", 1_000, 1_000), true));
+        assert_eq!(words[1], (Word::new("you", 1_000, 1_100), false));
+    }
 
     #[test]
     fn caps_length_with_exact_overlap_and_no_empty_tail() {

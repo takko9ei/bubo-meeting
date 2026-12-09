@@ -42,6 +42,8 @@ fn main() {
             commands::save_notes,
             commands::set_summary_enabled,
             commands::set_asr_model,
+            commands::set_preferences,
+            commands::codex_status,
             commands::generate_summary,
             commands::export_meeting,
         ])

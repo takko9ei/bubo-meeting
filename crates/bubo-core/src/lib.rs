@@ -5,6 +5,7 @@ pub mod asr;
 pub mod audio;
 #[cfg(feature = "capture")]
 pub mod capture;
+mod codex;
 pub mod export;
 pub mod model;
 #[cfg(feature = "speech")]

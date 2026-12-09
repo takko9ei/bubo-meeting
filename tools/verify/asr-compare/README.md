@@ -2,9 +2,11 @@
 
 从 GitHub Actions 的 **Bubo-ASR-Compare-macOS** 下载产物并解压其中的 `bubo-asr-compare.zip`。将目录放到桌面，双击其中的 `bubo-asr-compare.command`。ZIP 保留可执行位，并包含 CI 构建的 arm64 CoreML Whisper CLI 和 Rust 纪要冒烟程序。验证需要 Apple Silicon、原生 arm64 Python 3.12 或以上、网络和约 15 GB 磁盘。首次下载约 10 GB。系统软件和全局 Python 环境无需安装依赖。
 
-自备样本放在桌面的 `bubo-verify-results/asr-compare-input/`。每条用同一基名，语言后缀为 `.zh`、`.ja` 或 `.en`，例如 `meeting.zh.wav` 和 `meeting.zh.txt`。参考文本用 UTF-8。自备 WAV 仅在本机评测。脚本在末尾另行询问是否把**公开英文样本的转录文本**发送给使用 ChatGPT 登录的 Codex。若两个引擎都没有可用的英文转录，冒烟用该公开样本的参考转录，报告明确写出来源。
+自备样本放在桌面的 `bubo-verify-results/asr-compare-input/`。每条用同一基名，语言后缀为 `.zh`、`.ja` 或 `.en`，例如 `meeting.zh.wav` 和 `meeting.zh.txt`。参考文本用 UTF-8。自备 WAV 仅在本机评测。脚本在末尾另行询问是否把**公开英文样本的转录文本**发送给使用 ChatGPT 登录的 Codex。启用术语表或两个引擎都没有可用的英文转录时，冒烟使用该公开样本的参考转录，报告写出来源。
 
 取回 `asr-compare.json` 和 `asr-compare.md`。模型、缓存和 venv 在同目录的 `asr-compare-work/`，生成的原始识别结果只在运行时暂存。报告只写指标、固定的样本 ID、错误阶段/退出码及纪要结构和引用统计。
+
+两个引擎读取同一份桌面应用术语表。首次保存设置前使用内置术语表。评测时 Whisper 通过 initial prompt 接收术语，Qwen3-ASR 通过 MLX 的 `context` 参数接收热词。报告记录术语数量。要用空词表评测，在 Bubo Meeting 设置中清空术语表并保存。
 
 ## 样本与出处
 

@@ -17,25 +17,41 @@ use sherpa_onnx::{
 use tempfile::NamedTempFile;
 
 use crate::{
-    asr::{AsrEngine, AsrError, AsrModel, TranscribeOptions, WhisperCli},
+    asr::{AsrError, AsrModel, LanguagePolicy, TranscribeOptions, WhisperCli},
     audio::{AudioManifest, SAMPLE_RATE, read_chunk, recover, samples_to_ms, write_clip},
     model::{DiarizationInterval, MeetingId, Word},
     models::{EMBEDDING, SEGMENTATION, VAD},
-    pipeline::{Cancellation, ClipMerger, Progress, ProgressTracker, Stage, split_speech},
+    pipeline::{
+        Cancellation, ClipMerger, Progress, ProgressTracker, Stage, restore_chinese_punctuation,
+        split_speech,
+    },
     store::{Store, StoreError},
 };
 
 const THREADS: i32 = 2;
 const WINDOW: usize = 512;
 
-#[derive(Default, Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct SpeechOptions {
     #[serde(flatten)]
     pub transcription: TranscribeOptions,
     pub model: AsrModel,
     pub expected_speakers: Option<u8>,
+    pub restore_punctuation: bool,
     pub fresh: bool,
+}
+
+impl Default for SpeechOptions {
+    fn default() -> Self {
+        Self {
+            transcription: TranscribeOptions::default(),
+            model: AsrModel::default(),
+            expected_speakers: None,
+            restore_punctuation: true,
+            fresh: false,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,16 +90,18 @@ pub struct SpeechResult {
     pub duration_ms: u64,
     pub words: Vec<Word>,
     pub diarization: Diarization,
+    pub glossary: Vec<String>,
 }
 
 impl SpeechResult {
     pub fn save(self, store: &mut Store, meeting: MeetingId) -> Result<(), SpeechError> {
-        store.apply_pipeline(
+        store.apply_pipeline_with_glossary(
             meeting,
             self.duration_ms,
             &self.diarization.generation,
             self.words,
             &self.diarization.intervals,
+            &self.glossary,
         )?;
         Ok(())
     }
@@ -213,7 +231,7 @@ pub fn process(
         transcription: options.transcription.clone(),
         model: options.model,
     };
-    let cached_words: Option<Vec<Word>> = checkpoints.load("asr.json", &asr_options);
+    let cached_words: Option<Vec<(Word, bool)>> = checkpoints.load("asr.json", &asr_options);
     let vad_model = if cached_clips.is_none() {
         progress(Stage::Models, 0.0, Some("准备 Silero 模型".into()));
         Some(VAD.ensure(models, cancel)?)
@@ -262,7 +280,7 @@ pub fn process(
         _ => return Err(SpeechError::Engine("缺少语音活动检测模型")),
     };
     progress(Stage::Transcribing, 0.0, None);
-    let words = match (cached_words, whisper_model) {
+    let transcription = match (cached_words, whisper_model) {
         (Some(words), _) => words,
         (_, Some(model)) => {
             let scratch = tempfile::tempdir_in(&checkpoints.directory)?;
@@ -279,23 +297,27 @@ pub fn process(
                     .get(clip.clone())
                     .ok_or(SpeechError::Engine("分段超出会议音频范围，请重新处理"))?;
                 write_clip(&clip_path, samples)?;
-                let words = whisper.transcribe_cancellable(&clip_path, &options.transcription, cancel)
+                let decoded = whisper.decode(&clip_path, &options.transcription, cancel)
                     .map_err(|error| match &error {
                         AsrError::Io(source) if source.kind() == io::ErrorKind::NotFound => {
                             SpeechError::Engine("找不到 whisper-cli。请使用打包版，或设置 BUBO_WHISPER_CLI 指向 whisper-cli")
                         }
                         _ => error.into(),
                     })?;
-                merger.append(clip, words);
+                let chinese = match &options.transcription.language {
+                    LanguagePolicy::Locked(lang) => lang.eq_ignore_ascii_case("zh"),
+                    LanguagePolicy::Auto => decoded.language == "zh",
+                };
+                merger.append_with_language(clip, decoded.words, chinese);
                 progress(
                     Stage::Transcribing,
                     (index + 1) as f32 / clips.len() as f32,
                     None,
                 );
             }
-            let words = merger.into_words();
-            checkpoints.save("asr.json", &asr_options, &words)?;
-            words
+            let value = merger.into_words_with_language();
+            checkpoints.save("asr.json", &asr_options, &value)?;
+            value
         }
         _ => return Err(SpeechError::Engine("缺少转录模型")),
     };
@@ -336,10 +358,22 @@ pub fn process(
     };
     cancel.check()?;
     progress(Stage::Saving, 0.0, None);
+    let (mut words, chinese): (Vec<_>, Vec<_>) = transcription.into_iter().unzip();
+    if options.restore_punctuation {
+        let mut offset = 0;
+        for run in chinese.chunk_by(|left, right| left == right) {
+            let end = offset + run.len();
+            if run[0] {
+                restore_chinese_punctuation(&mut words[offset..end]);
+            }
+            offset = end;
+        }
+    }
     Ok(SpeechResult {
         duration_ms: manifest.total_duration_ms,
         words,
         diarization,
+        glossary: options.transcription.glossary.clone(),
     })
 }
 

@@ -14,6 +14,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_initial.sql"),
     include_str!("../migrations/002_corrections.sql"),
     include_str!("../migrations/003_summary_failures.sql"),
+    include_str!("../migrations/004_summary_details_and_glossary.sql"),
 ];
 const DELETED_PREFIX: &str = ".deleted-meeting-";
 
@@ -48,6 +49,8 @@ pub struct MeetingData {
     pub meeting: Meeting,
     pub participants: Vec<Participant>,
     pub words: Vec<Word>,
+    #[serde(default)]
+    pub glossary: Vec<String>,
     pub speaker_marks: Vec<SpeakerMark>,
     pub diarization_intervals: Vec<DiarizationInterval>,
     pub notes: Vec<Note>,
@@ -192,6 +195,11 @@ impl Store {
             notes,
             exports,
             words: read_words(&tx, id)?,
+            glossary: serde_json::from_str(&tx.query_row(
+                "SELECT glossary_json FROM meetings WHERE id=?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )?)?,
             speaker_mappings: select(
                 &tx,
                 "SELECT speaker_label, participant_id FROM speaker_mappings WHERE meeting_id=?1",
@@ -280,6 +288,7 @@ impl Store {
     /// 替换转录，并使用现有的人工标记与分离区间重新计算归属。
     pub fn replace_transcript(&mut self, id: MeetingId, mut words: Vec<Word>) -> Result<()> {
         self.update_data(id, |tx| {
+            tx.execute("UPDATE meetings SET glossary_json='[]' WHERE id=?1", [id])?;
             project_words(tx, id, &mut words)?;
             write_words(tx, id, &words)
         })
@@ -385,8 +394,20 @@ impl Store {
         id: MeetingId,
         duration_ms: u64,
         generation: &str,
+        words: Vec<Word>,
+        intervals: &[DiarizationInterval],
+    ) -> Result<()> {
+        self.apply_pipeline_with_glossary(id, duration_ms, generation, words, intervals, &[])
+    }
+
+    pub fn apply_pipeline_with_glossary(
+        &mut self,
+        id: MeetingId,
+        duration_ms: u64,
+        generation: &str,
         mut words: Vec<Word>,
         intervals: &[DiarizationInterval],
+        glossary: &[String],
     ) -> Result<()> {
         self.update_data(id, |tx| {
             let previous: Option<String> = tx
@@ -404,6 +425,10 @@ impl Store {
                 "INSERT INTO pipeline_results(meeting_id, generation) VALUES (?1, ?2)
                  ON CONFLICT(meeting_id) DO UPDATE SET generation=excluded.generation",
                 params![id, generation],
+            )?;
+            tx.execute(
+                "UPDATE meetings SET glossary_json=?2 WHERE id=?1",
+                params![id, serde_json::to_string(glossary)?],
             )?;
             append_recording_marks(tx, id, duration_ms)?;
             write_diarization(tx, id, intervals)?;
@@ -524,11 +549,32 @@ impl Store {
     }
 
     pub fn set_summary_error(&mut self, id: MeetingId, reason: &str) -> Result<()> {
+        self.set_summary_failure(id, reason, None)
+    }
+
+    pub fn summary_error_detail(&self, id: MeetingId) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT detail FROM summary_failures WHERE meeting_id=?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_summary_failure(
+        &mut self,
+        id: MeetingId,
+        reason: &str,
+        detail: Option<&str>,
+    ) -> Result<()> {
         self.update_data(id, |tx| {
             tx.execute(
-                "INSERT INTO summary_failures(meeting_id, reason) VALUES (?1, ?2)
-                 ON CONFLICT(meeting_id) DO UPDATE SET reason=excluded.reason",
-                params![id, reason],
+                "INSERT INTO summary_failures(meeting_id, reason, detail) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(meeting_id) DO UPDATE SET reason=excluded.reason, detail=excluded.detail",
+                params![id, reason, detail],
             )?;
             Ok(())
         })

@@ -23,7 +23,7 @@ def model_paths(local_only):
     ]
 
 
-def infer(source, language, output):
+def infer(source, language, output, glossary):
     import mlx.core as mx
     from mlx_qwen3_asr import transcribe
     from mlx_qwen3_asr.audio import load_audio_np
@@ -48,7 +48,8 @@ def infer(source, language, output):
 
     started = time.perf_counter()
     result = transcribe(
-        audio, model=model_path, language=language, forced_aligner=aligner, return_timestamps=True
+        audio, model=model_path, language=language, forced_aligner=aligner,
+        return_timestamps=True, context=", ".join(glossary),
     )
     elapsed = time.perf_counter() - started
     Path(output).write_text(
@@ -66,4 +67,4 @@ if __name__ == "__main__":
             raise RuntimeError("MLX GPU unavailable")
         model_paths(local_only=False)
     else:
-        infer(*sys.argv[1:])
+        infer(*sys.argv[1:], json.load(sys.stdin))
