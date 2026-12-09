@@ -168,10 +168,13 @@ impl Codex {
             if !response.status.success() {
                 return Err(response.failure(response.classify(), ""));
             }
-            let version = version_line(&response.stdout).or_else(|| version_line(&response.stderr));
-            version
-                .map(str::to_owned)
-                .ok_or_else(|| response.failure(SummaryError::Execution, "未返回 Codex CLI 版本。"))
+            let version = version_line(&response.stdout)
+                .or_else(|| version_line(&response.stderr))
+                .ok_or_else(|| {
+                    response.failure(SummaryError::Execution, "未返回 Codex CLI 版本。")
+                })?;
+            self.log(None, Some(version), &response.metadata(""));
+            Ok(version.to_owned())
         };
         let detected_version = match version(&resolved.environment) {
             Err(first) if resolved.source == CodexSource::Auto => {
@@ -464,7 +467,8 @@ fn login_error(message: &str) -> bool {
             \b(?:not\s+(?:logged\s+in|authenticated)|missing\s+(?:api\s+key|authentication)|login\s+required|
                 sign\s+in\s+to\s+codex|please\s+log\s*in|authentication\s+required|
                 (?:http\s+|status(?:\s+code)?\s*[:=]?\s*)401|unauthorized)\b
-            | \b(?:please\s+(?:run\s+)?|run\s+|try\s+)[`'"]?codex\s+login\b
+            | \b(?:please\s+(?:run\s+)?|run\s+|try\s+|use\s+)[`'"]?codex\s+login\b
+            | (?m:^\s*[`'"]?codex\s+login[`'"]?\s*[.!]?\s*$)
         "#).unwrap()
     });
     LOGIN.is_match(message)
@@ -523,6 +527,7 @@ mod tests {
             "missing authentication",
             "Please run `codex login` to continue.",
             "Please 'codex login'",
+            "`codex login`",
             "Unexpected status 401 Unauthorized",
         ] {
             assert!(login_error(line), "{line}");

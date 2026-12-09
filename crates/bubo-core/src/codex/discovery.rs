@@ -1,7 +1,7 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use serde::{Deserialize, Serialize};
@@ -101,7 +101,7 @@ impl Discovery {
         if manual.as_deref().is_some_and(|path| !is_executable(path)) {
             return Err(SummaryFailure::new(
                 SummaryError::Missing,
-                "设置中的 Codex 路径不可执行。",
+                "退出码：未启动\n设置中的 Codex 路径不可执行。",
             ));
         }
 
@@ -172,7 +172,7 @@ impl Discovery {
         } else {
             return Err(SummaryFailure::new(
                 SummaryError::Missing,
-                "已检查登录 shell、常见安装位置、npm 全局目录和桥接配置。",
+                "退出码：未启动\n已检查登录 shell、常见安装位置、npm 全局目录和桥接配置。",
             ));
         };
 
@@ -194,7 +194,7 @@ impl Discovery {
 
     fn login_shell(&self, directory: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
         let mut command = Command::new(&self.shell);
-        command.current_dir(directory).args([
+        command.current_dir(directory).stdin(Stdio::null()).args([
             "-lc",
             r#"printf '\n__BUBO_CODEX__=%s\n__BUBO_PATH__=%s\n' "$(command -v codex)" "$PATH""#,
         ]);
@@ -229,7 +229,7 @@ impl Environment {
         let mut command = Command::new(&self.path);
         command
             .current_dir(directory)
-            .stdin(std::process::Stdio::null())
+            .stdin(Stdio::null())
             .env("PATH", &self.path_env)
             .env_remove("OPENAI_API_KEY")
             .env_remove("CODEX_API_KEY")

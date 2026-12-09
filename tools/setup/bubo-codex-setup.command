@@ -7,7 +7,7 @@ fail() {
   exit 1
 }
 
-source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source_dir=$(cd -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd)
 schema="$source_dir/summary.schema.json"
 prompt="$source_dir/summary-prompt.txt"
 if [[ ! -r "$schema" || ! -r "$prompt" ]]; then
@@ -29,14 +29,14 @@ fi
   || fail '找不到可执行的 Codex CLI。请安装 Codex，并确认在终端能运行 codex --version。'
 # The app uses absolute PATH entries from a private working directory.
 IFS=: read -r -a captured_bins <<< "$PATH"
-PATH=""
+execution_path=""
 for bin in "${captured_bins[@]}"; do
   if [[ "$bin" == /* ]]; then
-    PATH="${PATH:+$PATH:}$bin"
+    execution_path="${execution_path:+$execution_path:}$bin"
   fi
 done
-[[ -n "$PATH" ]] || fail '没有可用的绝对 PATH 条目。请检查终端 PATH。'
-export PATH
+[[ -n "$execution_path" ]] || fail '没有可用的绝对 PATH 条目。请检查终端 PATH。'
+export PATH="$execution_path"
 unset OPENAI_API_KEY CODEX_API_KEY OPENAI_BASE_URL
 
 work_dir=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/bubo-codex.XXXXXXXX") \

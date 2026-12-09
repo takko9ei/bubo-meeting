@@ -7,7 +7,7 @@
 1. 手动路径优先，支持绝对路径和 `~/`。手动路径失效时，设置会显示该路径不可用。
 2. 自动探测先运行 `/bin/zsh -lc`，在同一次调用中获取 `command -v codex` 和 PATH，限时 5 秒。随后检查 `~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin`、npm prefix 的 `bin`、`~/.npm-global/bin`、`~/.codex/bin`、`~/.codex` 和 `~/.volta/bin`，最后检查应用和系统 PATH。
 3. 自动探测未找到可执行文件或版本自检失败时采用有效的 `codex-bridge.json`。应用启动时发现桥接文件会重新检查，自动探测成功时优先选用自动配置。找到 Codex 后如果只是未登录，设置页会直接提示 `codex login`。
-4. Bubo 用 `codex --version` 验证 CLI，再原子保存绝对路径、执行 PATH、版本和来源到 `codex-runtime.json`。后续生成直接加载有效配置，用相同环境快速检查版本和 `codex login status`。两项检查各限 5 秒，失败时直接将分类原因写入会议的纪要状态。通过后才按原有的云端推理确认流程发送转录资料。
+4. Bubo 用 `codex --version` 验证 CLI，再原子保存绝对路径、执行 PATH、版本和来源到 `codex-runtime.json`。后续生成直接加载有效配置，用相同环境快速检查版本和 `codex login status`。两项检查各限 5 秒，失败时直接将分类原因写入会议的纪要状态。只有用户已确认云端推理且预检通过时才发送转录资料。
 
 macOS 上的配置和日志在 `~/Library/Application Support/com.takko9ei.bubo-meeting/`。
 
