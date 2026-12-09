@@ -81,6 +81,13 @@ jobs:
       - name: Build the ad-hoc signed app
         working-directory: apps/desktop
         run: npm ci && npm run tauri -- build --bundles app -- --locked
+      - name: Verify microphone entitlement
+        run: |
+          app="target/release/bundle/macos/Bubo Meeting.app"
+          entitlements="$RUNNER_TEMP/bubo-entitlements.plist"
+          codesign -d --entitlements - "$app" > "$entitlements"
+          cat "$entitlements"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$entitlements")" = true
       - name: Verify and archive the app
         run: |
           app="target/release/bundle/macos/Bubo Meeting.app"

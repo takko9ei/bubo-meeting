@@ -1,11 +1,16 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { App } from './App'
-import type { Bootstrap, MeetingView, Progress, Recording } from './api'
+import type { Bootstrap, InputLevel, MeetingView, Progress, Recording } from './api'
 
 const events = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>())
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(),
+  Channel: class {
+    constructor(public onmessage: (level: InputLevel) => void) {}
+  },
+}))
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async (name: string, callback: (event: { payload: unknown }) => void) => {
     events.set(name, callback)
@@ -57,7 +62,7 @@ describe('Bubo Meeting', () => {
     fireEvent.click(start)
     expect(invoke).toHaveBeenCalledWith('start_recording', { meeting: 17, device: null })
     const recording: Recording = { meeting: 17, state: 'recording', elapsed_ms: 2500 }
-    events.get('recording-state')?.({ payload: recording })
+    act(() => events.get('recording-state')?.({ payload: recording }))
     expect(await screen.findByText('正在录音')).toBeTruthy()
     expect(screen.getByLabelText('录音时长').textContent).toBe('00:00:02')
 
@@ -96,5 +101,61 @@ describe('Bubo Meeting', () => {
     await waitFor(() => expect(exportMenu.disabled).toBe(false))
     fireEvent.change(exportMenu, { target: { value: 'markdown' } })
     expect(invoke).toHaveBeenCalledWith('export_meeting', { meeting: 17, format: 'markdown' })
+  })
+
+  it('offers system settings when the default microphone fails to open or a running stream stays silent', async () => {
+    const fallback = vi.mocked(invoke).getMockImplementation()!
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'list_inputs') return []
+      if (command === 'start_recording') {
+        throw { microphone: true, message: '无法启动麦克风输入流：CoreAudio OSStatus -50' }
+      }
+      return fallback(command, args)
+    })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '开始录音' }))
+    const alert = await screen.findByRole('alert')
+    expect(within(alert).getByText('麦克风未授权或不可用')).toBeTruthy()
+    expect(within(alert).getByText(/CoreAudio OSStatus -50/)).toBeTruthy()
+    fireEvent.click(within(alert).getByRole('button', { name: '打开系统设置' }))
+    expect(invoke).toHaveBeenCalledWith('open_microphone_settings')
+    act(() => events.get('recording-error')?.({
+      payload: { meeting: 17, microphone: true, message: '2 秒内没有输入样本或电平始终为零' },
+    }))
+    expect(within(alert).getByText(/2 秒内没有输入样本/)).toBeTruthy()
+  })
+
+  it('shows the selected microphone test levels, success and silence guidance', async () => {
+    const fallback = vi.mocked(invoke).getMockImplementation()!
+    let receiveLevel: ((level: InputLevel) => void) | undefined
+    let passTest: (() => void) | undefined
+    let failTest: ((error: unknown) => void) | undefined
+    vi.mocked(invoke).mockImplementation((command, args) => {
+      if (command === 'test_microphone') {
+        receiveLevel = (args as { levels: { onmessage: (level: InputLevel) => void } }).levels.onmessage
+        return new Promise((resolve, reject) => {
+          passTest = () => resolve(undefined)
+          failTest = reject
+        })
+      }
+      return fallback(command, args)
+    })
+    render(<App />)
+    const select = await screen.findByLabelText('输入设备')
+    await screen.findByRole('option', { name: '测试麦克风 · 默认' })
+    fireEvent.change(select, { target: { value: 'input' } })
+    fireEvent.click(screen.getByRole('button', { name: '麦克风测试' }))
+    expect(invoke).toHaveBeenCalledWith('test_microphone', { device: 'input', levels: expect.anything() })
+    expect(screen.getByRole('status').textContent).toContain('3 秒')
+    expect((screen.getByRole('button', { name: '开始录音' }) as HTMLButtonElement).disabled).toBe(true)
+    act(() => receiveLevel?.({ elapsed_ms: 50, rms: 0.25, peak: 0.5 }))
+    expect((screen.getByLabelText('麦克风电平') as HTMLMeterElement).value).toBe(0.25)
+    act(() => passTest?.())
+    expect(await screen.findByText('检测到麦克风信号')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '麦克风测试' }))
+    act(() => failTest?.({ microphone: true, message: '3 秒内没有输入样本或电平始终为零' }))
+    expect(await screen.findByText('麦克风未授权或不可用')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '打开系统设置' })).toBeTruthy()
+    expect(invoke).not.toHaveBeenCalledWith('start_recording', expect.anything())
   })
 })

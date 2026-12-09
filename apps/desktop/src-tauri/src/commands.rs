@@ -7,7 +7,7 @@ use std::{
 
 use bubo_core::{
     audio::{self, AudioManifest},
-    capture::{self, CaptureControl, CaptureEvent, CaptureHandle, InputDevice},
+    capture::{self, CaptureControl, CaptureError, CaptureEvent, CaptureHandle, InputDevice},
     export::{self, ExportFormat, TranscriptSegment},
     model::{Meeting, MeetingId, Note, ParticipantId},
     paths::AppPaths,
@@ -17,7 +17,7 @@ use bubo_core::{
     store::{ExportRecord, MeetingData, Store},
 };
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
 
 pub struct Desktop {
@@ -29,6 +29,7 @@ pub struct Desktop {
 #[derive(Default)]
 pub struct Activity {
     recording: Option<(MeetingId, CaptureHandle)>,
+    testing_microphone: bool,
     processing: Option<Processing>,
     importing: Option<MeetingId>,
 }
@@ -56,7 +57,32 @@ pub struct RecordingLevel {
 #[derive(Clone, Serialize)]
 pub struct RecordingError {
     meeting: MeetingId,
+    #[serde(flatten)]
+    error: AudioCommandError,
+}
+
+#[derive(Clone, Serialize)]
+pub struct AudioCommandError {
     message: String,
+    microphone: bool,
+}
+
+impl From<CaptureError> for AudioCommandError {
+    fn from(error: CaptureError) -> Self {
+        Self {
+            message: error.to_string(),
+            microphone: error.is_microphone(),
+        }
+    }
+}
+
+impl From<String> for AudioCommandError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            microphone: false,
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -120,6 +146,9 @@ impl Activity {
     }
 
     fn require_idle(&self) -> Result<()> {
+        if self.testing_microphone {
+            return Err("请等待麦克风测试结束".into());
+        }
         if self.recording_status().is_some()
             || self.processing.is_some()
             || self.importing.is_some()
@@ -247,9 +276,11 @@ pub async fn start_recording(
     app: AppHandle,
     meeting: MeetingId,
     device: Option<String>,
-) -> Result<()> {
+) -> std::result::Result<(), AudioCommandError> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Desktop>();
+        state.activity()?.require_idle()?;
+        capture::request_microphone_access()?;
         let mut activity = state.activity()?;
         activity.require_idle()?;
         let store = state.store()?;
@@ -274,16 +305,69 @@ pub async fn start_recording(
             CaptureEvent::Level(level) => {
                 let _ = events.emit("recording-level", RecordingLevel { meeting, level });
             }
-            CaptureEvent::Error(message) => {
-                let _ = events.emit("recording-error", RecordingError { meeting, message });
+            CaptureEvent::Error(error) => {
+                let _ = events.emit(
+                    "recording-error",
+                    RecordingError {
+                        meeting,
+                        error: error.into(),
+                    },
+                );
             }
-        })
-        .map_err(display)?;
+        })?;
         activity.recording = Some((meeting, handle));
         Ok(())
     })
     .await
     .map_err(display)?
+}
+
+#[tauri::command]
+pub async fn test_microphone(
+    app: AppHandle,
+    device: Option<String>,
+    levels: Channel<Level>,
+) -> std::result::Result<(), AudioCommandError> {
+    let state = app.state::<Desktop>();
+    {
+        let mut activity = state.activity()?;
+        activity.require_idle()?;
+        activity.testing_microphone = true;
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        capture::request_microphone_access()?;
+        capture::test_microphone(device.as_deref(), |level| {
+            let _ = levels.send(level);
+        })
+    })
+    .await;
+    state.activity()?.testing_microphone = false;
+    result.map_err(display)?.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn open_microphone_settings() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            let output = std::process::Command::new("/usr/bin/open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+                .output()
+                .map_err(display)?;
+            if !output.status.success() {
+                return Err(format!(
+                    "无法打开系统设置（{}）{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim(),
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(display)?
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("此系统无法打开 macOS 麦克风设置".into())
 }
 
 #[tauri::command]

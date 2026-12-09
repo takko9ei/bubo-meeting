@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import {
-  api, timestamp, type Bootstrap, type InputDevice, type Level, type Meeting, type MeetingView,
-  type Progress, type Recording, type SaveFormat,
+  api, timestamp, type AudioError, type Bootstrap, type InputDevice, type Level,
+  type Meeting, type MeetingView, type Progress, type Recording, type SaveFormat,
 } from './api'
 import { Notes, Participants, Transcript } from './MeetingDetails'
 import { RecordingPanel } from './RecordingPanel'
@@ -28,13 +28,22 @@ export function App() {
   const [importing, setImporting] = useState<number | null>(null)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
+  const [microphoneError, setMicrophoneError] = useState('')
   const [creating, setCreating] = useState(false)
   const [reload, setReload] = useState(0)
   const [bootAttempt, setBootAttempt] = useState(0)
   const busyAction = useRef(false)
   const refresh = useCallback(() => setReload(value => value + 1), [])
   const showError = useCallback((reason: unknown) => {
-    setError(reason instanceof Error ? reason.message : String(reason))
+    if (reason && typeof reason === 'object' && 'message' in reason && typeof reason.message === 'string') {
+      if ('microphone' in reason && reason.microphone === true) {
+        setMicrophoneError(reason.message)
+      } else {
+        setError(reason.message)
+      }
+      return
+    }
+    setError(String(reason))
   }, [])
 
   useEffect(() => {
@@ -51,7 +60,7 @@ export function App() {
         }
       }),
       listen<Level>('recording-level', ({ payload }) => { if (live) setLevel(payload) }),
-      listen<{ message: string }>('recording-error', ({ payload }) => { if (live) showError(payload.message) }),
+      listen<AudioError>('recording-error', ({ payload }) => { if (live) showError(payload) }),
       listen<Progress>('pipeline-progress', ({ payload }) => {
         if (!live) return
         setProgress(payload)
@@ -107,6 +116,11 @@ export function App() {
       setPending(false)
     }
   }
+
+  const runAudio = (task: () => Promise<unknown>) => run(() => {
+    setMicrophoneError('')
+    return task()
+  })
 
   const markSpeaker = useCallback(async (participant: number | null) => {
     if (selected === null) return
@@ -168,6 +182,7 @@ export function App() {
       <nav aria-label="选择会议">{meetings.map(meeting => <button className="meeting-link" key={meeting.id}
         type="button" aria-current={meeting.id === selected ? 'page' : undefined} onClick={() => {
           setError('')
+          setMicrophoneError('')
           setSelected(meeting.id)
         }}>
         <span className="meeting-link-title">{meeting.title}{activityMeeting === meeting.id && <span className="active-dot" aria-label="正在处理" />}</span>
@@ -176,9 +191,16 @@ export function App() {
     </aside>
     <main className="main-pane">
       {error && <div className="error-banner" role="alert"><span>{error}</span><button type="button" className="quiet" onClick={() => setError('')}>关闭</button></div>}
+      {microphoneError && <div className="error-banner microphone-error" role="alert">
+        <div><strong>麦克风未授权或不可用</strong><p>{microphoneError}</p></div>
+        <div className="microphone-error-actions">
+          <button type="button" disabled={pending} onClick={() => run(api.openMicrophoneSettings)}>打开系统设置</button>
+          <button type="button" className="quiet" onClick={() => setMicrophoneError('')}>关闭</button>
+        </div>
+      </div>}
       {open ? <MeetingPane key={open.meeting.id} view={open} recording={currentRecording}
         level={level?.meeting === selected ? level : null} progress={progress?.meeting === selected ? progress : null}
-        importing={importing === selected} devices={devices} run={run} refreshDevices={refreshDevices}
+        importing={importing === selected} devices={devices} run={run} runAudio={runAudio} refreshDevices={refreshDevices}
         onMark={markSpeaker} marked={marked} busy={busy} pending={pending}
         onImport={async () => {
           const id = open.meeting.id
@@ -215,7 +237,7 @@ export function App() {
 }
 
 function MeetingPane({
-  view, recording, level, progress, importing, devices, run, refreshDevices, busy, pending, marked, onMark, onImport, onDelete,
+  view, recording, level, progress, importing, devices, run, runAudio, refreshDevices, busy, pending, marked, onMark, onImport, onDelete,
 }: {
   view: MeetingView
   recording: Recording | null
@@ -224,6 +246,7 @@ function MeetingPane({
   importing: boolean
   devices: InputDevice[]
   run: (task: () => Promise<unknown>, refresh?: boolean) => Promise<boolean>
+  runAudio: (task: () => Promise<unknown>) => Promise<boolean>
   refreshDevices: () => Promise<void>
   busy: boolean
   pending: boolean
@@ -263,8 +286,11 @@ function MeetingPane({
     </header>
     {recording || (!audio && !importing) ? <RecordingPanel recording={recording} level={level} devices={devices}
       participants={view.participants} marked={marked} blocked={busy && !recording} pending={pending}
-      onRecord={async device => { await run(() => api.record(meeting, device)) }}
-      onControl={async control => { await run(() => api.control(meeting, control)) }}
+      onRecord={async device => { await runAudio(() => api.record(meeting, device)) }}
+      onTest={(device, onLevel) => runAudio(() => api.testMicrophone(device, onLevel))}
+      onControl={async control => {
+        await (control === 'resume' ? runAudio : run)(() => api.control(meeting, control))
+      }}
       onMark={onMark} onImport={onImport} onRefreshDevices={refreshDevices} />
     : importing ? <p className="job-status" role="status">正在导入 WAV…</p>
     : <section className="audio-actions" aria-label="转录与分离">
