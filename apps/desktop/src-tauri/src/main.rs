@@ -27,6 +27,8 @@ fn main() {
             commands::delete_meeting,
             commands::list_inputs,
             commands::start_recording,
+            commands::test_microphone,
+            commands::open_microphone_settings,
             commands::control_recording,
             commands::mark_speaker,
             commands::import_audio,

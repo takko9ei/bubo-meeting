@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
-import { type CaptureControl, type InputDevice, type Level, type Participant, type Recording, timestamp } from './api'
+import { type CaptureControl, type InputDevice, type InputLevel, type Level, type Participant, type Recording, timestamp } from './api'
 
 const EMPTY_LEVELS = Array<number>(36).fill(0)
 const STATE_LABELS = { idle: '准备录音', recording: '正在录音', paused: '录音已暂停', finalizing: '正在保存录音' }
 
 export function RecordingPanel({
-  recording, level, devices, participants, marked, blocked, pending, onRecord, onControl, onMark, onImport, onRefreshDevices,
+  recording, level, devices, participants, marked, blocked, pending, onRecord, onTest, onControl, onMark, onImport, onRefreshDevices,
 }: {
   recording: Recording | null
   level: Level | null
@@ -15,6 +15,7 @@ export function RecordingPanel({
   blocked: boolean
   pending: boolean
   onRecord: (device: string | null) => void | Promise<void>
+  onTest: (device: string | null, onLevel: (level: InputLevel) => void) => Promise<boolean>
   onControl: (control: CaptureControl) => void | Promise<void>
   onMark: (participant: number | null) => Promise<void>
   onImport: () => void | Promise<void>
@@ -22,6 +23,8 @@ export function RecordingPanel({
 }) {
   const [device, setDevice] = useState('')
   const [levels, setLevels] = useState(EMPTY_LEVELS)
+  const [testState, setTestState] = useState<'testing' | 'passed' | null>(null)
+  const [testLevel, setTestLevel] = useState<InputLevel | null>(null)
   const state = recording?.state ?? 'idle'
   const recordingNow = state === 'recording'
   const selectedDevice = devices.some(input => input.id === device) ? device : ''
@@ -51,6 +54,17 @@ export function RecordingPanel({
 
   const elapsed = state === 'idle' ? 0 : Math.max(recording?.elapsed_ms ?? 0, level?.elapsed_ms ?? 0)
 
+  async function testMicrophone() {
+    setLevels(EMPTY_LEVELS)
+    setTestLevel(null)
+    setTestState('testing')
+    const passed = await onTest(selectedDevice || null, input => {
+      setTestLevel(input)
+      setLevels(history => [...history.slice(1), input.peak])
+    })
+    setTestState(passed ? 'passed' : null)
+  }
+
   return <section className="recording-panel" aria-label="录音">
     <p className="recording-state"><span className={recordingNow ? 'live-dot' : 'status-dot'} />{STATE_LABELS[state]}</p>
     <div className="timer" aria-label="录音时长">{timestamp(elapsed)}</div>
@@ -60,7 +74,7 @@ export function RecordingPanel({
         return <line key={index} x1={5 + index * 10} x2={5 + index * 10} y1={29 - height} y2={29 + height} />
       })}
     </svg>
-    <meter className="sr-only" min="0" max="1" value={level?.rms ?? 0} aria-label="麦克风电平" />
+    <meter className="sr-only" min="0" max="1" value={(testState === 'testing' ? testLevel : level)?.rms ?? 0} aria-label="麦克风电平" />
     {state === 'idle' ? <>
       <div className="device-row">
         <label className="sr-only" htmlFor="input-device">输入设备</label>
@@ -70,10 +84,16 @@ export function RecordingPanel({
         </select>
         <button type="button" className="quiet" onClick={onRefreshDevices} disabled={blocked || pending}>刷新设备</button>
       </div>
-      <button type="button" className="record-button" disabled={blocked || pending || devices.length === 0}
-        onClick={() => { setLevels(EMPTY_LEVELS); void onRecord(selectedDevice || null) }}>
-        <span className="record-dot" />开始录音
-      </button>
+      <div className="record-controls">
+        <button type="button" className="record-button" disabled={blocked || pending}
+          onClick={() => { setLevels(EMPTY_LEVELS); setTestState(null); void onRecord(selectedDevice || null) }}>
+          <span className="record-dot" />开始录音
+        </button>
+        <button type="button" disabled={blocked || pending} onClick={testMicrophone}>麦克风测试</button>
+      </div>
+      {testState && <p className="muted" role="status">
+        {testState === 'testing' ? '正在测试麦克风，请说话（3 秒）' : '检测到麦克风信号'}
+      </p>}
       <p className="muted">{devices.length ? '录音前请取得参会者同意。' : '未检测到麦克风。'}</p>
       <button type="button" className="quiet underlined" disabled={blocked || pending} onClick={onImport}>导入 WAV</button>
     </> : <div className="record-controls">

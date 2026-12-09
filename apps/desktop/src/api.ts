@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { Channel, invoke } from '@tauri-apps/api/core'
 
 export type Meeting = { id: number; title: string; created_at_ms: number }
 export type Participant = { id: number; name: string; shortcut: number | null }
@@ -40,7 +40,9 @@ export type Recording = {
   state: 'idle' | 'recording' | 'paused' | 'finalizing'
   elapsed_ms: number
 }
-export type Level = { meeting: number; rms: number; peak: number; elapsed_ms: number }
+export type InputLevel = { rms: number; peak: number; elapsed_ms: number }
+export type Level = InputLevel & { meeting: number }
+export type AudioError = { message: string; microphone: boolean }
 export type Progress = {
   meeting: number
   stage: 'models' | 'vad' | 'transcribing' | 'diarizing' | 'saving' | 'completed' | 'cancelled' | 'failed'
@@ -71,6 +73,9 @@ export const api = {
   deleteMeeting: (meeting: number) => invoke('delete_meeting', { meeting }),
   listInputs: () => invoke<InputDevice[]>('list_inputs'),
   record: (meeting: number, device: string | null) => invoke('start_recording', { meeting, device }),
+  testMicrophone: (device: string | null, onLevel: (level: InputLevel) => void) =>
+    invoke('test_microphone', { device, levels: new Channel(onLevel) }),
+  openMicrophoneSettings: () => invoke('open_microphone_settings'),
   control: (meeting: number, control: CaptureControl) => invoke('control_recording', { meeting, control }),
   mark: (meeting: number, participant: number | null) => invoke('mark_speaker', { meeting, participant }),
   importAudio: (meeting: number) => invoke<boolean>('import_audio', { meeting }),
