@@ -1,0 +1,90 @@
+import { invoke } from '@tauri-apps/api/core'
+
+export type Meeting = { id: number; title: string; created_at_ms: number }
+export type Participant = { id: number; name: string; shortcut: number | null }
+export type Segment = {
+  start_ms: number
+  end_ms: number
+  speaker: number | string | null
+  speaker_name: string
+  text: string
+  uncertain: boolean
+}
+export type MeetingView = {
+  meeting: Meeting
+  participants: Participant[]
+  segments: Segment[]
+  notes: { at_ms: number | null; text: string }[]
+  speaker_mappings: Record<string, number>
+  diarization_intervals: { speaker_label: string }[]
+  audio: { total_duration_ms: number; chunks: unknown[] }
+}
+export type InputDevice = { id: string; name: string; is_default: boolean }
+export type Recording = {
+  meeting: number
+  state: 'idle' | 'recording' | 'paused' | 'finalizing'
+  elapsed_ms: number
+}
+export type Level = { meeting: number; rms: number; peak: number; elapsed_ms: number }
+export type Progress = {
+  meeting: number
+  stage: 'models' | 'vad' | 'transcribing' | 'diarizing' | 'saving' | 'completed' | 'cancelled' | 'failed'
+  percent: number
+  message: string | null
+}
+export type Bootstrap = {
+  acknowledged: boolean
+  meetings: Meeting[]
+  recording: Recording | null
+  processing: Progress | null
+  importing: number | null
+}
+
+export type SaveFormat = 'markdown' | 'txt' | 'json'
+export type CaptureControl = 'pause' | 'resume' | 'stop'
+
+export const api = {
+  bootstrap: () => invoke<Bootstrap>('bootstrap'),
+  acceptPrivacy: () => invoke('accept_privacy'),
+  listMeetings: () => invoke<Meeting[]>('list_meetings'),
+  openMeeting: (meeting: number) => invoke<MeetingView>('open_meeting', { meeting }),
+  createMeeting: (name: string) => invoke<Meeting>('create_meeting', { name }),
+  deleteMeeting: (meeting: number) => invoke('delete_meeting', { meeting }),
+  listInputs: () => invoke<InputDevice[]>('list_inputs'),
+  record: (meeting: number, device: string | null) => invoke('start_recording', { meeting, device }),
+  control: (meeting: number, control: CaptureControl) => invoke('control_recording', { meeting, control }),
+  mark: (meeting: number, participant: number | null) => invoke('mark_speaker', { meeting, participant }),
+  importAudio: (meeting: number) => invoke<boolean>('import_audio', { meeting }),
+  process: (meeting: number, language: string, expectedSpeakers: number | null, fresh: boolean) =>
+    invoke('start_pipeline', {
+      meeting,
+      options: {
+        language: language === 'auto' ? 'auto' : { locked: language },
+        expected_speakers: expectedSpeakers,
+        fresh,
+      },
+    }),
+  cancel: (meeting: number) => invoke('cancel_pipeline', { meeting }),
+  addParticipant: (meeting: number, name: string) => invoke('add_participant', { meeting, name }),
+  renameParticipant: (meeting: number, participant: number, name: string) =>
+    invoke('rename_participant', { meeting, participant, name }),
+  correctSegment: (meeting: number, segment: Segment, participant: number | null) =>
+    invoke('correct_segment', { meeting, startMs: segment.start_ms, endMs: segment.end_ms, participant }),
+  mapSpeaker: (meeting: number, label: string, participant: number | null) =>
+    invoke('map_speaker', { meeting, label, participant }),
+  mergeSpeakers: (meeting: number, source: string, target: string) =>
+    invoke('merge_speakers', { meeting, source, target }),
+  saveNotes: (meeting: number, text: string) => invoke('save_notes', { meeting, text }),
+  exportMeeting: (meeting: number, format: SaveFormat) => invoke<boolean>('export_meeting', { meeting, format }),
+}
+
+export function timestamp(ms: number) {
+  const seconds = Math.floor(ms / 1000)
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(value => String(value).padStart(2, '0')).join(':')
+}
+
+export function speakerLabel(label: string) {
+  const match = /^speaker_(\d+)$/.exec(label)
+  return match ? `说话人 ${Number(match[1]) + 1}` : `说话人 ${label}`
+}

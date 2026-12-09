@@ -4,13 +4,18 @@ use std::fmt;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::model::{AsrFlag, TimestampPrecision, Word};
+use crate::{
+    model::{AsrFlag, TimestampPrecision, Word},
+    pipeline::Cancellation,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +39,18 @@ pub trait AsrEngine {
         audio_path: &Path,
         opts: &TranscribeOptions,
     ) -> Result<Vec<Word>, AsrError>;
+
+    fn transcribe_cancellable(
+        &self,
+        audio_path: &Path,
+        opts: &TranscribeOptions,
+        cancel: &Cancellation,
+    ) -> Result<Vec<Word>, AsrError> {
+        cancel.check()?;
+        let words = self.transcribe(audio_path, opts)?;
+        cancel.check()?;
+        Ok(words)
+    }
 }
 
 // TODO(macOS): 按 ADR-002 接入 Qwen3-ASR / MLX 与 ForcedAligner，并实测 CoreML 备选方案。
@@ -65,6 +82,16 @@ impl AsrEngine for WhisperCli {
         audio_path: &Path,
         opts: &TranscribeOptions,
     ) -> Result<Vec<Word>, AsrError> {
+        self.transcribe_cancellable(audio_path, opts, &Cancellation::default())
+    }
+
+    fn transcribe_cancellable(
+        &self,
+        audio_path: &Path,
+        opts: &TranscribeOptions,
+        cancel: &Cancellation,
+    ) -> Result<Vec<Word>, AsrError> {
+        cancel.check()?;
         let language = match &opts.language {
             LanguagePolicy::Auto => "auto",
             LanguagePolicy::Locked(lang) if !lang.is_empty() => lang,
@@ -97,11 +124,28 @@ impl AsrEngine for WhisperCli {
         if !opts.glossary.is_empty() {
             command.arg("--prompt").arg(opts.glossary.join(", "));
         }
-        let output = command.output()?;
-        if !output.status.success() {
+        let log = output_dir.path().join("stderr.log");
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log)?)
+            .spawn()?;
+        let status = loop {
+            let poll = cancel.check().and_then(|()| child.try_wait());
+            match poll {
+                Ok(Some(status)) => break status,
+                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error.into());
+                }
+            }
+        };
+        if !status.success() {
             return Err(AsrError::Cli {
-                status: output.status,
-                stderr: String::from_utf8_lossy(&output.stderr).trim().into(),
+                status,
+                stderr: String::from_utf8_lossy(&fs::read(log)?).trim().into(),
             });
         }
         parse_whisper_json(&fs::read(output_stem.with_extension("json"))?)
@@ -225,7 +269,7 @@ fn word_ranges(text: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-fn east_asian(c: char) -> bool {
+pub(crate) fn east_asian(c: char) -> bool {
     matches!(c, '\u{3040}'..='\u{30ff}' | '\u{31f0}'..='\u{31ff}' | '\u{3400}'..='\u{9fff}'
         | '\u{f900}'..='\u{faff}' | '\u{ff66}'..='\u{ff9f}' | '\u{20000}'..='\u{323af}')
 }

@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::align::assign_speakers;
 use crate::model::*;
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_initial.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001_initial.sql"),
+    include_str!("../migrations/002_corrections.sql"),
+];
 const DELETED_PREFIX: &str = ".deleted-meeting-";
 
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +28,8 @@ pub enum StoreError {
     NewerSchema(usize),
     #[error("找不到会议 {0}")]
     MeetingNotFound(MeetingId),
+    #[error("{0}")]
+    Invalid(&'static str),
     #[error("找不到参会者 {0}")]
     ParticipantNotFound(ParticipantId),
 }
@@ -45,6 +50,7 @@ pub struct MeetingData {
     pub speaker_marks: Vec<SpeakerMark>,
     pub diarization_intervals: Vec<DiarizationInterval>,
     pub notes: Vec<Note>,
+    pub speaker_mappings: std::collections::BTreeMap<String, ParticipantId>,
     pub summary: Option<Summary>,
     pub exports: Vec<ExportRecord>,
 }
@@ -183,8 +189,16 @@ impl Store {
             notes,
             exports,
             words: read_words(&tx, id)?,
+            speaker_mappings: select(
+                &tx,
+                "SELECT speaker_label, participant_id FROM speaker_mappings WHERE meeting_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .into_iter()
+            .collect(),
             speaker_marks: read_marks(&tx, id)?,
-            diarization_intervals: read_diarization(&tx, id)?,
+            diarization_intervals: merged_diarization(&tx, id)?,
             summary: summary
                 .map(|json| serde_json::from_str(&json))
                 .transpose()?,
@@ -252,7 +266,7 @@ impl Store {
     /// 替换转录，并使用现有的人工标记与分离区间重新计算归属。
     pub fn replace_transcript(&mut self, id: MeetingId, mut words: Vec<Word>) -> Result<()> {
         self.update_data(id, |tx| {
-            assign_speakers(&mut words, &read_marks(tx, id)?, &read_diarization(tx, id)?);
+            project_words(tx, id, &mut words)?;
             write_words(tx, id, &words)
         })
     }
@@ -275,13 +289,150 @@ impl Store {
         intervals: &[DiarizationInterval],
     ) -> Result<()> {
         self.update_data(id, |tx| {
-            tx.execute("DELETE FROM diarization_intervals WHERE meeting_id=?1", [id])?;
-            let mut insert = tx.prepare(
-                "INSERT INTO diarization_intervals(meeting_id, position, speaker_label, start_ms, end_ms, confidence)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
-            for (position, interval) in intervals.iter().enumerate() {
-                insert.execute(params![id, position, interval.speaker_label, interval.start_ms, interval.end_ms, interval.confidence])?;
+            write_diarization(tx, id, intervals)?;
+            realign_words(tx, id)
+        })
+    }
+
+    pub fn reset_recording_switches(&self, id: MeetingId) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM recording_switches WHERE meeting_id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn record_speaker_switch(
+        &self,
+        id: MeetingId,
+        at_ms: u64,
+        participant: Option<ParticipantId>,
+    ) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO recording_switches(meeting_id, at_ms, participant_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT(meeting_id, at_ms) DO UPDATE SET participant_id=excluded.participant_id",
+            params![id, at_ms, participant],
+        )?;
+        Ok(())
+    }
+
+    pub fn finalize_recording_marks(&mut self, id: MeetingId, duration_ms: u64) -> Result<()> {
+        self.update_data(id, |tx| {
+            if append_recording_marks(tx, id, duration_ms)? {
+                realign_words(tx, id)?;
             }
+            Ok(())
+        })
+    }
+
+    pub fn apply_pipeline(
+        &mut self,
+        id: MeetingId,
+        duration_ms: u64,
+        generation: &str,
+        mut words: Vec<Word>,
+        intervals: &[DiarizationInterval],
+    ) -> Result<()> {
+        self.update_data(id, |tx| {
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT generation FROM pipeline_results WHERE meeting_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if previous.as_deref() != Some(generation) {
+                tx.execute("DELETE FROM speaker_mappings WHERE meeting_id=?1", [id])?;
+                tx.execute("DELETE FROM speaker_merges WHERE meeting_id=?1", [id])?;
+            }
+            tx.execute(
+                "INSERT INTO pipeline_results(meeting_id, generation) VALUES (?1, ?2)
+                 ON CONFLICT(meeting_id) DO UPDATE SET generation=excluded.generation",
+                params![id, generation],
+            )?;
+            append_recording_marks(tx, id, duration_ms)?;
+            write_diarization(tx, id, intervals)?;
+            project_words(tx, id, &mut words)?;
+            write_words(tx, id, &words)
+        })
+    }
+
+    pub fn correct_segment(
+        &mut self,
+        id: MeetingId,
+        start: u64,
+        end: u64,
+        participant: Option<ParticipantId>,
+    ) -> Result<()> {
+        if start >= end {
+            return Err(StoreError::Invalid("转录段的时间范围无效"));
+        }
+        self.update_data(id, |tx| {
+            let previous: Vec<(u64, u64, Option<ParticipantId>)> = select(tx,
+                "SELECT start_ms, end_ms, participant_id FROM segment_corrections
+                 WHERE meeting_id=?1 AND start_ms<?3 AND end_ms>?2", params![id, start, end],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            tx.execute(
+                "DELETE FROM segment_corrections WHERE meeting_id=?1 AND start_ms<?3 AND end_ms>?2",
+                params![id, start, end],
+            )?;
+            let mut insert = tx.prepare(
+                "INSERT INTO segment_corrections(meeting_id, start_ms, end_ms, participant_id) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (left, right, old_participant) in previous {
+                if left < start {
+                    insert.execute(params![id, left, start, old_participant])?;
+                }
+                if right > end {
+                    insert.execute(params![id, end, right, old_participant])?;
+                }
+            }
+            insert.execute(params![id, start, end, participant])?;
+            realign_words(tx, id)
+        })
+    }
+
+    pub fn map_speaker(
+        &mut self,
+        id: MeetingId,
+        label: &str,
+        participant: Option<ParticipantId>,
+    ) -> Result<()> {
+        self.update_data(id, |tx| {
+            require_speaker(tx, id, label)?;
+            if let Some(participant) = participant {
+                tx.execute(
+                    "INSERT INTO speaker_mappings(meeting_id, speaker_label, participant_id) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(meeting_id, speaker_label) DO UPDATE SET participant_id=excluded.participant_id",
+                    params![id, label, participant],
+                )?;
+            } else {
+                tx.execute("DELETE FROM speaker_mappings WHERE meeting_id=?1 AND speaker_label=?2", params![id, label])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn merge_speakers(&mut self, id: MeetingId, source: &str, target: &str) -> Result<()> {
+        if source == target {
+            return Err(StoreError::Invalid("请选择两个不同的说话人"));
+        }
+        self.update_data(id, |tx| {
+            require_speaker(tx, id, source)?;
+            require_speaker(tx, id, target)?;
+            tx.execute(
+                "UPDATE speaker_merges SET target_label=?3 WHERE meeting_id=?1 AND target_label=?2",
+                params![id, source, target],
+            )?;
+            tx.execute(
+                "INSERT INTO speaker_merges(meeting_id, source_label, target_label) VALUES (?1, ?2, ?3)",
+                params![id, source, target],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO speaker_mappings(meeting_id, speaker_label, participant_id)
+                 SELECT meeting_id, ?3, participant_id FROM speaker_mappings WHERE meeting_id=?1 AND speaker_label=?2",
+                params![id, source, target],
+            )?;
+            tx.execute("DELETE FROM speaker_mappings WHERE meeting_id=?1 AND speaker_label=?2", params![id, source])?;
             realign_words(tx, id)
         })
     }
@@ -552,9 +703,113 @@ fn write_words(tx: &Transaction<'_>, id: MeetingId, words: &[Word]) -> Result<()
     Ok(())
 }
 
+fn write_diarization(
+    tx: &Transaction<'_>,
+    id: MeetingId,
+    intervals: &[DiarizationInterval],
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM diarization_intervals WHERE meeting_id=?1",
+        [id],
+    )?;
+    let mut insert = tx.prepare(
+                "INSERT INTO diarization_intervals(meeting_id, position, speaker_label, start_ms, end_ms, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+    for (position, interval) in intervals.iter().enumerate() {
+        insert.execute(params![
+            id,
+            position,
+            interval.speaker_label,
+            interval.start_ms,
+            interval.end_ms,
+            interval.confidence
+        ])?;
+    }
+    Ok(())
+}
+
+fn merged_diarization(connection: &Connection, id: MeetingId) -> Result<Vec<DiarizationInterval>> {
+    let merges: std::collections::HashMap<String, String> = select(
+        connection,
+        "SELECT source_label, target_label FROM speaker_merges WHERE meeting_id=?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?
+    .into_iter()
+    .collect();
+    let mut intervals = read_diarization(connection, id)?;
+    for interval in &mut intervals {
+        if let Some(target) = merges.get(&interval.speaker_label) {
+            interval.speaker_label.clone_from(target);
+        }
+    }
+    Ok(intervals)
+}
+
+fn require_speaker(connection: &Connection, id: MeetingId, label: &str) -> Result<()> {
+    if !merged_diarization(connection, id)?
+        .iter()
+        .any(|interval| interval.speaker_label == label)
+    {
+        return Err(StoreError::Invalid("找不到该说话人，请刷新会议"));
+    }
+    Ok(())
+}
+
+fn project_words(connection: &Connection, id: MeetingId, words: &mut [Word]) -> Result<()> {
+    assign_speakers(
+        words,
+        &read_marks(connection, id)?,
+        &merged_diarization(connection, id)?,
+    );
+    let corrections: Vec<(u64, u64, Option<ParticipantId>)> = select(
+        connection,
+        "SELECT start_ms, end_ms, participant_id FROM segment_corrections WHERE meeting_id=?1 ORDER BY start_ms",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    for word in words {
+        let middle = word.start_ms + (word.end_ms - word.start_ms) / 2;
+        let index = corrections.partition_point(|(start, _, _)| *start <= middle);
+        if index > 0 && middle < corrections[index - 1].1 {
+            let participant = corrections[index - 1].2;
+            word.speaker = participant.map(SpeakerId::Participant);
+            word.attribution = if participant.is_some() {
+                Attribution::Manual
+            } else {
+                Attribution::Uncertain
+            };
+        }
+    }
+    Ok(())
+}
+
+fn append_recording_marks(tx: &Transaction<'_>, id: MeetingId, duration_ms: u64) -> Result<bool> {
+    let switches: Vec<(u64, Option<ParticipantId>)> = select(
+        tx,
+        "SELECT at_ms, participant_id FROM recording_switches WHERE meeting_id=?1 AND at_ms<?2 ORDER BY at_ms",
+        params![id, duration_ms],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut insert = tx.prepare(
+        "INSERT INTO speaker_marks(meeting_id, position, participant_id, start_ms, end_ms)
+         SELECT ?1, COALESCE(MAX(position)+1,0), ?2, ?3, ?4 FROM speaker_marks WHERE meeting_id=?1",
+    )?;
+    let mut added = false;
+    for (index, (start, participant)) in switches.iter().enumerate() {
+        if let Some(participant) = participant {
+            let end = switches.get(index + 1).map_or(duration_ms, |next| next.0);
+            insert.execute(params![id, participant, start, end])?;
+            added = true;
+        }
+    }
+    tx.execute("DELETE FROM recording_switches WHERE meeting_id=?1", [id])?;
+    Ok(added)
+}
+
 fn realign_words(tx: &Transaction<'_>, id: MeetingId) -> Result<()> {
     let mut words = read_words(tx, id)?;
-    assign_speakers(&mut words, &read_marks(tx, id)?, &read_diarization(tx, id)?);
+    project_words(tx, id, &mut words)?;
     write_words(tx, id, &words)
 }
 

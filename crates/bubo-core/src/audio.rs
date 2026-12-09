@@ -248,3 +248,151 @@ mod tests {
         assert_eq!(recover(dir.path()).unwrap().total_duration_ms, 5_000);
     }
 }
+
+pub(crate) fn samples_to_ms(samples: usize) -> u64 {
+    samples as u64 * 1_000 / u64::from(SAMPLE_RATE)
+}
+
+/// A streaming weighted average. Integer phase keeps chunk boundaries sample-accurate.
+pub(crate) struct Resampler {
+    source_rate: u32,
+    filled: u32,
+    weighted: f64,
+}
+
+impl Resampler {
+    pub(crate) fn new(source_rate: u32) -> io::Result<Self> {
+        if source_rate == 0 {
+            return Err(io::Error::other("输入采样率为零"));
+        }
+        Ok(Self {
+            source_rate,
+            filled: 0,
+            weighted: 0.0,
+        })
+    }
+
+    pub(crate) fn push(&mut self, mono: f32, output: &mut Vec<i16>) {
+        let mono = if mono.is_finite() {
+            mono.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut remaining = SAMPLE_RATE;
+        while remaining > 0 {
+            let weight = remaining.min(self.source_rate - self.filled);
+            self.weighted += f64::from(mono) * f64::from(weight);
+            self.filled += weight;
+            remaining -= weight;
+            if self.filled == self.source_rate {
+                let sample = self.weighted / f64::from(self.source_rate) * 32768.0;
+                output.push(sample.round() as i16);
+                self.filled = 0;
+                self.weighted = 0.0;
+            }
+        }
+    }
+}
+
+/// A recording that failed before the first sample can be started again.
+pub(crate) fn clear_empty_recording(directory: &Path) -> io::Result<()> {
+    let manifest = directory.join(MANIFEST_NAME);
+    if manifest.exists() && !directory.join(chunk_name(0)).exists() {
+        fs::remove_file(manifest)?;
+    }
+    Ok(())
+}
+
+/// Decode PCM or IEEE float WAV and publish the same chunks used for microphone input.
+pub fn import_wav(source: &Path, directory: &Path) -> io::Result<AudioManifest> {
+    let parent = directory
+        .parent()
+        .ok_or_else(|| io::Error::other("缺少会议目录"))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".wav-import-")
+        .tempdir_in(parent)?;
+    let mut writer = WavChunkWriter::create(staging.path())?;
+    let mut wav = hound::WavReader::open(source).map_err(io::Error::other)?;
+    let spec = wav.spec();
+    let mut resampler = Resampler::new(spec.sample_rate)?;
+    match spec.sample_format {
+        hound::SampleFormat::Float => {
+            decode_wav(
+                wav.samples::<f32>(),
+                spec.channels,
+                &mut resampler,
+                &mut writer,
+                |v| v,
+            )?;
+        }
+        hound::SampleFormat::Int => {
+            let full_scale = 2_f32.powi(i32::from(spec.bits_per_sample) - 1);
+            decode_wav(
+                wav.samples::<i32>(),
+                spec.channels,
+                &mut resampler,
+                &mut writer,
+                |v| v as f32 / full_scale,
+            )?;
+        }
+    }
+    let manifest = writer.finish()?;
+    if manifest.chunks.is_empty() {
+        return Err(io::Error::other("WAV 文件没有可用的音频样本"));
+    }
+    clear_empty_recording(directory)?;
+    fs::rename(staging.path(), directory)?;
+    File::open(parent)?.sync_all()?;
+    Ok(manifest)
+}
+
+fn decode_wav<T>(
+    samples: impl Iterator<Item = hound::Result<T>>,
+    channels: u16,
+    resampler: &mut Resampler,
+    writer: &mut WavChunkWriter,
+    normalize: impl Fn(T) -> f32,
+) -> io::Result<()> {
+    if channels == 0 {
+        return Err(io::Error::other("WAV 文件没有声道"));
+    }
+    let mut frame_sum = 0.0;
+    let mut channel = 0;
+    let mut pcm = Vec::with_capacity(4_096);
+    for sample in samples {
+        frame_sum += normalize(sample.map_err(io::Error::other)?);
+        channel += 1;
+        if channel == channels {
+            resampler.push(frame_sum / f32::from(channels), &mut pcm);
+            frame_sum = 0.0;
+            channel = 0;
+        }
+        if pcm.len() >= 4_096 {
+            writer.write_pcm(&pcm)?;
+            pcm.clear();
+        }
+    }
+    if channel != 0 {
+        return Err(io::Error::other("WAV 文件含不完整的声道帧"));
+    }
+    writer.write_pcm(&pcm)
+}
+
+#[cfg(feature = "speech")]
+pub(crate) fn read_chunk(path: &Path) -> io::Result<Vec<i16>> {
+    hound::WavReader::open(path)
+        .map_err(io::Error::other)?
+        .into_samples()
+        .collect::<hound::Result<_>>()
+        .map_err(io::Error::other)
+}
+
+#[cfg(feature = "speech")]
+pub(crate) fn write_clip(path: &Path, pcm: &[i16]) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(&wav_header(pcm.len() as u32))?;
+    for sample in pcm {
+        file.write_all(&sample.to_le_bytes())?;
+    }
+    Ok(())
+}

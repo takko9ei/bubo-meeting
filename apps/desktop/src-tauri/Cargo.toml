@@ -1,0 +1,14 @@
+[package]
+name = "bubo-desktop"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+bubo-core = { path = "../../../crates/bubo-core", features = ["capture", "speech"] }
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
