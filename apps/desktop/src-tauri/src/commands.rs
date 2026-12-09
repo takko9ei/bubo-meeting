@@ -286,7 +286,7 @@ pub async fn start_recording(
         let store = state.store()?;
         let directory = store.meeting_directory(meeting).map_err(display)?;
         if !audio_status(&directory)?.chunks.is_empty() {
-            return Err("此会议已有录音或导入音频".into());
+            return Err(String::from("此会议已有录音或导入音频").into());
         }
         store.reset_recording_switches(meeting).map_err(display)?;
         drop(store);
