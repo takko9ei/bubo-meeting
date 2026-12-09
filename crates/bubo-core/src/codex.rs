@@ -1,4 +1,5 @@
 mod discovery;
+mod profile;
 
 use std::{
     fs::{File, OpenOptions},
@@ -17,13 +18,16 @@ use crate::pipeline::Cancellation;
 pub use discovery::CodexSource;
 pub(super) use discovery::Environment;
 use discovery::resolve;
-pub(crate) use discovery::{BRIDGE_FILE, CACHE_FILE};
+pub(crate) use discovery::{BRIDGE_FILE, has_current_runtime};
+pub use profile::SummaryProfile;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const DEFAULT_SUMMARY_TIMEOUT_SECS: u32 = 300;
 const LOG_BYTES: u64 = 8_192;
 const STREAM_LIMIT: u64 = 4 * 1024 * 1024;
+const STDOUT_DETAIL_LINES: usize = 5;
+const SUMMARY_STAGE: &str = "生成纪要";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SummaryError {
@@ -98,14 +102,24 @@ impl<'a> RunControl<'a> {
 pub struct SummaryFailure {
     pub kind: SummaryError,
     pub detail: String,
+    pub(super) log_detail: String,
 }
 
 impl SummaryFailure {
     fn new(kind: SummaryError, metadata: &str) -> Self {
+        let detail = format!("分类：{}\n{metadata}", kind.code());
         Self {
             kind,
-            detail: format!("分类：{}\n{metadata}", kind.code()),
+            log_detail: detail.clone(),
+            detail,
         }
+    }
+
+    fn with_stdout(mut self, stage: &str, stdout: &str) -> Self {
+        if stage == SUMMARY_STAGE {
+            self.detail.push_str(&stdout_detail(stdout));
+        }
+        self
     }
 }
 
@@ -129,6 +143,7 @@ pub struct CodexStatus {
     pub path: Option<PathBuf>,
     pub version: Option<String>,
     pub source: Option<CodexSource>,
+    pub summary_profile: Option<SummaryProfile>,
     pub error_code: Option<&'static str>,
     pub error: Option<String>,
 }
@@ -169,7 +184,7 @@ impl Codex {
         let result = self.preflight(&mut status, true, &RunControl::default());
         self.log_elapsed("预检", start, status.version.as_deref(), &result);
         if let Err(error) = result {
-            self.log_failure(error.kind, status.version.as_deref(), &error.detail);
+            self.log_failure(error.kind, status.version.as_deref(), &error.log_detail);
             status.error_code = Some(error.kind.code());
             status.error = Some(error.to_string());
         }
@@ -195,8 +210,12 @@ impl Codex {
             directory.path(),
             control,
         )?;
+        let bridge = root.and_then(discovery::load_bridge);
+        let bridge_environment = bridge.as_ref().map(|bridge| &bridge.environment);
+        let mut environment = resolved.environment.with_bridge(bridge_environment);
         status.path = Some(resolved.environment.path.clone());
         status.source = Some(resolved.source);
+        status.summary_profile = environment.summary_profile;
         let version = |environment: &Environment| {
             let mut command = environment.command(directory.path());
             command.arg("--version");
@@ -212,21 +231,23 @@ impl Codex {
             self.log(None, Some(version), &response.metadata(""));
             Ok(version.to_owned())
         };
-        let detected_version = match version(&resolved.environment) {
+        let detected_version = match version(&environment) {
             Err(first)
                 if resolved.source == CodexSource::Auto
                     && !matches!(first.kind, SummaryError::Cancelled | SummaryError::Timeout) =>
             {
-                match root.and_then(discovery::load_bridge) {
+                match bridge {
                     Some(bridge)
                         if bridge.environment.path != resolved.environment.path
                             || bridge.environment.path_env != resolved.environment.path_env =>
                     {
-                        self.log_failure(first.kind, None, &first.detail);
+                        self.log_failure(first.kind, None, &first.log_detail);
                         resolved = bridge;
+                        environment = resolved.environment.clone();
                         status.path = Some(resolved.environment.path.clone());
                         status.source = Some(resolved.source);
-                        version(&resolved.environment)?
+                        status.summary_profile = environment.summary_profile;
+                        version(&environment)?
                     }
                     _ => return Err(first),
                 }
@@ -234,12 +255,13 @@ impl Codex {
             result => result?,
         };
         status.version = Some(detected_version.clone());
-        resolved.environment.version = Some(detected_version);
+        resolved.environment.version = Some(detected_version.clone());
+        environment.version = Some(detected_version);
         if let Some(root) = root {
             resolved.save(root)?;
         }
 
-        let mut command = resolved.environment.command(directory.path());
+        let mut command = environment.command(directory.path());
         command.args(["login", "status"]);
         let response = Invocation::run(&mut command, None, "检查登录状态", PROBE_TIMEOUT, control)?;
         let message = response.message();
@@ -256,7 +278,7 @@ impl Codex {
             return Err(response.failure(kind, ""));
         }
         self.log(None, status.version.as_deref(), &response.metadata(""));
-        Ok(resolved.environment)
+        Ok(environment)
     }
 
     pub(super) fn log_elapsed<T>(
@@ -307,7 +329,7 @@ impl Codex {
         let entry = format!("{timestamp} ms · {class} · {version}\n{metadata}\n\n");
         log.lock().ok()?;
         log.write_all(entry.as_bytes()).ok()?;
-        kind.and_then(|_| tail(&mut log).ok())
+        kind.and_then(|_| read_tail(&mut log, LOG_BYTES).ok())
     }
 }
 
@@ -317,9 +339,12 @@ pub(super) struct Invocation {
     stderr: String,
     stage: &'static str,
     elapsed: Duration,
+    proxy_injected: bool,
 }
 
 impl Invocation {
+    pub(crate) const SUMMARY_STAGE: &str = SUMMARY_STAGE;
+
     pub(super) fn run(
         command: &mut Command,
         input: Option<File>,
@@ -328,6 +353,8 @@ impl Invocation {
         control: &RunControl<'_>,
     ) -> Result<Self, SummaryFailure> {
         let start = Instant::now();
+        let proxy_injected = discovery::proxies_injected(command);
+        let injection = proxy_label(proxy_injected);
         let invocation_end = start + timeout;
         let end = control
             .deadline
@@ -359,14 +386,14 @@ impl Invocation {
             return Err(SummaryFailure::new(
                 kind,
                 &format!(
-                    "阶段：{stage}\n退出码：未启动\n耗时：{} 毫秒\n{note}",
+                    "阶段：{stage}\n退出码：未启动\n耗时：{} 毫秒\n代理变量已注入：{injection}\n{note}",
                     start.elapsed().as_millis()
                 ),
             ));
         }
         let mut child = command.spawn().map_err(|error| {
             let note = format!(
-                "阶段：{stage}\n退出码：未启动\n耗时：{} 毫秒\n无法启动子进程（{:?}）。",
+                "阶段：{stage}\n退出码：未启动\n耗时：{} 毫秒\n代理变量已注入：{injection}\n无法启动子进程（{:?}）。",
                 start.elapsed().as_millis(),
                 error.kind()
             );
@@ -385,10 +412,11 @@ impl Invocation {
                     // The child may have written after the last size check.
                     let response = Self {
                         status,
-                        stdout: tail(&mut stdout)?,
-                        stderr: tail(&mut stderr)?,
+                        stdout: read_tail(&mut stdout, STREAM_LIMIT)?,
+                        stderr: read_tail(&mut stderr, LOG_BYTES)?,
                         stage,
                         elapsed: start.elapsed(),
+                        proxy_injected,
                     };
                     if oversized(&stdout) || oversized(&stderr) {
                         return Err(
@@ -418,6 +446,8 @@ impl Invocation {
         }
         let _ = child.kill();
         let status = child.wait().ok();
+        let stdout = read_tail(&mut stdout, STREAM_LIMIT).unwrap_or_default();
+        let stderr = read_tail(&mut stderr, LOG_BYTES).unwrap_or_default();
         Err(SummaryFailure::new(
             failure.0,
             &metadata(
@@ -425,18 +455,23 @@ impl Invocation {
                 status,
                 start.elapsed(),
                 &failure.1,
-                &tail(&mut stdout).unwrap_or_default(),
-                &tail(&mut stderr).unwrap_or_default(),
+                &stdout,
+                &stderr,
+                proxy_injected,
             ),
-        ))
+        )
+        .with_stdout(stage, &stdout))
     }
 
     fn error_events(&self) -> impl Iterator<Item = String> + '_ {
-        self.stdout.lines().filter_map(error_event)
+        self.stdout.lines().filter_map(|line| {
+            let event = serde_json::from_str(line).ok()?;
+            error_event(&event).map(|(_, message)| message.to_owned())
+        })
     }
 
     fn message(&self) -> String {
-        let stdout = if self.stage == "生成纪要" {
+        let stdout = if self.stage == SUMMARY_STAGE {
             self.error_events().collect::<Vec<_>>().join("\n")
         } else {
             self.stdout.clone()
@@ -470,7 +505,7 @@ impl Invocation {
     }
 
     pub(super) fn failure(&self, kind: SummaryError, note: &str) -> SummaryFailure {
-        SummaryFailure::new(kind, &self.metadata(note))
+        SummaryFailure::new(kind, &self.metadata(note)).with_stdout(self.stage, &self.stdout)
     }
 
     pub(super) fn metadata(&self, note: &str) -> String {
@@ -481,19 +516,67 @@ impl Invocation {
             note,
             &self.stdout,
             &self.stderr,
+            self.proxy_injected,
         )
     }
 }
 
-fn error_event(line: &str) -> Option<String> {
-    let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
-    let message = match event["type"].as_str()? {
+fn error_event(event: &serde_json::Value) -> Option<(&str, &str)> {
+    let kind = event["type"].as_str()?;
+    let message = match kind {
         "error" => &event["message"],
         "turn.failed" => &event["error"]["message"],
         "item.completed" if event["item"]["type"] == "error" => &event["item"]["message"],
         _ => return None,
     };
-    message.as_str().map(str::to_owned)
+    Some((kind, message.as_str()?))
+}
+
+fn stdout_detail(stdout: &str) -> String {
+    let mut detail = String::from("\n\nstdout 错误事件尾部（最多 5 条）");
+    let errors: Vec<_> = stdout
+        .lines()
+        .rev()
+        .filter_map(|line| {
+            let event = serde_json::from_str(line).ok()?;
+            let (kind, message) = error_event(&event)?;
+            Some(format!("{kind} · ERROR: {}", diagnostic_message(message)))
+        })
+        .take(STDOUT_DETAIL_LINES)
+        .collect();
+    if errors.is_empty() {
+        detail.push_str("\n（无）");
+    }
+    for error in errors.into_iter().rev() {
+        detail.push('\n');
+        detail.push_str(&error);
+    }
+    detail.push_str("\n\nstdout 尾部脱敏摘要（最后 5 行）");
+    let last_lines: Vec<_> = stdout.lines().rev().take(STDOUT_DETAIL_LINES).collect();
+    if last_lines.is_empty() {
+        detail.push_str("\n（无）");
+    }
+    for line in last_lines.into_iter().rev() {
+        detail.push('\n');
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+            detail.push_str("（非 JSON 事件）");
+            continue;
+        };
+        if let Some((kind, message)) = error_event(&event) {
+            detail.push_str(kind);
+            detail.push_str(" · ");
+            detail.push_str(diagnostic_message(message));
+        } else {
+            detail.push_str(match event["type"].as_str() {
+                Some(
+                    kind @ ("thread.started" | "turn.started" | "turn.completed" | "turn.failed"
+                    | "item.started" | "item.updated" | "item.completed" | "error"),
+                ) => kind,
+                _ => "（未知事件类型）",
+            });
+        }
+    }
+    detail
 }
 
 fn metadata(
@@ -503,27 +586,24 @@ fn metadata(
     note: &str,
     stdout: &str,
     stderr: &str,
+    proxy_injected: bool,
 ) -> String {
     let status = status.map_or_else(|| "未知".into(), |status| status.to_string());
     let mut metadata = format!(
-        "阶段：{stage}\n退出码：{}\n耗时：{} 毫秒",
+        "阶段：{stage}\n退出码：{}\n耗时：{} 毫秒\n代理变量已注入：{}",
         status.strip_prefix("exit status: ").unwrap_or(&status),
         elapsed.as_millis(),
+        proxy_label(proxy_injected),
     );
     if !note.is_empty() {
         metadata.push('\n');
         metadata.push_str(note);
     }
+    let probe_stdout = if stage == SUMMARY_STAGE { "" } else { stdout };
     let lines = stderr
         .lines()
-        .chain(stdout.lines())
-        .filter_map(diagnostic_line)
-        .chain(
-            stdout
-                .lines()
-                .filter_map(error_event)
-                .map(|message| format!("ERROR: {}", diagnostic_message(&message))),
-        );
+        .chain(probe_stdout.lines())
+        .filter_map(diagnostic_line);
     for line in lines.take(12) {
         metadata.push('\n');
         metadata.push_str(&line);
@@ -531,9 +611,13 @@ fn metadata(
     metadata
 }
 
-fn tail(file: &mut File) -> io::Result<String> {
+fn proxy_label(injected: bool) -> &'static str {
+    if injected { "是" } else { "否" }
+}
+
+fn read_tail(file: &mut File, limit: u64) -> io::Result<String> {
     let length = file.metadata()?.len();
-    let bytes = length.min(LOG_BYTES);
+    let bytes = length.min(limit);
     file.seek(SeekFrom::End(-(bytes as i64)))?;
     let mut tail = Vec::new();
     file.take(bytes).read_to_end(&mut tail)?;
@@ -604,6 +688,25 @@ fn diagnostic_message(message: &str) -> &'static str {
         ("unexpected argument", "CLI 参数异常"),
     ] {
         if message.starts_with(prefix) {
+            return label;
+        }
+    }
+    for (hint, label) in [
+        ("proxy authentication required", "代理需要认证"),
+        ("proxy connect", "代理连接失败"),
+        ("tunnel connection failed", "代理隧道连接失败"),
+        ("connection refused", "连接被拒绝"),
+        ("timed out", "网络请求超时"),
+        ("dns error", "DNS 查询失败"),
+        ("failed to lookup address", "DNS 查询失败"),
+        ("tls handshake", "TLS 握手失败"),
+        ("error sending request", "发送网络请求失败"),
+        ("model_not_found", "模型不可用"),
+        ("model is not supported", "模型不可用"),
+        ("model does not exist", "模型不可用"),
+        ("unsupported_model", "模型不可用"),
+    ] {
+        if message.contains(hint) {
             return label;
         }
     }

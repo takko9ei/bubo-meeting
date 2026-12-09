@@ -107,27 +107,44 @@ jobs:
           cat > "$fixture/bin/codex" <<'SH'
           #!/bin/bash
           set -euo pipefail
+          test "$HTTPS_PROXY" = 'http://fixture-proxy.invalid'
+          test "${no_proxy+x}:$no_proxy" = 'x:'
+          test -z "${http_proxy+x}"
           case "$1" in
             --version) if read -r line; then exit 70; fi; echo 'codex-cli 0.173.0';;
             login) if read -r line; then exit 70; fi; test "$2" = status; echo 'Logged in using ChatGPT' >&2;;
             exec)
-              while [[ $# -gt 0 ]]; do
-                case "$1" in
-                  --output-schema) shift; test -s "$1";;
-                  --output-last-message) shift; answer="$1";;
-                esac
-                shift
-              done
+              count=0
+              if [[ -e smoke-count ]]; then read -r count < smoke-count; fi
+              expected=(exec --skip-git-repo-check --ephemeral)
+              if [[ "$count" = 0 ]]; then expected+=(--ignore-user-config); fi
+              expected+=(--ignore-rules)
+              if [[ "$count" -lt 2 ]]; then expected+=(--sandbox read-only); fi
+              expected+=(-c 'approval_policy="never"')
+              if [[ "$count" -lt 3 ]]; then expected+=(-c 'model_provider="openai"'); fi
+              expected+=(-c 'features.shell_tool=false' -c 'web_search="disabled"' --json
+                --output-schema schema.json --output-last-message answer.json -)
+              printf '%s\n' "$@" > actual-args
+              printf '%s\n' "${expected[@]}" > expected-args
+              diff -u expected-args actual-args
+              printf '%d\n' "$((count + 1))" > smoke-count
+              test -s schema.json
               cat > smoke-input.txt
               grep -q 'We agreed to publish the documentation on Friday.' smoke-input.txt
-              printf '%s\n' '{"概要":{"内容":"周五发布文档。","时间戳":[{"开始毫秒":0,"结束毫秒":8000}]},"议题":[],"观点":[],"结论":[],"待办":[],"未决问题":[]}' > "$answer"
+              if [[ "$count" -lt 3 ]]; then exit 72; fi
+              printf '%s\n' '{"概要":{"内容":"周五发布文档。","时间戳":[{"开始毫秒":0,"结束毫秒":8000}]},"议题":[],"观点":[],"结论":[],"待办":[],"未决问题":[]}' > answer.json
               ;;
             *) exit 64;;
           esac
           SH
           chmod +x "$fixture/bin/codex"
           export BUBO_BRIDGE_TEST_PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-          env HOME="$fixture/home" PATH="$BUBO_BRIDGE_TEST_PATH" "$script" <<< 'must not be inherited'
+          env -i HOME="$fixture/home" PATH="$BUBO_BRIDGE_TEST_PATH" HTTPS_PROXY='http://fixture-proxy.invalid' \
+            no_proxy='' "$script" <<< 'must not be inherited' > "$fixture/output"
+          grep -q '代理变量已注入：是' "$fixture/output"
+          test "$(grep -c 'Codex 退出码 72' "$fixture/output")" = 3
+          grep -q '再去掉 model_provider 覆盖 验证通过' "$fixture/output"
+          if grep -q 'fixture-proxy.invalid' "$fixture/output"; then exit 1; fi
           bridge="$fixture/home/Library/Application Support/com.takko9ei.bubo-meeting/codex-bridge.json"
           test "$(stat -f '%Lp' "$bridge")" = 600
           python3 - "$bridge" "$fixture/bin/codex" <<'PY'
@@ -141,6 +158,8 @@ jobs:
               "path": sys.argv[2],
               "path_env": os.environ["BUBO_BRIDGE_TEST_PATH"],
               "version": "codex-cli 0.173.0",
+              "proxy_env": {"HTTPS_PROXY": "http://fixture-proxy.invalid", "no_proxy": ""},
+              "summary_profile": "default_provider",
           }
           PY
       - name: Verify and archive the app

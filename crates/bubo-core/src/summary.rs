@@ -22,7 +22,9 @@ const CHUNK_MS: u64 = 4 * 60_000;
 const RESPONSE_BYTES: u64 = 12 * 1024;
 const TOLERANCE_MS: u64 = 2_000;
 
-pub use crate::codex::{Codex, CodexSource, CodexStatus, SummaryError, SummaryFailure};
+pub use crate::codex::{
+    Codex, CodexSource, CodexStatus, SummaryError, SummaryFailure, SummaryProfile,
+};
 
 use crate::codex::{Environment, Invocation, RunControl};
 
@@ -50,7 +52,7 @@ impl Codex {
         self.generate_with_status(data, &mut status, &control, report)
             .map_err(|mut error| {
                 if let Some(tail) =
-                    self.log_failure(error.kind, status.version.as_deref(), &error.detail)
+                    self.log_failure(error.kind, status.version.as_deref(), &error.log_detail)
                 {
                     error.detail.push_str("\n\nbubo-codex.log 尾部\n");
                     error.detail.push_str(&tail);
@@ -157,33 +159,14 @@ impl Codex {
             let prompt = format!("{PROMPT}{correction}\n{task}");
             fs::write(&input, &prompt)?;
             let mut command = executable.command(path);
-            command.args([
-                "exec",
-                "--skip-git-repo-check",
-                "--ephemeral",
-                "--ignore-user-config",
-                "--ignore-rules",
-                "--sandbox",
-                "read-only",
-                "-c",
-                "approval_policy=\"never\"",
-                "-c",
-                "model_provider=\"openai\"",
-                "-c",
-                "features.shell_tool=false",
-                "-c",
-                "web_search=\"disabled\"",
-                "--json",
-                "--output-schema",
-                "schema.json",
-                "--output-last-message",
-                "answer.json",
-                "-",
-            ]);
+            executable
+                .summary_profile
+                .unwrap_or_default()
+                .apply(&mut command);
             let response = Invocation::run(
                 &mut command,
                 Some(File::open(&input)?),
-                "生成纪要",
+                Invocation::SUMMARY_STAGE,
                 self.timeout,
                 control,
             )?;
@@ -217,7 +200,7 @@ impl Codex {
                 self.log_failure(
                     last_failure.kind,
                     executable.version.as_deref(),
-                    &last_failure.detail,
+                    &last_failure.log_detail,
                 );
             }
         }
@@ -569,6 +552,8 @@ mod tests {
 set -eu
 if [ "$1" = exec ]; then
   echo 'WARN: connection refused at private.example' >&2
+  echo '{{"type":"error","message":"stream disconnected from private.example"}}'
+  echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"不应展示的纪要内容"}}}}'
   cat >&2
 elif read -r unexpected; then
   exit 70
@@ -638,6 +623,10 @@ esac
         assert_eq!(error.kind, SummaryError::Timeout);
         assert!(error.to_string().contains("响应超时"));
         assert!(error.detail.contains("WARN: 连接被拒绝"));
+        assert!(error.detail.contains("error · ERROR: 响应流断开"));
+        assert!(error.detail.contains("stdout 尾部脱敏摘要（最后 5 行）"));
+        assert!(error.detail.contains("item.completed"));
+        assert!(!error.detail.contains("不应展示的纪要内容"));
         assert!(!error.detail.contains("private.example"));
         assert!(error.detail.contains("TIMEOUT"));
         assert!(error.detail.contains("退出码："));

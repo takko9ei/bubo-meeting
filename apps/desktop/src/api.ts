@@ -79,6 +79,7 @@ export type CodexStatus = {
   path: string | null
   version: string | null
   source: 'auto' | 'bridge' | 'manual' | null
+  summary_profile: 'default' | 'user_config' | 'default_sandbox' | 'default_provider' | null
   error_code: string | null
   error: string | null
 }

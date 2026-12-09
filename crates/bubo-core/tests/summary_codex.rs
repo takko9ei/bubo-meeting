@@ -11,7 +11,7 @@ use bubo_core::{
     model::{Note, Word},
     paths::AppPaths,
     store::{MeetingData, Store},
-    summary::{Codex, SummaryError},
+    summary::{Codex, CodexSource, SummaryError, SummaryProfile},
 };
 use serde_json::{Value, json};
 
@@ -176,6 +176,94 @@ fi
         fs::read_to_string(path.join("calls")).unwrap(),
         "exec\nexec\n"
     );
+}
+
+#[test]
+fn verified_bridge_injects_proxies_for_every_codex_call_and_selects_its_profile() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (_, data) = database(path, &[3000]);
+    let executable = path.join("codex");
+    let (paths, _) = AppPaths::open(&path.join("app-data")).unwrap();
+    let mut preferences = paths.preferences().unwrap();
+    preferences.summary_timeout_secs = 1;
+    paths.set_preferences(&preferences).unwrap();
+    write_fixture(path, "valid", &draft(3000, 3500, "小林"));
+    fs::write(&executable, r#"#!/bin/sh
+set -eu
+fixtures=$(dirname "$0")
+if [ -f "$fixtures/bridge-active" ]; then
+  test "$HTTP_PROXY" = 'http://fixture-secret.invalid'
+  test "$HTTPS_PROXY" = 'https://fixture.invalid'
+  test "$ALL_PROXY" = 'socks5://fixture.invalid'
+  test "$NO_PROXY" = 'localhost,example.invalid'
+  test "$http_proxy" = 'http://lower.invalid'
+  test "$https_proxy" = 'https://lower.invalid'
+  test "$all_proxy" = 'socks5://lower.invalid'
+  test "${no_proxy+x}:$no_proxy" = 'x:'
+  test -z "${BUBO_UNRELATED_ENV+x}"
+else
+  test -z "${HTTP_PROXY+x}${HTTPS_PROXY+x}${ALL_PROXY+x}${NO_PROXY+x}${http_proxy+x}${https_proxy+x}${all_proxy+x}${no_proxy+x}"
+fi
+case "$1" in
+  --version) echo 'codex-cli 0.173.0' ;;
+  login) echo 'Logged in using ChatGPT' ;;
+  exec)
+    cat > "$fixtures/last-input"
+    printf '%s\n' "$@" > "$fixtures/last-args"
+    if [ -z "${HTTPS_PROXY+x}" ]; then exec sleep 600; fi
+    cp "$fixtures/valid" answer.json ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let environment = json!({
+        "path": executable,
+        "path_env": "/usr/bin:/bin",
+        "version": "codex-cli 0.173.0",
+        "source": "auto",
+        "proxy_env": {},
+    });
+    write_fixture(&paths.root, "codex-runtime.json", &environment);
+    let codex = paths.codex().unwrap();
+    let failure = codex.generate(&data).unwrap_err();
+    assert_eq!(failure.kind, SummaryError::Timeout);
+    assert!(failure.detail.contains("代理变量已注入：否"));
+    let default_args = fs::read_to_string(path.join("last-args")).unwrap();
+    assert!(default_args.contains("--ignore-user-config\n"));
+    assert!(default_args.contains("--sandbox\nread-only\n"));
+    assert!(default_args.contains("-c\nmodel_provider=\"openai\"\n"));
+
+    let mut bridge = environment;
+    bridge["summary_profile"] = json!("default_provider");
+    bridge["proxy_env"] = json!({
+        "HTTP_PROXY": "http://fixture-secret.invalid", "HTTPS_PROXY": "https://fixture.invalid",
+        "ALL_PROXY": "socks5://fixture.invalid", "NO_PROXY": "localhost,example.invalid",
+        "http_proxy": "http://lower.invalid", "https_proxy": "https://lower.invalid",
+        "all_proxy": "socks5://lower.invalid", "no_proxy": "", "BUBO_UNRELATED_ENV": "ignored"
+    });
+    write_fixture(&paths.root, "codex-bridge.json", &bridge);
+    fs::write(path.join("bridge-active"), "").unwrap();
+
+    let status = codex.inspect();
+    assert_eq!(status.source, Some(CodexSource::Bridge));
+    assert_eq!(
+        status.summary_profile,
+        Some(SummaryProfile::DefaultProvider)
+    );
+    assert!(status.error.is_none());
+    assert!(codex.generate(&data).unwrap().overview[0].citations[0].verified);
+    let active_args = fs::read_to_string(path.join("last-args")).unwrap();
+    assert_eq!(
+        active_args,
+        default_args
+            .replace("--ignore-user-config\n", "")
+            .replace("--sandbox\nread-only\n", "")
+            .replace("-c\nmodel_provider=\"openai\"\n", "")
+    );
+    let log = fs::read_to_string(paths.root.join("bubo-codex.log")).unwrap();
+    assert!(log.contains("代理变量已注入：否"));
+    assert!(log.contains("代理变量已注入：是"));
+    assert!(!log.contains("fixture-secret.invalid"));
 }
 
 #[test]
@@ -361,6 +449,15 @@ echo 'WARN: 会议片段的改写与 private.example' >&2
 echo 'ERROR: Authorization: Bearer secret-api-token' >&2
 echo '笔记优先事项' >&2
 echo '{"type":"turn.failed","error":{"message":"invalid JSON schema with confidential output"}}'
+echo '{"type":"thread.started"}'
+echo '{"type":"item.started"}'
+echo '{"type":"item.updated"}'
+echo '{"type":"untrusted-text-event"}'
+printf '%s' '{"type":"item.completed","item":{"type":"agent_message","text":"confidential output '
+awk 'BEGIN { for (i=0;i<10000;i++) printf "a" }'
+echo '"}}'
+echo '{"type":"error","message":"request failed (proxy connect error): user:pass@private.example"}'
+echo 'raw confidential output'
 exit 7
 "#,
     );
@@ -375,10 +472,29 @@ exit 7
     assert!(failure.detail.contains("SCHEMA_INVALID"));
     assert!(failure.detail.contains("退出码：7"));
     assert!(failure.detail.contains("ERROR: JSON schema 无效"));
+    assert!(failure.detail.contains("error · ERROR: 代理连接失败"));
+    let (_, stdout_tail) = failure
+        .detail
+        .split_once("stdout 尾部脱敏摘要（最后 5 行）\n")
+        .unwrap();
+    assert_eq!(
+        stdout_tail
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .collect::<Vec<_>>(),
+        [
+            "item.updated",
+            "（未知事件类型）",
+            "item.completed",
+            "error · 代理连接失败",
+            "（非 JSON 事件）"
+        ]
+    );
     assert!(!failure.detail.contains("private.example"));
     assert!(!failure.detail.contains("confidential output"));
     assert!(!failure.detail.contains("secret-api-token"));
     assert!(!failure.detail.contains("笔记优先事项"));
+    assert!(!failure.detail.contains("user:pass"));
     let log = fs::read_to_string(paths.root.join("bubo-codex.log")).unwrap();
     assert!(failure.detail.contains("bubo-codex.log 尾部"));
     for entry in [
@@ -394,6 +510,9 @@ exit 7
         "private.example",
         "confidential output",
         "笔记优先事项",
+        "stdout 错误事件尾部",
+        "stdout 尾部脱敏摘要",
+        "代理连接失败",
     ] {
         assert!(!log.contains(private), "{private}");
     }

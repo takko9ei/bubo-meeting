@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     asr::{AsrModel, DEFAULT_GLOSSARY, TranscribeOptions},
-    codex::{BRIDGE_FILE, CACHE_FILE, DEFAULT_SUMMARY_TIMEOUT_SECS},
+    codex::{BRIDGE_FILE, DEFAULT_SUMMARY_TIMEOUT_SECS, has_current_runtime},
     store::Store,
     summary::Codex,
 };
@@ -64,7 +64,7 @@ impl AppPaths {
     }
 
     pub fn has_codex_runtime(&self) -> bool {
-        self.root.join(CACHE_FILE).is_file()
+        has_current_runtime(&self.root)
     }
 
     pub fn asr_model(&self) -> io::Result<AsrModel> {
