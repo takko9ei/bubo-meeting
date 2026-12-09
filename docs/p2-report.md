@@ -26,16 +26,24 @@ Linux x86_64，无 GPU，Rust 1.100.1、Node 24.22.1、npm 10.9.4。原先的 np
 | 验证 | 实际结果 |
 | --- | --- |
 | `cargo check --locked -p bubo-core` | 通过。 |
-| `cargo test --locked -j 2` | 20 个默认特性测试通过。 |
-| `BUBO_EXPECT_NO_AUDIO=1 cargo test --locked -p bubo-core --all-features -j 2` | 21 个测试通过，包括无设备枚举、假音频录音状态机、去重、进度与导出。 |
+| `cargo check --locked -p bubo-desktop -j 1` | 通过。Linux 装入 GTK 3.24.41、WebKitGTK 2.52.6 及 Tauri 的系统依赖后复核桌面 crate。 |
+| `cargo test --locked -j 2` | 22 个默认特性测试通过。 |
+| `BUBO_EXPECT_NO_AUDIO=1 cargo test --locked -p bubo-core --all-features -j 2` | 23 个测试通过，包括无设备枚举、假音频录音状态机、立体声 WAV 重采样、去重、进度、会后修正重跑和导出。 |
 | `npm --prefix apps/desktop test` | 3 个冒烟测试通过，覆盖隐私提示、数字键标注、转录进度、段落改派和 Markdown 导出入口。 |
 | `npm --prefix apps/desktop run build` | TypeScript 检查与 Vite 生产构建通过。 |
 | `actionlint .github/workflows/build-macos.yml` | 通过。 |
+| GitHub Actions Linux CI | 核心检查、全特性测试、前端冒烟和生产构建通过。 [Linux CI 日志](https://github.com/takko9ei/bubo-meeting/actions/runs/48242147802/job/148091661634) |
 | 四人中文 WAV 命令行端到端 | 从空模型缓存首次下载并校验 4 个模型。12 个音频分片共 56,860 ms。Silero 输出 9 个 ASR 段，最长 6.925 秒，跨段重叠 300 ms。SQLite 保存 132 个转录单位，其中 126 个有归属、6 个不确定，以及覆盖 4 位匿名说话人的 10 个分离区间。数据库完整性检查为 `ok`，外键检查无记录，Markdown 导出 1,026 字节。 |
 
 四人中文样本使用已知人数 4、锁定中文。导出的 Markdown 包含时间戳、匿名说话人和不确定标记。[上游四人 WAV](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-segmentation-models)
 
-### 复现 WAV 全链路
+## macOS 构建
+
+GitHub Actions 在 `macos-latest` 上完成了 arm64 `.app` 构建。runner 验证了 ad-hoc 签名、内置 `whisper-cli --help` 和双语麦克风权限。下载后复核 ZIP 完整，应用及 sidecar 均为 arm64 Mach-O，Info.plist 标注最低 macOS 13.0。[macOS 构建日志](https://github.com/takko9ei/bubo-meeting/actions/runs/48242147802/job/148091661004) · [Bubo-Meeting-macOS 产物](https://github.com/takko9ei/bubo-meeting/actions/runs/48242147802/artifacts/16255456908)
+
+首轮 runner 的 `sha256sum` 与 GNU 参数不兼容。下载脚本改用 macOS 的 `shasum -a 256` 后通过校验及打包。[首次 Actions](https://github.com/takko9ei/bubo-meeting/actions/runs/48241950160)
+
+## 复现 WAV 全链路
 
 在仓库根目录运行。需 Rust、Git、CMake、C/C++ 编译器、curl 和 tar。首次运行下载约 196 MB 的语音模型，另需约 24 MB 的 Linux sherpa-onnx 编译库。
 
@@ -62,5 +70,4 @@ cargo run --locked -p bubo-core --features speech --example import_wav -- \
 
 - sherpa-onnx 的整段分离调用无法中途打断。分离期间点取消会在当前调用返回后结束任务，SQLite 保留此前的结果。长会议的峰值内存与所需时间待测。 [sherpa-onnx 上游跟踪](https://github.com/k2-fsa/sherpa-onnx/issues/4269)
 - 仍需在 macOS 实机验证麦克风权限、录音设备变更、长录音、暂停和恢复，以及应用内原生文件对话框。中文四人短样本用于功能验证，日文、真实混合语言及识别准确率待测。
-- 本工单的 Linux 验收通过无界面的 Rust 示例复用桌面导入、离线处理和导出入口。Tauri 桌面编译与 Actions 结果另行更新。
-- macOS 首次 Actions 在本机库校验步骤失败。runner 上的 `sha256sum` 与 GNU 参数不兼容，下载脚本已改为在 macOS 使用 `shasum -a 256`。 [首次 Actions](https://github.com/takko9ei/bubo-meeting/actions/runs/48241950160)
+- Linux 的 WAV 功能验收通过无界面的 Rust 示例复用桌面导入、离线处理和导出入口。原生麦克风和文件对话框仍需通过桌面界面验证。
