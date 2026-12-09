@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { DiagnosticDetails } from './DiagnosticDetails'
 import { summaryStageLabel, timestamp, type MeetingView, type SummaryItem, type SummaryStage } from './api'
 
 function Elapsed({ started }: { started: number }) {
@@ -38,11 +39,12 @@ function SummarySection({ title, items }: { title: string; items: SummaryItem[] 
   </>
 }
 
-export function MeetingSummary({ view, enabled, pending, blocked, job, onGenerate, onCancel, onToggle }: {
+export function MeetingSummary({ view, enabled, pending, blocked, job, connectionAdjusted, onGenerate, onCancel, onToggle }: {
   view: MeetingView
   enabled: boolean
   pending: boolean
   job: { started: number; stage: SummaryStage | null; cancelling: boolean } | null
+  connectionAdjusted: boolean
   onGenerate: () => Promise<boolean>
   onCancel: () => void
   blocked: boolean
@@ -68,10 +70,8 @@ export function MeetingSummary({ view, enabled, pending, blocked, job, onGenerat
       </span>
       {job && <Elapsed started={job.started} />}
     </p>
-    {enabled && !job && error && detail && <details className="summary-error-detail">
-      <summary>查看错误详情</summary>
-      <pre>{detail}</pre>
-    </details>}
+    {enabled && !job && connectionAdjusted && <p role="status">{summaryStageLabel('connection_adjusted')}</p>}
+    {enabled && !job && error && detail && <DiagnosticDetails label="查看错误详情" text={detail} />}
     {enabled && <button type="button" disabled={pending || blocked || job !== null || !view.segments.length}
       onClick={() => dialog.current?.showModal()}>
       {error ? '重试纪要' : summary ? '重新生成纪要' : '生成纪要'}
@@ -79,7 +79,7 @@ export function MeetingSummary({ view, enabled, pending, blocked, job, onGenerat
     {job && <button type="button" disabled={job.stage === null || job.cancelling} onClick={onCancel}>取消生成</button>}
     <dialog ref={dialog} className="summary-dialog" aria-labelledby="summary-consent-title">
       <h3 id="summary-consent-title">确认生成纪要</h3>
-      <p>转录文本（含发言人和时间戳）及已保存的手动笔记将通过 Codex 发送至云端推理。音频不出本机。</p>
+      <p>转录文本（含发言人和时间戳）及已保存的手动笔记将通过 Codex 发送至云端推理。连接中断时可能重发部分转录文本用于自检。音频不出本机。</p>
       <div className="summary-dialog-actions">
         <button type="button" className="quiet" onClick={() => dialog.current?.close()}>取消</button>
         <button type="button" className="primary" disabled={!enabled || pending || blocked}

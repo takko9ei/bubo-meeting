@@ -1,9 +1,11 @@
+mod connection;
+mod diagnostics;
 mod discovery;
 mod profile;
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::PathBuf,
     process::{Command, ExitStatus, Stdio},
     sync::LazyLock,
@@ -15,12 +17,14 @@ use serde::Serialize;
 
 use crate::pipeline::Cancellation;
 
+pub(crate) use connection::{Connection, Prompt, Reply};
+use diagnostics::{Events, LaunchDiagnostics, event_type};
 pub use discovery::CodexSource;
 pub(super) use discovery::Environment;
 use discovery::resolve;
 pub(crate) use discovery::{BRIDGE_FILE, has_current_runtime};
 use profile::DetectedProfile;
-pub use profile::SummaryProfile;
+pub use profile::{ConnectionOptions, SummaryProfile};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -30,6 +34,7 @@ const STREAM_LIMIT: u64 = 4 * 1024 * 1024;
 const STDOUT_DETAIL_LINES: usize = 5;
 const SUMMARY_STAGE: &str = "生成纪要";
 const DETECTED_PROFILE_FILE: &str = "codex-summary-profile.json";
+const CONNECTION_REPORT_FILE: &str = "codex-connection-report.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SummaryError {
@@ -104,6 +109,7 @@ pub struct SummaryFailure {
     pub detail: String,
     pub(super) log_detail: String,
     pub(super) retry_connection: bool,
+    pub(super) retry_format: bool,
 }
 
 impl SummaryFailure {
@@ -114,14 +120,8 @@ impl SummaryFailure {
             log_detail: detail.clone(),
             detail,
             retry_connection: false,
+            retry_format: false,
         }
-    }
-
-    fn with_stdout(mut self, stage: &str, stdout: &str) -> Self {
-        if stage == SUMMARY_STAGE {
-            self.detail.push_str(&stdout_detail(stdout));
-        }
-        self
     }
 }
 
@@ -147,6 +147,8 @@ pub struct CodexStatus {
     pub source: Option<CodexSource>,
     pub summary_profile: Option<SummaryProfile>,
     pub summary_profile_source: Option<CodexSource>,
+    pub connection_options: ConnectionOptions,
+    pub connection_report: Option<String>,
     pub error_code: Option<&'static str>,
     pub error: Option<String>,
     pub error_detail: Option<String>,
@@ -191,6 +193,15 @@ impl Codex {
             self.log_failure(error.kind, status.version.as_deref(), &error.log_detail);
             status.error_code = Some(error.kind.code());
             status.error = Some(error.to_string());
+        }
+        if let (Some(root), Some(path), Some(version)) =
+            (&self.storage, &status.path, &status.version)
+        {
+            status.connection_report = discovery::read_json::<profile::ConnectionReport>(
+                &root.join(CONNECTION_REPORT_FILE),
+            )
+            .filter(|saved| &saved.path == path && &saved.version == version)
+            .map(|saved| saved.text);
         }
         status
     }
@@ -294,9 +305,11 @@ impl Codex {
             .filter(|saved| {
                 saved.path == environment.path
                     && saved.bridge_profile == environment.summary_profile
+                    && (saved.version.is_none() || saved.version == status.version)
             })
         {
             status.summary_profile = Some(saved.profile);
+            status.connection_options = saved.options;
             status.summary_profile_source = Some(CodexSource::Auto);
         } else {
             status.summary_profile = environment.summary_profile;
@@ -309,6 +322,7 @@ impl Codex {
         &self,
         environment: &Environment,
         profile: SummaryProfile,
+        options: ConnectionOptions,
         status: &mut CodexStatus,
     ) -> Result<(), SummaryFailure> {
         if let Some(root) = &self.storage {
@@ -318,11 +332,32 @@ impl Codex {
                     path: environment.path.clone(),
                     bridge_profile: environment.summary_profile,
                     profile,
+                    options,
+                    version: environment.version.clone(),
                 },
             )?;
         }
         status.summary_profile = Some(profile);
+        status.connection_options = options;
         status.summary_profile_source = Some(CodexSource::Auto);
+        Ok(())
+    }
+
+    pub(super) fn save_connection_report(
+        &self,
+        environment: &Environment,
+        text: &str,
+    ) -> Result<(), SummaryFailure> {
+        if let (Some(root), Some(version)) = (&self.storage, &environment.version) {
+            discovery::write_json(
+                &root.join(CONNECTION_REPORT_FILE),
+                &profile::ConnectionReport {
+                    path: environment.path.clone(),
+                    version: version.clone(),
+                    text: text.to_owned(),
+                },
+            )?;
+        }
         Ok(())
     }
 
@@ -385,6 +420,8 @@ pub(super) struct Invocation {
     stage: &'static str,
     elapsed: Duration,
     proxy_injected: bool,
+    diagnostics: String,
+    errors: String,
 }
 
 impl Invocation {
@@ -396,6 +433,17 @@ impl Invocation {
         stage: &'static str,
         timeout: Duration,
         control: &RunControl<'_>,
+    ) -> Result<Self, SummaryFailure> {
+        Self::run_inner(command, input, stage, timeout, control, None)
+    }
+
+    fn run_inner(
+        command: &mut Command,
+        input: Option<File>,
+        stage: &'static str,
+        timeout: Duration,
+        control: &RunControl<'_>,
+        launch: Option<(&LaunchDiagnostics, bool)>,
     ) -> Result<Self, SummaryFailure> {
         let start = Instant::now();
         let proxy_injected = discovery::proxies_injected(command);
@@ -415,7 +463,19 @@ impl Invocation {
             )),
             Ok(()) => None,
         };
-        let mut stdout = tempfile::tempfile()?;
+        let stdout_file = tempfile::NamedTempFile::new()?;
+        let mut stdout = stdout_file.reopen()?;
+        let mut events = Events::default();
+        let mut event_reader = if launch.is_some_and(|(_, json)| json) {
+            Some(BufReader::new(stdout_file.reopen()?))
+        } else {
+            None
+        };
+        let diagnostics = |events: &Events| {
+            launch.map_or_else(String::new, |(launch, json)| {
+                format!("\n{}\n{}", launch.description, events.description(json))
+            })
+        };
         let mut stderr = tempfile::tempfile()?;
         command
             // An input file reaches EOF independently of the parent process.
@@ -430,10 +490,10 @@ impl Invocation {
         if let Some((kind, note)) = interrupted() {
             return Err(SummaryFailure::new(
                 kind,
-                &format!(
+                &(format!(
                     "阶段：{stage}\n退出码：未启动\n耗时：{} 毫秒\n代理变量已注入：{injection}\n{note}",
                     start.elapsed().as_millis()
-                ),
+                ) + &diagnostics(&events)),
             ));
         }
         let mut child = command.spawn().map_err(|error| {
@@ -442,7 +502,7 @@ impl Invocation {
                 start.elapsed().as_millis(),
                 error.kind()
             );
-            SummaryFailure::new(SummaryError::Missing, &note)
+            SummaryFailure::new(SummaryError::Missing, &(note + &diagnostics(&events)))
         })?;
         let oversized = |file: &File| file.metadata().is_ok_and(|m| m.len() > STREAM_LIMIT);
         let failure = loop {
@@ -455,13 +515,24 @@ impl Invocation {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     // The child may have written after the last size check.
+                    if !oversized(&stdout)
+                        && let Some(reader) = &mut event_reader
+                    {
+                        let _ = events.read(reader, start, true);
+                    }
+                    let output = read_tail(&mut stdout, STREAM_LIMIT)?;
+                    let errors = read_tail(&mut stderr, LOG_BYTES)?;
                     let response = Self {
                         status,
-                        stdout: read_tail(&mut stdout, STREAM_LIMIT)?,
-                        stderr: read_tail(&mut stderr, LOG_BYTES)?,
+                        errors: launch.map_or_else(String::new, |(launch, json)| {
+                            diagnostic_errors(&output, &errors, launch, json)
+                        }),
+                        stdout: output,
+                        stderr: errors,
                         stage,
                         elapsed: start.elapsed(),
                         proxy_injected,
+                        diagnostics: diagnostics(&events),
                     };
                     if oversized(&stdout) || oversized(&stderr) {
                         return Err(
@@ -471,6 +542,9 @@ impl Invocation {
                     return Ok(response);
                 }
                 Ok(None) => {
+                    if let Some(reader) = &mut event_reader {
+                        let _ = events.read(reader, start, false);
+                    }
                     thread::sleep(
                         end.saturating_duration_since(Instant::now())
                             .min(Duration::from_millis(25)),
@@ -491,11 +565,16 @@ impl Invocation {
         }
         let _ = child.kill();
         let status = child.wait().ok();
+        if !oversized(&stdout)
+            && let Some(reader) = &mut event_reader
+        {
+            let _ = events.read(reader, start, true);
+        }
         let stdout = read_tail(&mut stdout, STREAM_LIMIT).unwrap_or_default();
         let stderr = read_tail(&mut stderr, LOG_BYTES).unwrap_or_default();
         let mut error = SummaryFailure::new(
             failure.0,
-            &metadata(
+            &(metadata(
                 stage,
                 status,
                 start.elapsed(),
@@ -503,9 +582,13 @@ impl Invocation {
                 &stdout,
                 &stderr,
                 proxy_injected,
-            ),
-        )
-        .with_stdout(stage, &stdout);
+            ) + &diagnostics(&events)),
+        );
+        if let Some((launch, json)) = launch {
+            error
+                .detail
+                .push_str(&diagnostic_errors(&stdout, &stderr, launch, json));
+        }
         error.retry_connection = stage == SUMMARY_STAGE
             && error.kind == SummaryError::Timeout
             && stdout.is_empty()
@@ -555,14 +638,20 @@ impl Invocation {
     }
 
     pub(super) fn failure(&self, kind: SummaryError, note: &str) -> SummaryFailure {
-        let mut error =
-            SummaryFailure::new(kind, &self.metadata(note)).with_stdout(self.stage, &self.stdout);
+        let mut error = SummaryFailure::new(kind, &self.metadata(note));
+        error.detail.push_str(&self.errors);
+        error.retry_format = kind == SummaryError::InvalidOutput && self.status.success();
         error.retry_connection = self.stage == SUMMARY_STAGE
             && kind == SummaryError::Execution
             && !self.status.success()
-            && self
+            && (self
                 .error_events()
-                .any(|message| stream_disconnected(&message));
+                .any(|message| stream_disconnected(&message))
+                || self
+                    .stderr
+                    .lines()
+                    .filter_map(plain_error)
+                    .any(stream_disconnected));
         error
     }
 
@@ -575,7 +664,11 @@ impl Invocation {
             &self.stdout,
             &self.stderr,
             self.proxy_injected,
-        )
+        ) + &self.diagnostics
+    }
+
+    pub(super) fn probe_detail(&self) -> String {
+        self.metadata("") + &self.errors
     }
 }
 
@@ -607,10 +700,41 @@ fn redact_error_event(message: &str) -> String {
         LazyLock::new(|| regex::Regex::new(r"(?i)(?:0x)?[0-9a-f]{24,}").unwrap());
     let message = QUERY.replace_all(message, "${1}[已遮蔽]");
     let message = BEARER.replace_all(&message, "${1}[已遮蔽]");
-    HEX.replace_all(&message, "[已遮蔽]").into_owned()
+    diagnostics::redact_credentials(&HEX.replace_all(&message, "[已遮蔽]"))
 }
 
-fn stdout_detail(stdout: &str) -> String {
+fn plain_error(line: &str) -> Option<&str> {
+    // Normal mode writes a copy of the user input to stderr. Keep recognizable CLI errors only.
+    let line = line.trim();
+    let message = line
+        .strip_prefix("ERROR: ")
+        .or_else(|| line.strip_prefix("error: "))?;
+    diagnostic_message(message).is_some().then_some(line)
+}
+
+fn diagnostic_errors(stdout: &str, stderr: &str, launch: &LaunchDiagnostics, json: bool) -> String {
+    let mut detail = if json {
+        stdout_detail(stdout, launch)
+    } else {
+        String::new()
+    };
+    let errors: Vec<_> = stderr
+        .lines()
+        .rev()
+        .filter_map(plain_error)
+        .take(STDOUT_DETAIL_LINES)
+        .collect();
+    if !errors.is_empty() {
+        detail.push_str("\n\nstderr 错误（最多 5 条）");
+        for line in errors.into_iter().rev() {
+            detail.push('\n');
+            detail.push_str(&launch.redact(line));
+        }
+    }
+    detail
+}
+
+fn stdout_detail(stdout: &str, launch: &LaunchDiagnostics) -> String {
     let mut detail = String::from("\n\nstdout 错误事件尾部（最多 5 条）");
     let errors: Vec<_> = stdout
         .lines()
@@ -618,7 +742,7 @@ fn stdout_detail(stdout: &str) -> String {
         .filter_map(|line| {
             let event = serde_json::from_str(line).ok()?;
             let (kind, message) = error_event(&event)?;
-            Some(format!("{kind} · ERROR: {}", redact_error_event(message)))
+            Some(format!("{kind} · ERROR: {}", launch.redact(message)))
         })
         .take(STDOUT_DETAIL_LINES)
         .collect();
@@ -643,15 +767,9 @@ fn stdout_detail(stdout: &str) -> String {
         if let Some((kind, message)) = error_event(&event) {
             detail.push_str(kind);
             detail.push_str(" · ");
-            detail.push_str(&redact_error_event(message));
+            detail.push_str(&launch.redact(message));
         } else {
-            detail.push_str(match event["type"].as_str() {
-                Some(
-                    kind @ ("thread.started" | "turn.started" | "turn.completed" | "turn.failed"
-                    | "item.started" | "item.updated" | "item.completed" | "error"),
-                ) => kind,
-                _ => "（未知事件类型）",
-            });
+            detail.push_str(event_type(event["type"].as_str().unwrap_or_default()));
         }
     }
     detail

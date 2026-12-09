@@ -20,6 +20,17 @@ pub(super) struct DetectedProfile {
     pub(super) path: PathBuf,
     pub(super) bridge_profile: Option<SummaryProfile>,
     pub(super) profile: SummaryProfile,
+    #[serde(default)]
+    pub(super) options: ConnectionOptions,
+    #[serde(default)]
+    pub(super) version: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct ConnectionReport {
+    pub(super) path: PathBuf,
+    pub(super) version: String,
+    pub(super) text: String,
 }
 
 impl SummaryProfile {
@@ -48,7 +59,7 @@ impl SummaryProfile {
         Ok(profile.and_then(|name| serde_json::from_value(name.into()).ok()))
     }
 
-    pub(crate) fn apply(self, command: &mut Command) {
+    pub(super) fn args(self) -> impl Iterator<Item = &'static str> {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Argument {
@@ -63,14 +74,51 @@ impl SummaryProfile {
                 .expect("valid bundled Codex summary arguments")
         });
 
-        for argument in ARGS.iter() {
-            match argument {
-                Argument::Required(arg) => command.arg(arg),
+        // The runtime supplies schema, output path and stdin/argument itself.
+        ARGS.iter()
+            .flat_map(move |argument| match argument {
+                Argument::Required(arg) => std::slice::from_ref(arg),
                 Argument::Optional { profiles, args } if profiles.contains(&self) => {
-                    command.args(args)
+                    args.as_slice()
                 }
-                Argument::Optional { .. } => continue,
-            };
+                Argument::Optional { .. } => &[],
+            })
+            .map(String::as_str)
+            .take_while(|arg| *arg != "--json")
+    }
+
+    pub(crate) fn overrides_model(self) -> bool {
+        self.args()
+            .any(|arg| arg.starts_with("model_provider=") || matches!(arg, "-m" | "--model"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct ConnectionOptions {
+    pub plain_output: bool,
+    pub prompt_argument: bool,
+    pub inline_schema: bool,
+    pub app_work_directory: bool,
+    pub login_shell: bool,
+    pub no_model_overrides: bool,
+}
+
+impl ConnectionOptions {
+    pub(super) fn apply_profile(self, profile: SummaryProfile, command: &mut Command) {
+        let mut args = profile.args().peekable();
+        while let Some(arg) = args.next() {
+            if self.no_model_overrides
+                && (matches!(arg, "-m" | "--model")
+                    || (matches!(arg, "-c" | "--config")
+                        && args.peek().is_some_and(|value| {
+                            value.starts_with("model_provider=") || value.starts_with("model=")
+                        })))
+            {
+                args.next();
+                continue;
+            }
+            command.arg(arg);
         }
     }
 }

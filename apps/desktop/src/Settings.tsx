@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { DiagnosticDetails } from './DiagnosticDetails'
 import { api, ASR_MODELS, summaryStageLabel, type AsrModel, type CodexStatus, type Preferences, type SummaryStage } from './api'
 
 const codexSources = { auto: '自动探测', bridge: '桥接脚本', manual: '手动指定' }
@@ -10,6 +11,14 @@ const summaryProfiles = {
   respect_user_config: '默认参数',
   respect_user_rules: '允许用户规则',
   minimal: '最小参数',
+}
+const connectionOptionLabels = {
+  plain_output: '普通输出',
+  prompt_argument: '提示词走参数',
+  inline_schema: '本地校验 JSON',
+  app_work_directory: '应用工作目录',
+  login_shell: '登录 shell 环境',
+  no_model_overrides: '无模型及提供方覆盖',
 }
 const profileSources = { auto: '自动探测', bridge: '桥接脚本验证' }
 const codexStates: Record<string, string> = {
@@ -48,6 +57,8 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
     return () => { current = false }
   }, [check])
 
+  const connectionOptions = Object.entries(connectionOptionLabels).flatMap(([key, label]) =>
+    status?.connection_options?.[key as keyof typeof connectionOptionLabels] ? [label] : [])
   const terms = glossary.split('\n').map(term => term.trim()).filter(Boolean)
   const changed = path.trim() !== preferences.codex_path || Number(timeout) !== preferences.summary_timeout_secs ||
     chinesePrompt !== preferences.chinese_prompt ||
@@ -97,19 +108,18 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
           {status.path && <div>实际路径 <code>{status.path}</code></div>}
           <div>纪要参数组 {summaryProfiles[status.summary_profile ?? 'respect_user_config']}
             {' · '}{status.summary_profile_source ? profileSources[status.summary_profile_source] : '应用默认'}</div>
+          {connectionOptions.length > 0 && <div>{connectionOptions.join(' · ')}</div>}
           {status.error && <div>{status.error}</div>}
         </> : '正在检查 Codex…'}
       </div>
       {probeError && <p role="alert" className="job-error">{probeError}</p>}
-      {!probeStage && status?.error_detail && <details className="summary-error-detail">
-        <summary>查看错误详情</summary>
-        <pre>{status.error_detail}</pre>
-      </details>}
+      {!probeStage && status?.error_detail && <DiagnosticDetails label="查看错误详情" text={status.error_detail} />}
+      {!probeStage && status?.connection_report && <DiagnosticDetails label="查看连接自检报告" text={status.connection_report} />}
       <div className="settings-actions">
         <button type="button" disabled={pending || !!probeStage} onClick={() => setCheck(value => value + 1)}>重新检查</button>
         <button type="button" disabled={pending || !!probeStage || !status} onClick={() => void reprobe()}>重新探测连接方式</button>
       </div>
-      <p className="muted">重新探测使用公开样本。桥接脚本用于高级诊断，一般无需运行。</p>
+      <p className="muted">连接自检只使用公开样本，完成后可复制报告。</p>
       <label htmlFor="summary-timeout">每组纪要生成超时（秒）</label>
       <input id="summary-timeout" type="number" min={1} max={4294967295} step={1} required
         value={timeout} disabled={pending} onChange={event => { setTimeoutSeconds(event.target.value); setSaved(false) }} />

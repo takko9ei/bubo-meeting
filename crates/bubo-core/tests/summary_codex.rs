@@ -206,7 +206,7 @@ exit 7
         .unwrap_err();
     assert_eq!(failure.kind, SummaryError::Execution);
     assert_eq!(
-        &stages[2..],
+        &stages[2..6],
         &[
             SummaryStage::TryingConnection(2),
             SummaryStage::TryingConnection(3),
@@ -221,7 +221,7 @@ exit 7
     let tools = "-c features.shell_tool=false -c web_search=\"disabled\"";
     let output = "--json --output-schema schema.json --output-last-message answer.json - ";
     assert_eq!(
-        groups.lines().collect::<Vec<_>>(),
+        groups.lines().take(5).collect::<Vec<_>>(),
         [
             format!(
                 "{prefix} --ignore-user-config --ignore-rules {safety} {provider} {tools} {output}"
@@ -241,48 +241,216 @@ exit 7
     ] {
         assert!(!failure.detail.contains(secret));
     }
+    assert!(stages.contains(&SummaryStage::CheckingConnection(1)));
+    assert!(failure.detail.contains("没有通过完整纪要验证的组合"));
     let status = paths.codex().unwrap().inspect();
     assert_eq!(status.summary_profile, Some(SummaryProfile::Default));
     assert_eq!(status.summary_profile_source, Some(CodexSource::Bridge));
 }
 
+// The process fixture models the same flags and output file used by the desktop app.
+fn flexible_codex(directory: &Path, script: &str) -> AppPaths {
+    let executable = directory.join("codex");
+    fs::write(
+        &executable,
+        format!(
+            r#"#!/bin/sh
+set -eu
+fixture=$(dirname "$0")
+case "$1" in
+    --version) echo 'codex-cli 0.173.0'; exit 0 ;;
+    login) echo 'Logged in using ChatGPT' >&2; exit 0 ;;
+esac
+test "$1" = exec
+shift
+json=no
+schema=no
+input=file
+: > "$fixture/prompt"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --json) json=yes ;;
+        --output-schema) shift; test -s "$1"; schema=yes ;;
+        --output-last-message) shift; output=$1 ;;
+        --) shift; input=argument; printf '%s' "$1" > "$fixture/prompt" ;;
+        -) cat > "$fixture/prompt" ;;
+        -m|--model|model_provider=*) exit 64 ;;
+    esac
+    shift
+done
+printf '%s %s %s\n' "$json" "$schema" "$input" >> "$fixture/groups"
+{script}
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let (paths, _) = AppPaths::open(&directory.join("app-data")).unwrap();
+    paths
+        .set_preferences(&bubo_core::paths::Preferences {
+            codex_path: executable.to_str().unwrap().to_owned(),
+            summary_timeout_secs: 3,
+            ..paths.preferences().unwrap()
+        })
+        .unwrap();
+    paths
+}
+
 #[test]
-fn silent_generation_timeout_reprobes_with_a_fresh_deadline_and_public_sample() {
+fn short_success_probes_a_unicode_prefix_and_confirms_inline_schema() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
-    write_fixture(path, "valid", &draft(0, 8000, "小林"));
-    fake(
+    let (mut store, data) = database(path, &[3000]);
+    store
+        .replace_transcript(
+            data.meeting.id,
+            vec![Word::new("转".repeat(3000), 3000, 3500)],
+        )
+        .unwrap();
+    let data = store.meeting_data(data.meeting.id).unwrap();
+    write_fixture(path, "valid", &draft(3000, 3500, "小林"));
+    let paths = flexible_codex(
         path,
-        CHATGPT,
         r#"
-grep -q 'We agreed to publish the documentation on Friday.' "$fixtures/prompt"
-if grep -qx -- '--ignore-rules' "$fixtures/args"; then exec sleep 600; fi
-cp "$fixtures/valid" "$output"
+if grep -qx 'Reply with OK only.' "$fixture/prompt"; then
+    printf OK > "$output"
+elif [ "$schema" = yes ]; then
+    echo '{"type":"turn.failed","error":{"message":"invalid JSON schema"}}'
+    exit 1
+elif grep -q '以下 JSON Schema' "$fixture/prompt"; then
+    cp "$fixture/valid" "$output"
+else
+    cp "$fixture/prompt" "$fixture/prefix"
+    printf truncated > "$output"
+fi
 "#,
     );
-    let (paths, _) = AppPaths::open(&path.join("app-data")).unwrap();
-    let preferences = bubo_core::paths::Preferences {
-        codex_path: path.join("codex").to_str().unwrap().to_owned(),
-        summary_timeout_secs: 2,
-        ..paths.preferences().unwrap()
-    };
-    paths.set_preferences(&preferences).unwrap();
     let mut stages = Vec::new();
-    let status = paths
+    let summary = paths
         .codex()
         .unwrap()
-        .reprobe_connection(|stage| stages.push(stage));
-    assert!(status.error.is_none(), "{:?}", status.error_detail);
+        .generate_controlled(&data, &Cancellation::default(), |stage| stages.push(stage))
+        .unwrap();
+    assert!(summary.overview[0].citations[0].verified);
+    assert!(stages.contains(&SummaryStage::ConnectionAdjusted));
     assert_eq!(
-        status.summary_profile,
-        Some(SummaryProfile::RespectUserRules)
+        fs::read_to_string(path.join("prefix"))
+            .unwrap()
+            .chars()
+            .count(),
+        2000
     );
-    assert_eq!(status.summary_profile_source, Some(CodexSource::Auto));
-    assert!(stages.contains(&SummaryStage::TryingConnection(2)));
+    let status = paths.codex().unwrap().inspect();
+    assert!(status.connection_options.inline_schema);
+    let report = status.connection_report.unwrap();
+    assert!(report.contains("正式 prompt 前 2000 字符"));
+    assert!(report.contains("schema 对照 · 保留 --output-schema"));
+    assert!(report.contains("--output-schema：单项对照成功"));
+    assert!(!report.contains("转转转转转"));
+    paths.codex().unwrap().generate(&data).unwrap();
+    assert!(
+        fs::read_to_string(path.join("groups"))
+            .unwrap()
+            .ends_with("yes no file\n")
+    );
+}
+
+#[test]
+fn short_failure_compares_json_and_stdin_and_reuses_the_working_combination() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (_, data) = database(path, &[3000]);
+    write_fixture(path, "valid", &draft(0, 8000, "小林"));
+    let paths = flexible_codex(
+        path,
+        r#"
+if grep -qx 'Reply with OK only.' "$fixture/prompt"; then
+    if [ "$json:$input" = yes:file ]; then
+        echo '{"type":"error","message":"stream disconnected before completion: request ID 46dcb555-409b-4058-90f1-5717ac239fd1"}'
+        exit 1
+    fi
+    printf OK > "$output"
+elif [ "$json:$schema:$input" = no:yes:argument ]; then
+    cp "$fixture/valid" "$output"
+else
+    echo 'ERROR: stream disconnected before completion: request ID 46dcb555-409b-4058-90f1-5717ac239fd1' >&2
+    exit 1
+fi
+"#,
+    );
+    let status = paths.codex().unwrap().reprobe_connection(|_| {});
+    let report = status.connection_report.unwrap();
+    assert!(status.error.is_none(), "{report}");
+    let expected = ["yes no file", "no no file", "yes no argument"];
     assert_eq!(
-        fs::read_to_string(path.join("calls")).unwrap(),
-        "exec\nexec\n"
+        fs::read_to_string(path.join("groups"))
+            .unwrap()
+            .lines()
+            .take(3)
+            .collect::<Vec<_>>(),
+        expected
     );
+    assert!(!report.contains("正式 prompt 前 2000"));
+    assert!(report.contains("合并候选 · 成功"));
+    assert!(report.contains("缩小候选组合"));
+    assert!(report.contains("46dcb555-409b-4058-90f1-5717ac239fd1"));
+    assert!(report.contains("<prompt: 19 bytes>"));
+    assert!(!report.contains("Reply with OK only."));
+    assert!(!report.contains("We agreed to publish"));
+    assert!(status.connection_options.plain_output);
+    assert!(status.connection_options.prompt_argument);
+    assert!(!status.connection_options.inline_schema);
+    paths.codex().unwrap().generate(&data).unwrap();
+    let groups = fs::read_to_string(path.join("groups")).unwrap();
+    assert!(groups.ends_with("no yes argument\n"));
+}
+
+#[test]
+fn event_log_keeps_first_fifty_types_and_times_agent_message_beyond_the_window() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (_, data) = database(path, &[3000]);
+    write_fixture(path, "valid", &draft(3000, 3500, "小林"));
+    let paths = flexible_codex(
+        path,
+        r#"
+echo '{"type":"thread.started"}'
+echo '{"type":"turn.started"}'
+i=0
+while [ "$i" -lt 49 ]; do
+    echo '{"type":"item.updated","item":{"type":"reasoning","text":"私人输出"}}'
+    i=$((i + 1))
+done
+printf '%s' '{"type":"item.completed","item":{"type":"agent_message","text":"'
+sleep 0.15
+printf '%s\n' '私人输出"}}'
+sleep 0.25
+cp "$fixture/valid" "$output"
+"#,
+    );
+    paths.codex().unwrap().generate(&data).unwrap();
+    let log = fs::read_to_string(paths.root.join("bubo-codex.log")).unwrap();
+    let events = log
+        .lines()
+        .find_map(|line| line.strip_prefix("JSON 事件（前 50 条）："))
+        .unwrap();
+    let types: Vec<_> = events.split(" → ").collect();
+    assert_eq!(types.len(), 50);
+    assert_eq!(&types[..2], &["thread.started", "turn.started"]);
+    assert!(!types.contains(&"item.completed"));
+    let timing = log
+        .lines()
+        .find_map(|line| line.strip_prefix("首个 agent_message："))
+        .unwrap();
+    let seconds: f64 = timing.strip_suffix(" 秒").unwrap().parse().unwrap();
+    assert!((0.10..0.40).contains(&seconds), "{seconds}");
+    assert!(log.contains("stdin：文件"));
+    assert!(log.contains("转写文本：7 字符"));
+    assert!(log.contains("env 键名："));
+    assert!(log.contains("HOME："));
+    assert!(log.contains("-m：无"));
+    assert!(!log.contains("私人输出"));
+    assert!(!log.contains("发言 3000"));
 }
 
 #[test]

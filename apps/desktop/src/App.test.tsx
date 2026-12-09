@@ -367,9 +367,12 @@ describe('Bubo Meeting', () => {
     })
   })
 
-  it('reprobes the Codex connection and shows its progress and discovered group', async () => {
+  it('reprobes the Codex connection and shows its progress and copies the report', async () => {
     const status = { path: '/opt/test/bin/codex', version: 'codex-cli 0.173.0', source: 'auto',
       summary_profile: null, summary_profile_source: null, error_code: null, error: null }
+    const text = 'Codex 连接自检\n短 prompt · 成功\nargv：exec --json -'
+    const clipboard = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } })
     let report: (stage: SummaryStage) => void
     let finish: () => void
     const fallback = vi.mocked(invoke).getMockImplementation()!
@@ -378,7 +381,8 @@ describe('Bubo Meeting', () => {
       if (command === 'reprobe_codex') {
         report = (args as { progress: { onmessage: (stage: SummaryStage) => void } }).progress.onmessage
         return new Promise(resolve => {
-          finish = () => resolve({ ...status, summary_profile: 'respect_user_rules', summary_profile_source: 'auto' })
+          finish = () => resolve({ ...status, summary_profile: 'respect_user_rules', summary_profile_source: 'auto',
+            connection_report: text, connection_options: { plain_output: true } })
         })
       }
       return fallback(command, args)
@@ -389,11 +393,17 @@ describe('Bubo Meeting', () => {
     const button = screen.getByRole('button', { name: '重新探测连接方式' }) as HTMLButtonElement
     fireEvent.click(button)
     expect(button.disabled).toBe(true)
-    act(() => report({ trying_connection: 2 }))
-    expect(screen.getByText('正在尝试备用连接方式（第 2 组）')).toBeTruthy()
+    act(() => report({ checking_connection: 2 }))
+    expect(screen.getByText('正在自检 Codex 连接（第 2 组）')).toBeTruthy()
     act(() => finish())
     expect(await screen.findByText('纪要参数组 允许用户规则 · 自动探测')).toBeTruthy()
     expect(button.disabled).toBe(false)
+    expect(screen.getByText('普通输出')).toBeTruthy()
+    fireEvent.click(screen.getByText('查看连接自检报告'))
+    fireEvent.click(screen.getByRole('button', { name: '复制诊断文本' }))
+    expect(await screen.findByText('已复制')).toBeTruthy()
+    expect(clipboard).toHaveBeenCalledWith(text)
+    Reflect.deleteProperty(navigator, 'clipboard')
   })
 
   it('shows live levels and marks from digits or clicks while leaving text input editable', async () => {
