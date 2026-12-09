@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Bubo Meeting 使用麦克风录制会议并在本机转录。Bubo Meeting uses your microphone to record meetings and transcribe them on this device.</string>
+</dict>
+</plist>

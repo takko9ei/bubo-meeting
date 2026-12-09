@@ -3,12 +3,20 @@
 pub mod align;
 pub mod asr;
 pub mod audio;
+#[cfg(feature = "capture")]
+pub mod capture;
+pub mod export;
 pub mod model;
+#[cfg(feature = "speech")]
+mod models;
+pub mod paths;
+pub mod pipeline;
+pub mod recording;
+#[cfg(feature = "speech")]
+pub mod speech;
 pub mod store;
 
-/// macOS 采集层交付给分片写入器的 PCM 接口。
-///
-/// TODO(macOS): 用 CPAL 接入权限、设备切换和重采样，输出 16 kHz 单声道 PCM。
+/// 采集层交付给分片写入器的 16 kHz 单声道 PCM 接口。
 pub trait PcmSink {
     fn write_pcm(&mut self, samples: &[i16]) -> std::io::Result<()>;
 }
