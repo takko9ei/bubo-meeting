@@ -85,13 +85,14 @@ export function MeetingSummary({ view, enabled, pending, blocked, job, onGenerat
       <h3 id="summary-consent-title">确认生成纪要</h3>
       <p>转录文本（含发言人和时间戳）及已保存的手动笔记将通过 Codex 发送至云端推理。音频不出本机。</p>
       <div className="summary-dialog-actions">
-        <button type="button" className="quiet" autoFocus onClick={() => dialog.current?.close()}>取消</button>
+        <button type="button" className="quiet" onClick={() => dialog.current?.close()}>取消</button>
         <button type="button" className="primary" disabled={!enabled || pending || blocked}
           onClick={generate}>确认并生成</button>
       </div>
     </dialog>
     {summary && <div className="summary-content">
       {error && <p className="muted">上次生成的纪要</p>}
+      {summary.title && summary.title !== view.meeting.title && <h3 className="summary-name">{summary.title}</h3>}
       <SummarySection title="概要" items={summary.overview} />
       <SummarySection title="议题" items={summary.topics} />
       <SummarySection title="观点" items={summary.viewpoints} />

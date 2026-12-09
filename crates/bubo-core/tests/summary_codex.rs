@@ -72,7 +72,7 @@ found_approval=false
 found_json=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --output-schema) shift; test -s "$1"; grep -q '"未决问题"' "$1"; found_schema=true ;;
+    --output-schema) shift; test -s "$1"; grep -q '"未决问题"' "$1"; grep -q '"maxLength": 20' "$1"; found_schema=true ;;
     --sandbox) shift; [ "$1" = read-only ]; found_sandbox=true ;;
     'approval_policy="never"') found_approval=true ;;
     --json) found_json=true ;;
@@ -95,6 +95,7 @@ echo exec >> "$fixtures/calls"
 fn draft(start: i64, end: i64, person: &str) -> Value {
     let spans = json!([{ "开始毫秒": start, "结束毫秒": end }]);
     json!({
+        "title": "项目进展与待办",
         "概要": { "内容": "项目进展", "时间戳": spans },
         "议题": [],
         "观点": [{ "内容": "同意推进", "发言人": person, "时间戳": spans }],
@@ -130,6 +131,7 @@ fn generates_strict_json_with_notes_and_persists_checks_in_sqlite() {
     let prompt = fs::read_to_string(path.join("prompt")).unwrap();
     assert!(prompt.contains("发言 3000"));
     assert!(prompt.contains("笔记优先事项"));
+    assert_eq!(summary.title.as_deref(), Some("项目进展与待办"));
     assert!(summary.viewpoints[0].citations[0].verified);
     assert_eq!(summary.actions[0].due, None);
     assert_eq!(summary.actions[0].owner.as_deref(), Some("小林"));
@@ -267,6 +269,26 @@ esac
 }
 
 #[test]
+fn rejects_a_title_over_twenty_characters_and_retries() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (_, data) = database(path, &[3000]);
+    let mut invalid = draft(3000, 3500, "小林");
+    invalid["title"] = json!("字".repeat(21));
+    write_fixture(path, "long_title", &invalid);
+
+    let codex = fake(path, CHATGPT, r#"cp "$fixtures/long_title" "$output""#);
+    let failure = codex.generate(&data).unwrap_err();
+    assert_eq!(failure.kind, SummaryError::InvalidOutput);
+    assert!(failure.detail.contains("20 个字"));
+    assert!(
+        fs::read_to_string(path.join("prompt"))
+            .unwrap()
+            .contains("上一次返回格式有误")
+    );
+}
+
+#[test]
 fn retries_invalid_json_once_and_rejects_invalid_schema() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
@@ -378,7 +400,7 @@ fn splits_by_time_and_payload_size_and_keeps_original_merged_citations() {
     write_fixture(
         path,
         "empty",
-        &json!({"概要":{"内容":"","时间戳":[]},"议题":[],"观点":[],"结论":[],"待办":[],"未决问题":[]}),
+        &json!({"title":"会议讨论","概要":{"内容":"","时间戳":[]},"议题":[],"观点":[],"结论":[],"待办":[],"未决问题":[]}),
     );
     let codex = fake(
         path,

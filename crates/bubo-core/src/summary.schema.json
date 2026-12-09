@@ -1,8 +1,9 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["概要", "议题", "观点", "结论", "待办", "未决问题"],
+  "required": ["title", "概要", "议题", "观点", "结论", "待办", "未决问题"],
   "properties": {
+    "title": { "type": "string", "minLength": 1, "maxLength": 20 },
     "概要": { "$ref": "#/$defs/条目" },
     "议题": { "type": "array", "items": { "$ref": "#/$defs/条目" } },
     "观点": {

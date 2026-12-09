@@ -15,8 +15,15 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/002_corrections.sql"),
     include_str!("../migrations/003_summary_failures.sql"),
     include_str!("../migrations/004_summary_details_and_glossary.sql"),
+    include_str!("../migrations/005_meeting_titles_and_speaker_source.sql"),
 ];
 const DELETED_PREFIX: &str = ".deleted-meeting-";
+const DEFAULT_TITLE_PATTERN: &str =
+    "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9] 会议";
+pub const SPEAKER_COLORS: [&str; 9] = [
+    "#536a48", "#997246", "#79658e", "#417c84", "#995c5b", "#5d6e90", "#8b663d", "#615a89",
+    "#5d7270",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -99,21 +106,40 @@ impl Store {
     }
 
     pub fn create_meeting(&self, title: &str, created_at_ms: u64) -> Result<Meeting> {
-        self.connection.execute(
-            "INSERT INTO meetings(title, created_at_ms) VALUES (?1, ?2)",
+        self.insert_meeting(Some(title), created_at_ms)
+    }
+
+    pub fn create_default_meeting(&self, created_at_ms: u64) -> Result<Meeting> {
+        self.insert_meeting(None, created_at_ms)
+    }
+
+    fn insert_meeting(&self, title: Option<&str>, created_at_ms: u64) -> Result<Meeting> {
+        Ok(self.connection.query_row(
+            "INSERT INTO meetings(title, created_at_ms, title_source)
+             VALUES (COALESCE(?1, strftime('%Y-%m-%d %H:%M', ?2 / 1000, 'unixepoch', 'localtime') || ' 会议'),
+                     ?2, CASE WHEN ?1 IS NULL THEN 'auto' ELSE 'manual' END)
+             RETURNING id, title, created_at_ms, title_source",
             params![title, created_at_ms],
-        )?;
-        Ok(Meeting {
-            id: self.connection.last_insert_rowid(),
-            title: title.into(),
-            created_at_ms,
-        })
+            read_meeting,
+        )?)
+    }
+
+    pub fn rename_meeting(&self, id: MeetingId, title: &str) -> Result<Meeting> {
+        self.connection
+            .query_row(
+                "UPDATE meetings SET title=?2, title_source='manual' WHERE id=?1
+                 RETURNING id, title, created_at_ms, title_source",
+                params![id, title],
+                read_meeting,
+            )
+            .optional()?
+            .ok_or(StoreError::MeetingNotFound(id))
     }
 
     pub fn list_meetings(&self) -> Result<Vec<Meeting>> {
         select(
             &self.connection,
-            "SELECT id, title, created_at_ms FROM meetings ORDER BY created_at_ms DESC, id DESC",
+            "SELECT id, title, created_at_ms, title_source FROM meetings ORDER BY created_at_ms DESC, id DESC",
             [],
             read_meeting,
         )
@@ -121,7 +147,8 @@ impl Store {
 
     pub fn update_meeting(&self, meeting: &Meeting) -> Result<()> {
         if self.connection.execute(
-            "UPDATE meetings SET title=?1, created_at_ms=?2 WHERE id=?3",
+            "UPDATE meetings SET title_source=CASE WHEN title<>?1 THEN 'manual' ELSE title_source END,
+             title=?1, created_at_ms=?2 WHERE id=?3",
             params![meeting.title, meeting.created_at_ms, meeting.id],
         )? == 0
         {
@@ -140,7 +167,7 @@ impl Store {
         let tx = self.connection.transaction()?;
         let meeting = tx
             .query_row(
-                "SELECT id, title, created_at_ms FROM meetings WHERE id=?1",
+                "SELECT id, title, created_at_ms, title_source FROM meetings WHERE id=?1",
                 [id],
                 read_meeting,
             )
@@ -148,7 +175,7 @@ impl Store {
             .ok_or(StoreError::MeetingNotFound(id))?;
         let participants = select(
             &tx,
-            "SELECT id, meeting_id, name, color, shortcut FROM participants WHERE meeting_id=?1 ORDER BY id",
+            "SELECT id, meeting_id, name, color, shortcut, source FROM participants WHERE meeting_id=?1 ORDER BY id",
             [id],
             |row| {
                 Ok(Participant {
@@ -157,6 +184,7 @@ impl Store {
                     name: row.get(2)?,
                     color: row.get(3)?,
                     shortcut: row.get(4)?,
+                    source: NameSource::from_column(row.get_ref(5)?.as_str()?),
                 })
             },
         )?;
@@ -246,6 +274,7 @@ impl Store {
             name: name.into(),
             color: color.into(),
             shortcut,
+            source: NameSource::Manual,
         })
     }
 
@@ -351,19 +380,21 @@ impl Store {
         id: MeetingId,
         at_ms: u64,
         shortcut: u8,
-        name: &str,
-        color: &str,
     ) -> Result<Participant> {
+        if !(1..=9).contains(&shortcut) {
+            return Err(StoreError::Invalid("无效的发言人编号"));
+        }
+        let color = SPEAKER_COLORS[usize::from(shortcut - 1) % SPEAKER_COLORS.len()];
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO participants(meeting_id, name, color, shortcut) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(meeting_id, shortcut) DO NOTHING",
-            params![id, name, color, shortcut],
+            params![id, format!("发言人 {shortcut}"), color, shortcut],
         )?;
         let participant = tx.query_row(
-            "SELECT id, name, color FROM participants WHERE meeting_id=?1 AND shortcut=?2",
+            "SELECT id, name, color, source FROM participants WHERE meeting_id=?1 AND shortcut=?2",
             params![id, shortcut],
             |row| {
                 Ok(Participant {
@@ -372,6 +403,7 @@ impl Store {
                     name: row.get(1)?,
                     color: row.get(2)?,
                     shortcut: Some(shortcut),
+                    source: NameSource::from_column(row.get_ref(3)?.as_str()?),
                 })
             },
         )?;
@@ -482,13 +514,37 @@ impl Store {
         self.update_data(id, |tx| {
             require_speaker(tx, id, label)?;
             if let Some(participant) = participant {
-                tx.execute(
-                    "INSERT INTO speaker_mappings(meeting_id, speaker_label, participant_id) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(meeting_id, speaker_label) DO UPDATE SET participant_id=excluded.participant_id",
-                    params![id, label, participant],
-                )?;
+                assign_cluster(tx, id, label, participant)?;
             } else {
-                tx.execute("DELETE FROM speaker_mappings WHERE meeting_id=?1 AND speaker_label=?2", params![id, label])?;
+                tx.execute(
+                    "DELETE FROM speaker_mappings WHERE meeting_id=?1 AND speaker_label=?2",
+                    params![id, label],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn rename_speaker(&mut self, id: MeetingId, label: &str, name: &str) -> Result<()> {
+        self.update_data(id, |tx| {
+            require_speaker(tx, id, label)?;
+            let participant: Option<ParticipantId> = tx.query_row(
+                "SELECT participant_id FROM speaker_mappings WHERE meeting_id=?1 AND speaker_label=?2",
+                params![id, label],
+                |row| row.get(0),
+            ).optional()?;
+            if let Some(participant) = participant {
+                tx.execute("UPDATE participants SET name=?3 WHERE meeting_id=?1 AND id=?2",
+                    params![id, participant, name])?;
+            } else {
+                let count: usize = tx.query_row(
+                    "SELECT count(*) FROM participants WHERE meeting_id=?1", [id], |row| row.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO participants(meeting_id, name, color, source) VALUES (?1, ?2, ?3, 'auto')",
+                    params![id, name, SPEAKER_COLORS[count % SPEAKER_COLORS.len()]],
+                )?;
+                assign_cluster(tx, id, label, tx.last_insert_rowid())?;
             }
             Ok(())
         })
@@ -536,11 +592,22 @@ impl Store {
         self.update_data(id, |tx| {
             tx.execute("DELETE FROM summary_failures WHERE meeting_id=?1", [id])?;
             if let Some(summary) = summary {
+                if let Some(title) = &summary.title
+                    && !valid_summary_title(title)
+                {
+                    return Err(StoreError::Invalid("纪要标题须为 1–20 个字"));
+                }
                 tx.execute(
                     "INSERT INTO summaries(meeting_id, body_json) VALUES (?1, ?2)
                     ON CONFLICT(meeting_id) DO UPDATE SET body_json=excluded.body_json",
                     params![id, serde_json::to_string(summary)?],
                 )?;
+                if let Some(title) = &summary.title {
+                    tx.execute(
+                        "UPDATE meetings SET title=?2 WHERE id=?1 AND title_source='auto' AND title GLOB ?3",
+                        params![id, title.trim(), DEFAULT_TITLE_PATTERN],
+                    )?;
+                }
             } else {
                 tx.execute("DELETE FROM summaries WHERE meeting_id=?1", [id])?;
             }
@@ -712,6 +779,7 @@ fn read_meeting(row: &Row<'_>) -> rusqlite::Result<Meeting> {
         id: row.get(0)?,
         title: row.get(1)?,
         created_at_ms: row.get(2)?,
+        title_source: NameSource::from_column(row.get_ref(3)?.as_str()?),
     })
 }
 
@@ -870,6 +938,20 @@ fn require_speaker(connection: &Connection, id: MeetingId, label: &str) -> Resul
     Ok(())
 }
 
+fn assign_cluster(
+    tx: &Transaction<'_>,
+    id: MeetingId,
+    label: &str,
+    participant: ParticipantId,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO speaker_mappings(meeting_id, speaker_label, participant_id) VALUES (?1, ?2, ?3)
+         ON CONFLICT(meeting_id, speaker_label) DO UPDATE SET participant_id=excluded.participant_id",
+        params![id, label, participant],
+    )?;
+    Ok(())
+}
+
 fn project_words(connection: &Connection, id: MeetingId, words: &mut [Word]) -> Result<()> {
     assign_speakers(
         words,
@@ -960,6 +1042,200 @@ mod tests {
             end_ms: 100,
             confidence: Some(0.8),
         }
+    }
+
+    #[test]
+    fn summary_replaces_a_default_title_once_but_never_a_manually_saved_title() {
+        let (_dir, mut store) = setup();
+        let automatic = store.create_default_meeting(1_796_781_600_000).unwrap();
+        let manual = store.create_default_meeting(1_796_781_660_000).unwrap();
+        assert_eq!(automatic.title_source, NameSource::Auto);
+        assert!(
+            regex::Regex::new(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2} 会议$")
+                .unwrap()
+                .is_match(&automatic.title)
+        );
+        assert_ne!(automatic.title, manual.title);
+        let manual = store.rename_meeting(manual.id, &manual.title).unwrap();
+        assert_eq!(manual.title_source, NameSource::Manual);
+
+        let mut summary = Summary {
+            title: Some("项目进展".into()),
+            ..Summary::default()
+        };
+        store.set_summary(automatic.id, Some(&summary)).unwrap();
+        store.set_summary(manual.id, Some(&summary)).unwrap();
+        assert_eq!(
+            store.list_meetings().unwrap(),
+            [
+                manual.clone(),
+                Meeting {
+                    title: "项目进展".into(),
+                    ..automatic.clone()
+                }
+            ]
+        );
+        summary.title = Some("最新项目进展".into());
+        store.set_summary(automatic.id, Some(&summary)).unwrap();
+        let view = store.meeting_data(automatic.id).unwrap();
+        assert_eq!(view.meeting.title, "项目进展");
+        assert_eq!(view.summary, Some(summary));
+        assert_eq!(store.meeting_data(manual.id).unwrap().meeting, manual);
+    }
+
+    #[test]
+    fn migrates_placeholder_titles_using_creation_time_and_loads_old_summary_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("bubo.sqlite");
+        let connection = Connection::open(&database).unwrap();
+        for migration in &MIGRATIONS[..4] {
+            connection.execute_batch(migration).unwrap();
+        }
+        connection.execute_batch(
+            "PRAGMA user_version=4;
+             INSERT INTO meetings(title, created_at_ms) VALUES ('周会', 1000), ('未命名会议', 2000), (' ', 63000);
+             INSERT INTO summaries(meeting_id, body_json) VALUES
+             (1, '{\"overview\":[],\"topics\":[],\"viewpoints\":[],\"conclusions\":[],\"actions\":[],\"open_questions\":[]}');"
+        ).unwrap();
+        drop(connection);
+
+        let mut store = Store::open(database, dir.path().join("audio")).unwrap();
+        let meetings = store.list_meetings().unwrap();
+        for legacy in &meetings[..2] {
+            let expected = store.create_default_meeting(legacy.created_at_ms).unwrap();
+            assert_eq!(legacy.title, expected.title);
+            assert_eq!(legacy.title_source, NameSource::Auto);
+        }
+        assert_ne!(meetings[0].title, meetings[1].title);
+        assert_eq!(meetings[2].title, "周会");
+        assert_eq!(meetings[2].title_source, NameSource::Manual);
+        assert_eq!(store.meeting_data(1).unwrap().summary.unwrap().title, None);
+    }
+
+    #[test]
+    fn recording_creates_and_reuses_all_nine_slots() {
+        let (_dir, mut store) = setup();
+        let meeting = store.create_default_meeting(100).unwrap().id;
+        for shortcut in 1..=9 {
+            let speaker = store
+                .record_shortcut_switch(meeting, u64::from(shortcut) * 100, shortcut)
+                .unwrap();
+            assert_eq!(speaker.name, format!("发言人 {shortcut}"));
+            assert_eq!(speaker.color, SPEAKER_COLORS[usize::from(shortcut - 1)]);
+            assert_eq!(speaker.shortcut, Some(shortcut));
+            assert_eq!(speaker.source, NameSource::Manual);
+        }
+        let before = store.meeting_data(meeting).unwrap().participants;
+        let mut ninth = before[8].clone();
+        ninth.name = "小周".into();
+        store.update_participant(&ninth).unwrap();
+        assert_eq!(
+            store.record_shortcut_switch(meeting, 1000, 9).unwrap(),
+            ninth
+        );
+        for bad in [0, 10] {
+            assert!(store.record_shortcut_switch(meeting, 1100, bad).is_err());
+        }
+        assert_eq!(store.meeting_data(meeting).unwrap().participants.len(), 9);
+        let switches = store.recording_switches(meeting).unwrap();
+        assert_eq!(switches.len(), 10);
+        assert_eq!(switches[9].participant, Some(ninth.id));
+    }
+
+    #[test]
+    fn cluster_assignment_updates_all_projected_turns_and_preserves_manual_priority() {
+        let (_dir, mut store) = setup();
+        let meeting = store.create_default_meeting(100).unwrap().id;
+        let manual = store
+            .add_participant(meeting, "小林", "#536a48", Some(1))
+            .unwrap();
+        store
+            .replace_speaker_marks(
+                meeting,
+                &[SpeakerMark {
+                    participant: manual.id,
+                    start_ms: 2_000,
+                    end_ms: 2_100,
+                }],
+            )
+            .unwrap();
+        store
+            .apply_pipeline(
+                meeting,
+                4_100,
+                "test-generation",
+                vec![
+                    Word::new("前", 0, 100),
+                    Word::new("手动", 2_000, 2_100),
+                    Word::new("后", 4_000, 4_100),
+                ],
+                &[
+                    DiarizationInterval {
+                        confidence: Some(0.4),
+                        ..interval("speaker_00")
+                    },
+                    DiarizationInterval {
+                        speaker_label: "speaker_00".into(),
+                        start_ms: 2_000,
+                        end_ms: 4_100,
+                        confidence: Some(0.9),
+                    },
+                    DiarizationInterval {
+                        speaker_label: "speaker_01".into(),
+                        start_ms: 5_000,
+                        end_ms: 5_100,
+                        confidence: None,
+                    },
+                ],
+            )
+            .unwrap();
+        let transcript =
+            |store: &mut Store| crate::export::transcript(&store.meeting_data(meeting).unwrap());
+        assert_eq!(
+            transcript(&mut store)
+                .iter()
+                .map(|turn| turn.speaker_name.as_str())
+                .collect::<Vec<_>>(),
+            ["说话人 A", "小林", "说话人 A"]
+        );
+        let named = store
+            .add_participant(meeting, "小周", "#997246", Some(2))
+            .unwrap();
+        store
+            .map_speaker(meeting, "speaker_00", Some(named.id))
+            .unwrap();
+        let turns = transcript(&mut store);
+        assert_eq!(
+            turns
+                .iter()
+                .map(|turn| turn.speaker_name.as_str())
+                .collect::<Vec<_>>(),
+            ["小周", "小林", "小周"]
+        );
+        assert_eq!(
+            turns.iter().map(|turn| turn.uncertain).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+
+        store.rename_speaker(meeting, "speaker_01", "小赵").unwrap();
+        let view = store.meeting_data(meeting).unwrap();
+        let renamed = view
+            .participants
+            .iter()
+            .find(|person| person.name == "小赵")
+            .unwrap();
+        assert_eq!(renamed.source, NameSource::Auto);
+        assert_eq!(renamed.shortcut, None);
+        store
+            .merge_speakers(meeting, "speaker_00", "speaker_01")
+            .unwrap();
+        assert_eq!(
+            transcript(&mut store)
+                .iter()
+                .map(|turn| turn.speaker_name.as_str())
+                .collect::<Vec<_>>(),
+            ["小赵", "小林", "小赵"]
+        );
     }
 
     #[test]
@@ -1135,6 +1411,13 @@ mod tests {
             .replace_transcript(a.id, vec![Word::new("测试", 0, 100)])
             .unwrap();
         store.replace_diarization(a.id, &[interval("A")]).unwrap();
+        store.map_speaker(a.id, "A", Some(participant.id)).unwrap();
+        store
+            .correct_segment(a.id, 0, 100, Some(participant.id))
+            .unwrap();
+        store
+            .record_speaker_switch(a.id, 50, Some(participant.id))
+            .unwrap();
         store
             .replace_notes(
                 a.id,
@@ -1158,6 +1441,9 @@ mod tests {
             ..Summary::default()
         };
         store.set_summary(a.id, Some(&summary)).unwrap();
+        store
+            .set_summary_failure(a.id, "待重试", Some("模拟错误"))
+            .unwrap();
         let export = ExportRecord {
             filename: "record.md".into(),
             created_at_ms: 100,
@@ -1170,7 +1456,30 @@ mod tests {
         writer.finish().unwrap();
         assert_eq!(recover(&directory).unwrap().total_duration_ms, 100);
         fs::create_dir(directory.join("exports")).unwrap();
-        fs::write(directory.join("exports/record.md"), "测试").unwrap();
+        let checkpoint = directory.join("pipeline-v1/asr.json");
+        fs::create_dir(checkpoint.parent().unwrap()).unwrap();
+        fs::write(&checkpoint, r#"{"value":[{"text":"测试"}]}"#).unwrap();
+        crate::export::ExportFormat::Markdown
+            .save(
+                &store.meeting_data(a.id).unwrap(),
+                &directory.join("exports/record.md"),
+            )
+            .unwrap();
+        crate::export::ExportFormat::Json
+            .save(
+                &store.meeting_data(a.id).unwrap(),
+                &directory.join("exports/record.json"),
+            )
+            .unwrap();
+        let saved_files: Vec<_> = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert!(
+            saved_files
+                .iter()
+                .any(|path| path.extension().is_some_and(|ext| ext == "wav"))
+        );
         let snapshot = store.meeting_data(a.id).unwrap();
         assert_eq!(snapshot.summary, Some(summary));
         assert_eq!(snapshot.exports, [export]);
@@ -1193,6 +1502,16 @@ mod tests {
         store.delete_meeting(a.id).unwrap();
         store.delete_meeting(a.id).unwrap();
         assert!(!directory.exists());
+        assert!(saved_files.iter().all(|path| !path.exists()));
+        assert!(!directory.join("exports/record.md").exists());
+        assert!(!directory.join("exports/record.json").exists());
+        assert!(!checkpoint.exists());
+        assert!(
+            !store
+                .audio_root
+                .join(format!("{DELETED_PREFIX}{}", a.id))
+                .exists()
+        );
         for table in [
             "participants",
             "words",
@@ -1200,6 +1519,10 @@ mod tests {
             "diarization_intervals",
             "notes",
             "summaries",
+            "summary_failures",
+            "speaker_mappings",
+            "segment_corrections",
+            "recording_switches",
             "exports",
         ] {
             let count: u64 = store

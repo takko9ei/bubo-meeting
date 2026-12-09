@@ -1,4 +1,4 @@
-use std::{fmt::Write, io::Write as _, path::Path};
+use std::{collections::HashMap, fmt::Write, io::Write as _, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -116,18 +116,45 @@ pub fn transcript(data: &MeetingData) -> Vec<TranscriptSegment> {
 }
 
 pub(crate) fn transcript_words(data: &MeetingData, words: &[Word]) -> Vec<TranscriptSegment> {
+    let mut low_confidence = HashMap::<_, Vec<_>>::new();
+    for interval in &data.diarization_intervals {
+        if interval
+            .confidence
+            .is_some_and(|confidence| confidence < 0.5)
+        {
+            low_confidence
+                .entry(&interval.speaker_label)
+                .or_default()
+                .push(interval);
+        }
+    }
     // Keep long turns readable and expose useful ranges for reassignment.
     words
         .chunk_by(|left, right| right.start_ms.saturating_sub(left.end_ms) < 1_500)
         .flat_map(Segment::project)
-        .map(|segment| TranscriptSegment {
-            start_ms: segment.start_ms,
-            end_ms: segment.end_ms.max(segment.start_ms + 1),
-            speaker_name: speaker_name(data, segment.speaker.as_ref()),
-            speaker: segment.speaker,
-            text: join_words(&segment.words),
-            uncertain: segment.attribution == Attribution::Uncertain
-                || segment.words.iter().any(|word| !word.asr_flags.is_empty()),
+        .map(|segment| {
+            let low_confidence = match &segment.speaker {
+                Some(SpeakerId::Label(label)) => {
+                    low_confidence.get(label).is_some_and(|intervals| {
+                        intervals.iter().any(|interval| {
+                            segment.words.iter().any(|word| {
+                                word.start_ms < interval.end_ms && interval.start_ms < word.end_ms
+                            })
+                        })
+                    })
+                }
+                _ => false,
+            };
+            TranscriptSegment {
+                start_ms: segment.start_ms,
+                end_ms: segment.end_ms.max(segment.start_ms + 1),
+                speaker_name: speaker_name(data, segment.speaker.as_ref()),
+                speaker: segment.speaker,
+                text: join_words(&segment.words),
+                uncertain: segment.attribution == Attribution::Uncertain
+                    || low_confidence
+                    || segment.words.iter().any(|word| !word.asr_flags.is_empty()),
+            }
         })
         .collect()
 }
@@ -146,15 +173,26 @@ pub fn speaker_name(data: &MeetingData, speaker: Option<&SpeakerId>) -> String {
         return person.name.clone();
     }
     match speaker {
-        Some(SpeakerId::Label(label)) => match label
-            .strip_prefix("speaker_")
-            .and_then(|suffix| suffix.parse::<u32>().ok())
-        {
-            Some(number) => format!("说话人 {}", u64::from(number) + 1),
-            None => format!("说话人 {label}"),
-        },
+        Some(SpeakerId::Label(label)) => automatic_speaker_name(label),
         _ => "未标记".into(),
     }
+}
+
+pub fn automatic_speaker_name(label: &str) -> String {
+    let Some(number) = label
+        .strip_prefix("speaker_")
+        .and_then(|suffix| suffix.parse::<u32>().ok())
+    else {
+        return format!("说话人 {label}");
+    };
+    let mut number = u64::from(number) + 1;
+    let mut letters = Vec::new();
+    while number > 0 {
+        number -= 1;
+        letters.push(char::from(b'A' + (number % 26) as u8));
+        number /= 26;
+    }
+    format!("说话人 {}", letters.into_iter().rev().collect::<String>())
 }
 
 fn join_words(words: &[Word]) -> String {

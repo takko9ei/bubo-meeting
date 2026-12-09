@@ -154,7 +154,9 @@ function run(args) {
   }
   const summary = readJSON(args[1]);
   const arrays = ['议题', '观点', '结论', '待办', '未决问题'];
-  if (typeof summary?.概要?.内容 !== 'string' || !summary.概要.内容.trim() ||
+  if (typeof summary?.title !== 'string' || !summary.title.trim() ||
+      Array.from(summary.title.trim()).length > 20 || /[\r\n]/.test(summary.title) ||
+      typeof summary?.概要?.内容 !== 'string' || !summary.概要.内容.trim() ||
       !Array.isArray(summary.概要.时间戳) ||
       !summary.概要.时间戳.some(span => span.开始毫秒 === 0 && span.结束毫秒 === 8000) ||
       !arrays.every(key => Array.isArray(summary[key]))) {

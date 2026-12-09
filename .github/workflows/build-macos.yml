@@ -132,7 +132,7 @@ jobs:
               cat > smoke-input.txt
               grep -q 'We agreed to publish the documentation on Friday.' smoke-input.txt
               if [[ "$count" -lt 3 ]]; then exit 72; fi
-              printf '%s\n' '{"概要":{"内容":"周五发布文档。","时间戳":[{"开始毫秒":0,"结束毫秒":8000}]},"议题":[],"观点":[],"结论":[],"待办":[],"未决问题":[]}' > answer.json
+              printf '%s\n' '{"title":"文档发布","概要":{"内容":"周五发布文档。","时间戳":[{"开始毫秒":0,"结束毫秒":8000}]},"议题":[],"观点":[],"结论":[],"待办":[],"未决问题":[]}' > answer.json
               ;;
             *) exit 64;;
           esac

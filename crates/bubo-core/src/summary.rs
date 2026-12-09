@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     export,
-    model::{ActionItem, Citation, Summary, SummaryItem},
+    model::{ActionItem, Citation, Summary, SummaryItem, valid_summary_title},
     pipeline::Cancellation,
     store::MeetingData,
 };
@@ -123,7 +123,7 @@ impl Codex {
                 let input =
                     serde_json::to_string(&[first, second]).map_err(|_| SummaryError::Execution)?;
                 merged.push(self.request(executable, path, &format!(
-                    "合并以下连续资料的分段纪要，归并跨段议题和重复条目，保留不同观点、结论、待办和未决问题。必须原样复制所属条目的时间戳及观点发言人。不要新增引用。\n{input}"
+                    "合并以下连续资料的分段纪要，给整场会议拟一个内容标题，归并跨段议题和重复条目，保留不同观点、结论、待办和未决问题。必须原样复制所属条目的时间戳及观点发言人。不要新增引用。\n{input}"
                 ), control)?);
             }
             parts = merged;
@@ -184,10 +184,11 @@ impl Codex {
                     );
                 }
                 Ok(_) => match serde_json::from_slice::<Draft>(&payload) {
-                    Ok(draft) => {
+                    Ok(draft) if valid_summary_title(&draft.title) => {
                         self.log(None, executable.version.as_deref(), &response.metadata(""));
                         return Ok(draft);
                     }
+                    Ok(_) => "纪要标题须为 1–20 个字，且不能换行。".into(),
                     Err(error) => format!(
                         "纪要输出不符合 schema（第 {} 行，第 {} 列）。",
                         error.line(),
@@ -347,6 +348,7 @@ fn nullable<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Draft {
+    title: String,
     #[serde(rename = "概要")]
     overview: Entry,
     #[serde(rename = "议题")]
@@ -421,6 +423,7 @@ impl Draft {
                 .collect::<Result<Vec<_>, _>>()
         };
         let summary = Summary {
+            title: Some(self.title.trim().into()),
             overview: vec![item(self.overview.text, self.overview.spans, None)?],
             topics: entries(self.topics)?,
             conclusions: entries(self.conclusions)?,

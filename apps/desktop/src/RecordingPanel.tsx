@@ -3,9 +3,10 @@ import { type CaptureControl, type InputDevice, type InputLevel, type Level, typ
 
 const EMPTY_LEVELS = Array<number>(36).fill(0)
 const STATE_LABELS = { idle: '准备录音', recording: '正在录音', paused: '录音已暂停', finalizing: '正在保存录音' }
-const DEFAULT_SLOTS = [1, 2, 3]
-const SLOT_COLORS = ['#536a48', '#997246', '#79658e']
+const DEFAULT_SLOTS = [1, 2, 3, 4, 5, 6, 7, 8, 9]
 const NEUTRAL_COLOR = '#6c685c'
+
+type Slot = { number: number | null; person?: Participant }
 
 function switchTime(ms: number) {
   return ms < 3_600_000 ? timestamp(ms).slice(3) : timestamp(ms)
@@ -57,25 +58,27 @@ export function RecordingPanel({
   }, [])
 
   useEffect(() => {
-    if (!recordingNow || !shortcutsEnabled) return
+    if ((state !== 'recording' && state !== 'paused') || !shortcutsEnabled) return
     const onKey = (event: KeyboardEvent) => {
       if (event.repeat || event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
-      if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"]')) return
-      if (event.key === '0') {
+      const target = event.target instanceof Element ? event.target : null
+      if (target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), dialog, [role="menu"]')) return
+      if (event.key === ' ' && !pending && (!target?.closest('button') || target.closest('.shortcuts'))) {
+        event.preventDefault()
+        void onControl(recordingNow ? 'pause' : 'resume')
+      } else if (recordingNow && event.key === '0') {
         event.preventDefault()
         void onMark(null, elapsed)
-      } else if (/^[1-9]$/.test(event.key)) {
+      } else if (recordingNow && /^[1-9]$/.test(event.key)) {
         const shortcut = Number(event.key)
         const person = participants.find(person => person.shortcut === shortcut)
-        if (person || DEFAULT_SLOTS.includes(shortcut)) {
-          event.preventDefault()
-          void onMark(person?.id ?? null, elapsed, person ? undefined : shortcut)
-        }
+        event.preventDefault()
+        void onMark(person?.id ?? null, elapsed, person ? undefined : shortcut)
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [recordingNow, shortcutsEnabled, participants, onMark, elapsed])
+  }, [state, recordingNow, shortcutsEnabled, pending, participants, onControl, onMark, elapsed])
 
   useEffect(() => {
     if (level) setLevels(history => [...history.slice(1), level.peak])
@@ -91,20 +94,16 @@ export function RecordingPanel({
     if (timeline.current) timeline.current.scrollTop = timeline.current.scrollHeight
   }, [latest?.id])
 
-  const slots = [
-    ...participants.map((person, index) => ({
-      participant: person.id as number | null, shortcut: person.shortcut, number: person.shortcut ?? index + 1,
-      name: person.name, color: person.color,
-    })),
-    ...DEFAULT_SLOTS.filter(number => !participants.some(person => person.shortcut === number))
-      .map(number => ({ participant: null, shortcut: number, number, name: '', color: SLOT_COLORS[number - 1] })),
-  ].sort((a, b) => (a.shortcut ?? Infinity) - (b.shortcut ?? Infinity))
+  const slots: Slot[] = [
+    ...DEFAULT_SLOTS.map(number => ({ number, person: participants.find(person => person.shortcut === number) })),
+    ...participants.filter(person => person.shortcut === null).map(person => ({ number: null, person })),
+  ]
   const slotFor = (mark: LiveSwitch | undefined) => mark?.participant != null
-    ? slots.find(slot => slot.participant === mark.participant)
-      ?? slots.find(slot => mark.shortcut !== undefined && slot.shortcut === mark.shortcut)
-    : slots.find(slot => mark?.shortcut !== undefined && slot.shortcut === mark.shortcut)
-  const speakerLabel = (slot: ReturnType<typeof slotFor>) => slot ? `发言人 ${slot.number}` : '未标记'
-  const speakerName = (slot: ReturnType<typeof slotFor>) => slot?.name === speakerLabel(slot) ? '' : slot?.name
+    ? slots.find(slot => slot.person?.id === mark.participant)
+      ?? slots.find(slot => slot.number === mark.shortcut)
+    : slots.find(slot => slot.number === mark?.shortcut)
+  const speakerLabel = (slot?: Slot) => slot?.number != null ? `发言人 ${slot.number}` : slot?.person?.name ?? '未标记'
+  const speakerName = (slot?: Slot) => slot?.person?.name === speakerLabel(slot) ? '' : slot?.person?.name
   const speakerText = (slot: ReturnType<typeof slotFor>) => [speakerLabel(slot), speakerName(slot)].filter(Boolean).join(' · ')
   const currentSpeaker = slotFor(latest)
   const meterLevel = (recordingNow ? level : state === 'idle' ? testLevel : null)?.rms ?? 0
@@ -125,7 +124,7 @@ export function RecordingPanel({
       <p className="recording-state"><span className={recordingNow ? 'live-dot' : 'status-dot'} />{STATE_LABELS[state]}</p>
       <div className="timer" aria-label="录音时长">{timestamp(elapsed)}</div>
       {state !== 'idle' && <section className="current-speaker" aria-labelledby="current-speaker-label"
-        style={{ '--speaker-color': currentSpeaker?.color ?? NEUTRAL_COLOR } as CSSProperties}>
+        style={{ '--speaker-color': currentSpeaker?.person?.color ?? NEUTRAL_COLOR } as CSSProperties}>
         <p id="current-speaker-label">当前发言人</p>
         <p key={latest?.id ?? 0} className={latest && latest.id > 0 ? 'speaker-value speaker-pulse' : 'speaker-value'}>
           <strong>{speakerLabel(currentSpeaker)}</strong>
@@ -177,11 +176,14 @@ export function RecordingPanel({
       <div className="shortcuts" role="group" aria-label="发言人快捷键">
         <button type="button" disabled={!recordingNow} onClick={() => onMark(null, elapsed)}
           aria-keyshortcuts="0" aria-pressed={!currentSpeaker}><kbd>0</kbd>未标记</button>
-        {slots.map(slot => <button type="button" key={slot.shortcut ?? `participant-${slot.participant}`} disabled={!recordingNow}
-          style={{ '--speaker-color': slot.color } as CSSProperties}
-          onClick={() => onMark(slot.participant, elapsed, slot.participant === null ? slot.number : undefined)}
-          aria-keyshortcuts={slot.shortcut?.toString()} aria-pressed={slot === currentSpeaker}>
-          {slot.shortcut !== null && <kbd>{slot.shortcut}</kbd>}{speakerName(slot) || speakerLabel(slot)}
+        {slots.map(slot => <button type="button" key={slot.number ?? `participant-${slot.person?.id}`} disabled={!recordingNow}
+          className={slot.person ? 'filled-slot' : 'empty-slot'}
+          style={{ '--speaker-color': slot.person?.color ?? NEUTRAL_COLOR } as CSSProperties}
+          onClick={() => onMark(slot.person?.id ?? null, elapsed, slot.person ? undefined : slot.number ?? undefined)}
+          aria-keyshortcuts={slot.number?.toString()} aria-pressed={slot === currentSpeaker}>
+          {slot.person
+            ? <>{slot.number !== null && <kbd>{slot.number}</kbd>}{slot.person.name}</>
+            : <>按 <kbd>{slot.number}</kbd> 添加</>}
         </button>)}
       </div>
       {recordingNow && !focused && <p className="muted">点击窗口后可用数字键切换</p>}
@@ -196,6 +198,7 @@ export function RecordingPanel({
           </li>)}
         </ol> : <p className="muted">还没有发言人标记</p>}
       </section>
+      <p className="muted shortcut-help"><kbd>1–9</kbd> 切换发言人 · <kbd>0</kbd> 清除标记 · <kbd>空格</kbd> 暂停／继续</p>
     </>}
   </section>
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import {
   api, ASR_MODELS, timestamp, type AsrModel, type AudioError, type Bootstrap, type InputDevice, type Level, type LiveSwitch,
@@ -8,6 +8,7 @@ import { Notes, Participants, Transcript } from './MeetingDetails'
 import { RecordingPanel } from './RecordingPanel'
 import { Settings } from './Settings'
 import { MeetingSummary } from './MeetingSummary'
+import { DeleteMeetingDialog, MeetingMenu, NameEditor } from './MeetingControls'
 
 type SummaryJob = { meeting: number; started: number; stage: SummaryStage | null; cancelling: boolean }
 
@@ -34,7 +35,13 @@ export function App() {
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const [microphoneError, setMicrophoneError] = useState('')
-  const [creating, setCreating] = useState(false)
+  const [editing, setEditing] = useState<{ id: number; area: 'list' | 'detail' } | null>(null)
+  const [menu, setMenu] = useState<{ id: number; x: number; y: number; exporting: boolean } | null>(null)
+  const [deleting, setDeleting] = useState<{ meeting: Meeting; duration: number; trigger: HTMLElement } | null>(null)
+  const [nextFocus, setNextFocus] = useState<number | 'new' | 'detail' | null>(null)
+  const newButton = useRef<HTMLButtonElement>(null)
+  const listButtons = useRef(new Map<number, HTMLButtonElement>())
+  const detailRename = useRef<HTMLButtonElement>(null)
   const [showSettings, setShowSettings] = useState(false)
   const [reload, setReload] = useState(0)
   const [bootAttempt, setBootAttempt] = useState(0)
@@ -92,10 +99,21 @@ export function App() {
     if (selected === null) return
     let live = true
     void api.openMeeting(selected).then(data => {
-      if (live) setView(data)
+      if (live) {
+        setView(data)
+        setMeetings(list => list.map(meeting => meeting.id === data.meeting.id ? data.meeting : meeting))
+      }
     }).catch(reason => { if (live) showError(reason) })
     return () => { live = false }
   }, [selected, reload, showError])
+
+  useEffect(() => {
+    if (nextFocus === null) return
+    if (nextFocus === 'new') newButton.current?.focus()
+    else if (nextFocus === 'detail') detailRename.current?.focus()
+    else listButtons.current.get(nextFocus)?.focus()
+    setNextFocus(null)
+  }, [nextFocus])
 
   const refreshDevices = useCallback(async () => {
     try { setDevices(await api.listInputs()) } catch (reason) { showError(reason) }
@@ -135,6 +153,7 @@ export function App() {
         await api.generateSummary(meeting, stage => {
           setSummaryJob(job => job?.meeting === meeting ? { ...job, stage } : job)
         })
+        setMeetings(await api.listMeetings())
       } finally {
         setSummaryJob(null)
       }
@@ -177,6 +196,66 @@ export function App() {
   const activityMeeting = recording?.meeting ?? (activeProcessing ? progress.meeting : importing)
   const busy = activityMeeting !== null
   const currentRecording = recording?.meeting === selected ? recording : null
+  const menuMeeting = meetings.find(meeting => meeting.id === menu?.id)
+
+  function selectMeeting(id: number) {
+    setError('')
+    setMicrophoneError('')
+    setSelected(id)
+    setShowSettings(false)
+  }
+
+  function createMeeting() {
+    void run(async () => {
+      const meeting = await api.createMeeting()
+      setMeetings(list => [meeting, ...list])
+      setEditing(null)
+      selectMeeting(meeting.id)
+      setNextFocus(meeting.id)
+    })
+  }
+
+  function cancelRename() {
+    if (editing) setNextFocus(editing.area === 'list' ? editing.id : 'detail')
+    setEditing(null)
+  }
+
+  function saveTitle(id: number, name: string) {
+    void run(async () => {
+      const updated = await api.renameMeeting(id, name)
+      setMeetings(list => list.map(meeting => meeting.id === id ? updated : meeting))
+      setView(current => current?.meeting.id === id ? { ...current, meeting: updated } : current)
+      cancelRename()
+    }, true)
+  }
+
+  function closeMenu(restoreFocus: boolean) {
+    if (restoreFocus && menu) listButtons.current.get(menu.id)?.focus()
+    setMenu(null)
+  }
+
+  function requestDelete(meeting: Meeting, trigger: HTMLElement) {
+    if (pending || activityMeeting === meeting.id) return
+    void run(async () => {
+      const duration = await api.meetingAudioDuration(meeting.id)
+      setDeleting({ meeting, duration, trigger })
+    })
+  }
+
+  function confirmDelete() {
+    if (!deleting || activityMeeting === deleting.meeting.id) return
+    const id = deleting.meeting.id
+    void run(async () => {
+      await api.deleteMeeting(id)
+      const index = meetings.findIndex(meeting => meeting.id === id)
+      const adjacent = meetings[index + 1] ?? meetings[index - 1]
+      setMeetings(list => list.filter(meeting => meeting.id !== id))
+      setSelected(current => current === id ? adjacent?.id ?? null : current)
+      setEditing(current => current?.id === id ? null : current)
+      setDeleting(null)
+      setNextFocus(adjacent?.id ?? 'new')
+    })
+  }
 
   if (!bootstrap || !acknowledged) return <main className="welcome">
     <section className="welcome-body">
@@ -202,36 +281,55 @@ export function App() {
       <p className="wordmark">Bubo Meeting</p>
       <button className="quiet settings-link" type="button" aria-current={showSettings ? 'page' : undefined}
         onClick={() => { setError(''); setShowSettings(true) }}>设置</button>
-      <div className="sidebar-heading"><h2>会议</h2><button type="button" className="new-button" onClick={() => setCreating(show => !show)}
-        aria-expanded={creating} disabled={pending}>＋ 新建</button></div>
-      {creating && <form className="new-meeting" onSubmit={event => {
-        event.preventDefault()
-        const name = String(new FormData(event.currentTarget).get('name')).trim()
-        if (!name) return
-        void run(async () => {
-          const meeting = await api.createMeeting(name)
-          setMeetings(list => [meeting, ...list])
-          setSelected(meeting.id)
-          setShowSettings(false)
-          setCreating(false)
-        })
-      }}>
-        <input name="name" aria-label="会议名称" placeholder="会议名称" required maxLength={160} />
-        <div><button className="primary" disabled={pending}>创建</button>
-          <button className="quiet" type="button" onClick={() => setCreating(false)}>取消</button></div>
-      </form>}
+      <div className="sidebar-heading"><h2>会议</h2><button type="button" ref={newButton} className="new-button"
+        onClick={createMeeting} disabled={pending}>＋ 新建</button></div>
       {meetings.length === 0 && <p className="muted sidebar-empty">暂无会议</p>}
-      <nav aria-label="选择会议">{meetings.map(meeting => <button className="meeting-link" key={meeting.id}
-        type="button" aria-current={meeting.id === selected && !showSettings ? 'page' : undefined} onClick={() => {
-          setError('')
-          setMicrophoneError('')
-          setSelected(meeting.id)
-          setShowSettings(false)
-        }}>
-        <span className="meeting-link-title">{meeting.title}{activityMeeting === meeting.id && <span className="active-dot" aria-label="正在处理" />}</span>
-        <time dateTime={new Date(meeting.created_at_ms).toISOString()}>{date.format(meeting.created_at_ms)}</time>
-      </button>)}</nav>
+      <nav aria-label="选择会议">{meetings.map(meeting => <div className="meeting-list-item" key={meeting.id}>
+        {editing?.id === meeting.id && editing.area === 'list' ?
+          <NameEditor label="会议列表中的会议名称" name={meeting.title} maxLength={160} pending={pending}
+            onSave={name => saveTitle(meeting.id, name)} onCancel={cancelRename} /> :
+          <button className="meeting-link" type="button" aria-haspopup="menu"
+            aria-expanded={menu?.id === meeting.id}
+            aria-current={meeting.id === selected && !showSettings ? 'page' : undefined}
+            ref={button => { if (button) listButtons.current.set(meeting.id, button); else listButtons.current.delete(meeting.id) }}
+            onClick={() => selectMeeting(meeting.id)}
+            onDoubleClick={() => { if (!pending) setEditing({ id: meeting.id, area: 'list' }) }}
+            onContextMenu={event => {
+              event.preventDefault()
+              setMenu({ id: meeting.id, x: event.clientX, y: event.clientY, exporting: false })
+            }}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.repeat) return
+              if (event.key === 'Delete' || event.key === 'Backspace') {
+                event.preventDefault()
+                requestDelete(meeting, event.currentTarget)
+              } else if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
+                event.preventDefault()
+                const bounds = event.currentTarget.getBoundingClientRect()
+                setMenu({ id: meeting.id, x: bounds.left, y: bounds.bottom, exporting: false })
+              }
+            }}>
+            <span className="meeting-link-title">{meeting.title}{activityMeeting === meeting.id && <span className="active-dot" aria-label="正在处理" />}</span>
+            <time dateTime={new Date(meeting.created_at_ms).toISOString()}>{date.format(meeting.created_at_ms)}</time>
+          </button>}
+      </div>)}</nav>
     </aside>
+    {menu && menuMeeting && <MeetingMenu key={menu.id} meeting={menuMeeting} x={menu.x} y={menu.y} exporting={menu.exporting}
+      disabled={pending} deleteDisabled={activityMeeting === menu.id} onClose={closeMenu}
+      onToggleExports={exporting => setMenu(current => current && { ...current, exporting })}
+      onRename={() => { closeMenu(false); setEditing({ id: menu.id, area: 'list' }) }}
+      onExport={format => { closeMenu(true); void run(() => api.exportMeeting(menu.id, format)) }}
+      onDelete={() => {
+        closeMenu(true)
+        const trigger = listButtons.current.get(menu.id)
+        if (trigger) requestDelete(menuMeeting, trigger)
+      }} />}
+    {deleting && <DeleteMeetingDialog meeting={deleting.meeting} duration={deleting.duration} pending={pending}
+      error={error} onConfirm={confirmDelete} onCancel={() => {
+        deleting.trigger.focus()
+        setDeleting(null)
+        setError('')
+      }} />}
     <main className="main-pane">
       {error && <div className="error-banner" role="alert"><span>{error}</span><button type="button" className="quiet" onClick={() => setError('')}>关闭</button></div>}
       {microphoneError && <div className="error-banner microphone-error" role="alert">
@@ -256,7 +354,12 @@ export function App() {
           level={level?.meeting === selected ? level : null} progress={progress?.meeting === selected ? progress : null}
           importing={importing === selected} devices={devices} run={run} runAudio={runAudio} refreshDevices={refreshDevices}
           onMark={markSpeaker} switches={switches} busy={busy} pending={pending} asrModel={bootstrap.asr_model}
-          shortcutsEnabled={!showSettings}
+          shortcutsEnabled={!showSettings && !deleting && !menu}
+          renameButton={detailRename}
+          renaming={editing?.id === open.meeting.id && editing.area === 'detail'}
+          onRename={() => setEditing({ id: open.meeting.id, area: 'detail' })}
+          onSaveTitle={name => saveTitle(open.meeting.id, name)}
+          onCancelRename={cancelRename}
           onImport={async () => {
             const id = open.meeting.id
             await run(async () => {
@@ -264,21 +367,15 @@ export function App() {
               try { await api.importAudio(id) } finally { setImporting(null) }
             }, true)
           }}
-          onDelete={() => run(async () => {
-            const id = open.meeting.id
-            await api.deleteMeeting(id)
-            const next = meetings.filter(meeting => meeting.id !== id)
-            setMeetings(next)
-            setSelected(current => current === id ? next[0]?.id ?? null : current)
-          })} />
+          onDelete={trigger => requestDelete(open.meeting, trigger)} />
         : <section className="empty-meetings">
           <h1>{selected === null ? '会议记录' : '正在打开会议…'}</h1>
-          {selected === null && <button type="button" className="primary" onClick={() => setCreating(true)}>新建会议</button>}
+          {selected === null && <button type="button" className="primary" disabled={pending} onClick={createMeeting}>新建会议</button>}
           {selected !== null && error && <button type="button" onClick={refresh}>重新打开</button>}
         </section>}
       </div>
     </main>
-    <aside className="notes-pane" aria-label="笔记与参会者">
+    <aside className="notes-pane" aria-label="笔记与发言人">
       {open && <div className="meeting-aside" hidden={showSettings} key={open.meeting.id}>
         <Notes view={open} pending={pending} run={run} />
         <MeetingSummary view={open} enabled={bootstrap.summary_enabled}
@@ -298,7 +395,7 @@ export function App() {
 
 function MeetingPane({
   view, recording, level, progress, importing, devices, run, runAudio, refreshDevices, busy, pending, switches, onMark, onImport, onDelete,
-  asrModel, shortcutsEnabled,
+  asrModel, shortcutsEnabled, renameButton, renaming, onRename, onSaveTitle, onCancelRename,
 }: {
   view: MeetingView
   recording: Recording | null
@@ -314,14 +411,18 @@ function MeetingPane({
   switches: LiveSwitch[]
   onMark: (participant: number | null, at_ms: number, shortcut?: number) => Promise<void>
   onImport: () => Promise<void>
-  onDelete: () => Promise<boolean>
+  onDelete: (trigger: HTMLElement) => void
   asrModel: AsrModel
   shortcutsEnabled: boolean
+  renameButton: RefObject<HTMLButtonElement | null>
+  renaming: boolean
+  onRename: () => void
+  onSaveTitle: (name: string) => void
+  onCancelRename: () => void
 }) {
   const [language, setLanguage] = useState('auto')
   const [speakers, setSpeakers] = useState('')
   const [fresh, setFresh] = useState(false)
-  const [confirmDelete, setConfirmDelete] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const meeting = view.meeting.id
   const audio = view.audio.chunks.length > 0
@@ -330,8 +431,12 @@ function MeetingPane({
   return <div className="meeting-content">
     <header className="meeting-header">
       <time dateTime={new Date(view.meeting.created_at_ms).toISOString()}>{date.format(view.meeting.created_at_ms)}</time>
-      <h1>{view.meeting.title}</h1>
+      {renaming ?
+        <NameEditor label="会议标题" name={view.meeting.title} maxLength={160} pending={pending}
+          onSave={onSaveTitle} onCancel={onCancelRename} /> :
+        <h1 onDoubleClick={() => { if (!pending) onRename() }}>{view.meeting.title}</h1>}
       <div className="meeting-actions">
+        <button type="button" className="quiet" ref={renameButton} disabled={pending || renaming} onClick={onRename}>重命名</button>
         <label className="sr-only" htmlFor="export-format">导出会议</label>
         <select id="export-format" value="" disabled={pending} onChange={event => {
           const format = event.target.value as SaveFormat
@@ -339,13 +444,8 @@ function MeetingPane({
         }}>
           <option value="">导出</option><option value="markdown">Markdown</option><option value="txt">TXT</option><option value="json">JSON</option>
         </select>
-        <button type="button" className="quiet" disabled={pending || protectedMeeting} onClick={() => setConfirmDelete(show => !show)}>删除会议</button>
+        <button type="button" className="quiet" disabled={pending || protectedMeeting} onClick={event => onDelete(event.currentTarget)}>删除会议</button>
       </div>
-      {confirmDelete && <div className="delete-confirm" role="group" aria-label="确认删除">
-        <p>删除会议及其本地录音、转录稿和笔记？</p>
-        <button className="danger" type="button" disabled={pending || protectedMeeting} onClick={() => onDelete()}>确认删除</button>
-        <button type="button" className="quiet" onClick={() => setConfirmDelete(false)}>取消</button>
-      </div>}
     </header>
     {recording || (!audio && !importing) ? <RecordingPanel recording={recording} level={level} devices={devices}
       participants={view.participants} switches={recording ? switches : []} blocked={busy && !recording} pending={pending}
