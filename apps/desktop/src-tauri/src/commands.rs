@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
@@ -15,17 +16,12 @@ use bubo_core::{
     pipeline::{Cancellation, Progress, ProgressTracker, Stage},
     recording::{Level, RecordingState},
     speech::{self, SpeechError, SpeechOptions},
-    store::{ExportRecord, MeetingData, Store},
+    store::{ExportRecord, MeetingData, SPEAKER_COLORS, Store},
     summary::{CodexStatus, SummaryError, SummaryStage},
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
-
-const SPEAKER_COLORS: [&str; 9] = [
-    "#536a48", "#997246", "#79658e", "#417c84", "#995c5b", "#5d6e90", "#8b663d", "#615a89",
-    "#5d7270",
-];
 
 pub struct Desktop {
     pub paths: AppPaths,
@@ -40,6 +36,7 @@ pub struct Activity {
     processing: Option<Processing>,
     importing: Option<MeetingId>,
     summarizing: Option<Summarizing>,
+    probing_codex: bool,
 }
 
 struct Summarizing {
@@ -129,8 +126,15 @@ pub struct MeetingView {
     #[serde(flatten)]
     data: MeetingData,
     segments: Vec<TranscriptSegment>,
+    automatic_speakers: Vec<AutomaticSpeaker>,
     audio: AudioManifest,
     summary_error_detail: Option<String>,
+}
+
+#[derive(Serialize)]
+struct AutomaticSpeaker {
+    label: String,
+    name: String,
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -309,6 +313,29 @@ pub async fn codex_status(app: AppHandle) -> Result<CodexStatus> {
     .map_err(display)?
 }
 
+#[tauri::command]
+pub async fn reprobe_codex(app: AppHandle, progress: Channel<SummaryStage>) -> Result<CodexStatus> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let codex = {
+            let mut activity = state.activity()?;
+            if activity.summarizing.is_some() || activity.probing_codex {
+                return Err("Codex 正在运行，请稍后重新探测".into());
+            }
+            let codex = state.paths.codex().map_err(display)?;
+            activity.probing_codex = true;
+            codex
+        };
+        let status = codex.reprobe_connection(|stage| {
+            let _ = progress.send(stage);
+        });
+        state.activity()?.probing_codex = false;
+        Ok(status)
+    })
+    .await
+    .map_err(display)?
+}
+
 fn probe_codex(app: AppHandle) {
     tauri::async_runtime::spawn_blocking(move || {
         if let Ok(codex) = app.state::<Desktop>().paths.codex() {
@@ -365,6 +392,9 @@ pub async fn generate_summary(
             activity.require_meeting_idle(meeting)?;
             if activity.summarizing.is_some() {
                 return Err("另一份纪要正在生成，请稍后重试".into());
+            }
+            if activity.probing_codex {
+                return Err("正在探测 Codex 连接方式，请稍后生成纪要".into());
             }
             if !state.summary_enabled()? {
                 return Err("纪要功能已关闭".into());
@@ -447,19 +477,70 @@ pub fn open_meeting(state: State<'_, Desktop>, meeting: MeetingId) -> Result<Mee
     }
     let data = store.meeting_data(meeting).map_err(display)?;
     let segments = export::transcript(&data);
+    let automatic_speakers = data
+        .diarization_intervals
+        .iter()
+        .map(|interval| &interval.speaker_label)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|label| AutomaticSpeaker {
+            label: label.clone(),
+            name: export::automatic_speaker_name(label),
+        })
+        .collect();
     Ok(MeetingView {
         data,
         segments,
+        automatic_speakers,
         audio,
         summary_error_detail: store.summary_error_detail(meeting).map_err(display)?,
     })
 }
 
 #[tauri::command]
-pub fn create_meeting(state: State<'_, Desktop>, name: String) -> Result<Meeting> {
+pub fn create_meeting(state: State<'_, Desktop>) -> Result<Meeting> {
     state
         .store()?
-        .create_meeting(title(&name)?, now())
+        .create_default_meeting(now())
+        .map_err(display)
+}
+
+#[tauri::command]
+pub fn rename_meeting(
+    state: State<'_, Desktop>,
+    meeting: MeetingId,
+    name: String,
+) -> Result<Meeting> {
+    let name = title(&name)?;
+    if name.chars().count() > 160 {
+        return Err("会议名称不能超过 160 个字".into());
+    }
+    state
+        .store()?
+        .rename_meeting(meeting, name)
+        .map_err(display)
+}
+
+#[tauri::command]
+pub fn meeting_audio_duration(state: State<'_, Desktop>, meeting: MeetingId) -> Result<u64> {
+    let activity = state.activity()?;
+    activity.require_meeting_idle(meeting)?;
+    let directory = state.store()?.meeting_directory(meeting).map_err(display)?;
+    audio_status(&directory).map(|audio| audio.total_duration_ms)
+}
+
+#[tauri::command]
+pub fn rename_speaker(
+    state: State<'_, Desktop>,
+    meeting: MeetingId,
+    label: String,
+    name: String,
+) -> Result<()> {
+    let activity = state.activity()?;
+    activity.require_meeting_idle(meeting)?;
+    state
+        .store()?
+        .rename_speaker(meeting, &label, title(&name)?)
         .map_err(display)
 }
 
@@ -608,15 +689,9 @@ pub fn mark_speaker(
     let at_ms = handle.elapsed_ms();
     let mut store = state.store()?;
     let resolved = match shortcut {
-        Some(number @ 1..=3) if participant.is_none() => Some(
+        Some(number) if participant.is_none() => Some(
             store
-                .record_shortcut_switch(
-                    meeting,
-                    at_ms,
-                    number,
-                    &format!("发言人 {number}"),
-                    SPEAKER_COLORS[usize::from(number - 1)],
-                )
+                .record_shortcut_switch(meeting, at_ms, number)
                 .map_err(display)?,
         ),
         Some(_) => return Err("无效的发言人编号".into()),

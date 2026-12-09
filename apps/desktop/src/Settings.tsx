@@ -1,13 +1,17 @@
 import { useEffect, useState } from 'react'
-import { api, ASR_MODELS, type AsrModel, type CodexStatus, type Preferences } from './api'
+import { api, ASR_MODELS, summaryStageLabel, type AsrModel, type CodexStatus, type Preferences, type SummaryStage } from './api'
 
 const codexSources = { auto: '自动探测', bridge: '桥接脚本', manual: '手动指定' }
 const summaryProfiles = {
-  default: '默认参数',
+  default: '旧版默认参数',
   user_config: '允许用户配置',
   default_sandbox: '允许用户配置，使用默认沙箱',
   default_provider: '允许用户配置，使用默认沙箱和提供方',
+  respect_user_config: '默认参数',
+  respect_user_rules: '允许用户规则',
+  minimal: '最小参数',
 }
+const profileSources = { auto: '自动探测', bridge: '桥接脚本验证' }
 const codexStates: Record<string, string> = {
   CODEX_UNAVAILABLE: '未找到 Codex', NOT_LOGGED_IN: '未登录', TIMEOUT: '检查超时',
 }
@@ -27,15 +31,19 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
   const [glossary, setGlossary] = useState(preferences.glossary.join('\n'))
   const [check, setCheck] = useState(0)
   const [status, setStatus] = useState<CodexStatus | null>(null)
+  const [probeStage, setProbeStage] = useState<SummaryStage | null>(null)
+  const [probeError, setProbeError] = useState('')
   const [saved, setSaved] = useState(false)
 
   useEffect(() => {
     let current = true
     setStatus(null)
+    setProbeError('')
     void api.codexStatus().then(result => {
       if (current) setStatus(result)
     }).catch(reason => {
-      if (current) setStatus({ error: String(reason), path: null, version: null, source: null, summary_profile: null, error_code: null })
+      if (current) setStatus({ error: String(reason), path: null, version: null, source: null,
+        summary_profile: null, summary_profile_source: null, error_code: null, error_detail: null })
     })
     return () => { current = false }
   }, [check])
@@ -56,6 +64,18 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
     }
   }
 
+  async function reprobe() {
+    setProbeError('')
+    setProbeStage('preflight')
+    try {
+      setStatus(await api.reprobeCodex(setProbeStage))
+    } catch (reason) {
+      setProbeError(String(reason))
+    } finally {
+      setProbeStage(null)
+    }
+  }
+
   return <section className="meeting-content settings-pane" aria-labelledby="settings-title">
     <header className="meeting-header"><h1 id="settings-title">设置</h1></header>
     <label htmlFor="asr-model">ASR 模型</label>
@@ -69,19 +89,28 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
       <label htmlFor="codex-path">Codex CLI 路径</label>
       <input id="codex-path" value={path} placeholder="留空自动查找"
         disabled={pending} onChange={event => { setPath(event.target.value); setSaved(false) }} />
-      <div role="status" className={`codex-status ${status?.error ? 'job-error' : ''}`}>
-        {status ? <>
+      <div role="status" className={`codex-status ${!probeStage && status?.error ? 'job-error' : ''}`}>
+        {probeStage ? summaryStageLabel(probeStage) : status ? <>
           <strong>{status.error ? codexStates[status.error_code ?? ''] ?? '调用异常' : '已连接'}</strong>
           {status.version && <div>版本 <code>{status.version}</code></div>}
           {status.source && <div>来源 {codexSources[status.source]}</div>}
           {status.path && <div>实际路径 <code>{status.path}</code></div>}
-          <div>纪要参数组 {summaryProfiles[status.summary_profile ?? 'default']}
-            {' · '}{status.summary_profile ? '桥接脚本验证' : '应用默认'}</div>
+          <div>纪要参数组 {summaryProfiles[status.summary_profile ?? 'respect_user_config']}
+            {' · '}{status.summary_profile_source ? profileSources[status.summary_profile_source] : '应用默认'}</div>
           {status.error && <div>{status.error}</div>}
         </> : '正在检查 Codex…'}
       </div>
-      <div><button type="button" disabled={pending} onClick={() => setCheck(value => value + 1)}>重新检查</button></div>
-      <label htmlFor="summary-timeout">纪要生成总超时（秒）</label>
+      {probeError && <p role="alert" className="job-error">{probeError}</p>}
+      {!probeStage && status?.error_detail && <details className="summary-error-detail">
+        <summary>查看错误详情</summary>
+        <pre>{status.error_detail}</pre>
+      </details>}
+      <div className="settings-actions">
+        <button type="button" disabled={pending || !!probeStage} onClick={() => setCheck(value => value + 1)}>重新检查</button>
+        <button type="button" disabled={pending || !!probeStage || !status} onClick={() => void reprobe()}>重新探测连接方式</button>
+      </div>
+      <p className="muted">重新探测使用公开样本。桥接脚本用于高级诊断，一般无需运行。</p>
+      <label htmlFor="summary-timeout">每组纪要生成超时（秒）</label>
       <input id="summary-timeout" type="number" min={1} max={4294967295} step={1} required
         value={timeout} disabled={pending} onChange={event => { setTimeoutSeconds(event.target.value); setSaved(false) }} />
       <h2>转录</h2>
@@ -94,7 +123,7 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
         onChange={event => { setGlossary(event.target.value); setSaved(false) }} />
       <p id="glossary-hint" className="muted">每行一词。保存后用于下次转录，随转录稿保存并包含在 JSON 导出中。</p>
       <div className="settings-actions">
-        <button type="submit" className="primary" disabled={pending || !changed}>保存设置</button>
+        <button type="submit" className="primary" disabled={pending || !!probeStage || !changed}>保存设置</button>
         <button type="button" onClick={onClose}>返回会议</button>
       </div>
       {saved && <span role="status">设置已保存</span>}

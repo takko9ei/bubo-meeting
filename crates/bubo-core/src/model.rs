@@ -20,6 +20,23 @@ pub enum Attribution {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum NameSource {
+    Auto,
+    #[default]
+    Manual,
+}
+
+impl NameSource {
+    pub(crate) fn from_column(value: &str) -> Self {
+        match value {
+            "auto" => Self::Auto,
+            _ => Self::Manual,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TimestampPrecision {
     #[default]
     Unknown,
@@ -40,6 +57,8 @@ pub struct Meeting {
     pub id: MeetingId,
     pub title: String,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub title_source: NameSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +68,8 @@ pub struct Participant {
     pub name: String,
     pub color: String,
     pub shortcut: Option<u8>,
+    #[serde(default)]
+    pub source: NameSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,10 +179,16 @@ pub struct ActionItem {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub overview: Vec<SummaryItem>,
     pub topics: Vec<SummaryItem>,
     pub viewpoints: Vec<SummaryItem>,
     pub conclusions: Vec<SummaryItem>,
     pub actions: Vec<ActionItem>,
     pub open_questions: Vec<SummaryItem>,
+}
+
+pub(crate) fn valid_summary_title(title: &str) -> bool {
+    !title.trim().is_empty() && title.chars().count() <= 20 && !title.chars().any(char::is_control)
 }

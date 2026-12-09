@@ -1,7 +1,9 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 
-export type Meeting = { id: number; title: string; created_at_ms: number }
-export type Participant = { id: number; name: string; shortcut: number | null; color: string }
+type NameSource = 'auto' | 'manual'
+export type Meeting = { id: number; title: string; created_at_ms: number; title_source: NameSource }
+export type Participant = { id: number; name: string; shortcut: number | null; color: string; source: NameSource }
+export type AutomaticSpeaker = { label: string; name: string }
 export type Segment = {
   start_ms: number
   end_ms: number
@@ -16,6 +18,7 @@ export type SummaryItem = {
   citations: { start_ms: number; end_ms: number; verified: boolean }[]
 }
 export type Summary = {
+  title?: string
   overview: SummaryItem[]
   topics: SummaryItem[]
   viewpoints: SummaryItem[]
@@ -33,7 +36,7 @@ export type MeetingView = {
   summary_error_detail?: string | null
   glossary: string[]
   speaker_mappings: Record<string, number>
-  diarization_intervals: { speaker_label: string }[]
+  automatic_speakers: AutomaticSpeaker[]
   audio: { total_duration_ms: number; chunks: unknown[] }
 }
 export type InputDevice = { id: string; name: string; is_default: boolean }
@@ -73,15 +76,26 @@ export type Preferences = {
   glossary: string[]
 }
 
-export type SummaryStage = 'preflight' | 'waiting_for_model' | 'checking_citations'
+export type SummaryStage = 'preflight' | 'waiting_for_model' | 'checking_citations' | { trying_connection: number }
+
+const summaryStageLabels = {
+  preflight: '预检中', waiting_for_model: '等待模型', checking_citations: '校验引用',
+}
+
+export function summaryStageLabel(stage: SummaryStage) {
+  return typeof stage === 'string' ? summaryStageLabels[stage] : `正在尝试备用连接方式（第 ${stage.trying_connection} 组）`
+}
 
 export type CodexStatus = {
   path: string | null
   version: string | null
   source: 'auto' | 'bridge' | 'manual' | null
-  summary_profile: 'default' | 'user_config' | 'default_sandbox' | 'default_provider' | null
+  summary_profile: 'default' | 'user_config' | 'default_sandbox' | 'default_provider' |
+    'respect_user_config' | 'respect_user_rules' | 'minimal' | null
+  summary_profile_source: 'auto' | 'bridge' | null
   error_code: string | null
   error: string | null
+  error_detail: string | null
 }
 
 export type AsrModel = 'large_v3_turbo' | 'base'
@@ -98,6 +112,8 @@ export const api = {
   setSummaryEnabled: (enabled: boolean) => invoke("set_summary_enabled", { enabled }),
   setPreferences: (preferences: Preferences) => invoke<Preferences>('set_preferences', { preferences }),
   codexStatus: () => invoke<CodexStatus>('codex_status'),
+  reprobeCodex: (onProgress: (stage: SummaryStage) => void) =>
+    invoke<CodexStatus>('reprobe_codex', { progress: new Channel(onProgress) }),
   setAsrModel: (model: AsrModel) => invoke('set_asr_model', { model }),
   generateSummary: (meeting: number, onProgress: (stage: SummaryStage) => void) =>
     invoke('generate_summary', { meeting, consent: true, progress: new Channel(onProgress) }),
@@ -105,7 +121,9 @@ export const api = {
   acceptPrivacy: () => invoke('accept_privacy'),
   listMeetings: () => invoke<Meeting[]>('list_meetings'),
   openMeeting: (meeting: number) => invoke<MeetingView>('open_meeting', { meeting }),
-  createMeeting: (name: string) => invoke<Meeting>('create_meeting', { name }),
+  createMeeting: () => invoke<Meeting>('create_meeting'),
+  renameMeeting: (meeting: number, name: string) => invoke<Meeting>('rename_meeting', { meeting, name }),
+  meetingAudioDuration: (meeting: number) => invoke<number>('meeting_audio_duration', { meeting }),
   deleteMeeting: (meeting: number) => invoke('delete_meeting', { meeting }),
   listInputs: () => invoke<InputDevice[]>('list_inputs'),
   record: (meeting: number, device: string | null) => invoke('start_recording', { meeting, device }),
@@ -133,7 +151,8 @@ export const api = {
     invoke('rename_participant', { meeting, participant, name }),
   correctSegment: (meeting: number, segment: Segment, participant: number | null) =>
     invoke('correct_segment', { meeting, startMs: segment.start_ms, endMs: segment.end_ms, participant }),
-  mapSpeaker: (meeting: number, label: string, participant: number | null) =>
+  renameSpeaker: (meeting: number, label: string, name: string) => invoke('rename_speaker', { meeting, label, name }),
+  assignSpeaker: (meeting: number, label: string, participant: number | null) =>
     invoke('map_speaker', { meeting, label, participant }),
   mergeSpeakers: (meeting: number, source: string, target: string) =>
     invoke('merge_speakers', { meeting, source, target }),
@@ -145,9 +164,4 @@ export function timestamp(ms: number) {
   const seconds = Math.floor(ms / 1000)
   return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
     .map(value => String(value).padStart(2, '0')).join(':')
-}
-
-export function speakerLabel(label: string) {
-  const match = /^speaker_(\d+)$/.exec(label)
-  return match ? `说话人 ${Number(match[1]) + 1}` : `说话人 ${label}`
 }

@@ -19,6 +19,7 @@ pub use discovery::CodexSource;
 pub(super) use discovery::Environment;
 use discovery::resolve;
 pub(crate) use discovery::{BRIDGE_FILE, has_current_runtime};
+use profile::DetectedProfile;
 pub use profile::SummaryProfile;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -28,12 +29,11 @@ const LOG_BYTES: u64 = 8_192;
 const STREAM_LIMIT: u64 = 4 * 1024 * 1024;
 const STDOUT_DETAIL_LINES: usize = 5;
 const SUMMARY_STAGE: &str = "生成纪要";
+const DETECTED_PROFILE_FILE: &str = "codex-summary-profile.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SummaryError {
-    #[error(
-        "找不到 Codex CLI 或无法启动。请在终端安装 Codex，在设置中填写绝对路径，或运行 bubo-codex-setup.command"
-    )]
+    #[error("找不到 Codex CLI 或无法启动。请确认 Codex 已安装，或在设置中填写绝对路径")]
     Missing,
     #[error("Codex CLI 尚未使用 ChatGPT 登录。请在终端运行 codex login 后重新检查")]
     LoggedOut,
@@ -103,6 +103,7 @@ pub struct SummaryFailure {
     pub kind: SummaryError,
     pub detail: String,
     pub(super) log_detail: String,
+    pub(super) retry_connection: bool,
 }
 
 impl SummaryFailure {
@@ -112,6 +113,7 @@ impl SummaryFailure {
             kind,
             log_detail: detail.clone(),
             detail,
+            retry_connection: false,
         }
     }
 
@@ -144,8 +146,10 @@ pub struct CodexStatus {
     pub version: Option<String>,
     pub source: Option<CodexSource>,
     pub summary_profile: Option<SummaryProfile>,
+    pub summary_profile_source: Option<CodexSource>,
     pub error_code: Option<&'static str>,
     pub error: Option<String>,
+    pub error_detail: Option<String>,
 }
 
 #[derive(Clone)]
@@ -215,7 +219,6 @@ impl Codex {
         let mut environment = resolved.environment.with_bridge(bridge_environment);
         status.path = Some(resolved.environment.path.clone());
         status.source = Some(resolved.source);
-        status.summary_profile = environment.summary_profile;
         let version = |environment: &Environment| {
             let mut command = environment.command(directory.path());
             command.arg("--version");
@@ -246,7 +249,6 @@ impl Codex {
                         environment = resolved.environment.clone();
                         status.path = Some(resolved.environment.path.clone());
                         status.source = Some(resolved.source);
-                        status.summary_profile = environment.summary_profile;
                         version(&environment)?
                     }
                     _ => return Err(first),
@@ -255,6 +257,7 @@ impl Codex {
             result => result?,
         };
         status.version = Some(detected_version.clone());
+        self.read_summary_profile(&environment, status);
         resolved.environment.version = Some(detected_version.clone());
         environment.version = Some(detected_version);
         if let Some(root) = root {
@@ -279,6 +282,48 @@ impl Codex {
         }
         self.log(None, status.version.as_deref(), &response.metadata(""));
         Ok(environment)
+    }
+
+    fn read_summary_profile(&self, environment: &Environment, status: &mut CodexStatus) {
+        if let Some(saved) = self
+            .storage
+            .as_ref()
+            .and_then(|root| {
+                discovery::read_json::<DetectedProfile>(&root.join(DETECTED_PROFILE_FILE))
+            })
+            .filter(|saved| {
+                saved.path == environment.path
+                    && saved.bridge_profile == environment.summary_profile
+            })
+        {
+            status.summary_profile = Some(saved.profile);
+            status.summary_profile_source = Some(CodexSource::Auto);
+        } else {
+            status.summary_profile = environment.summary_profile;
+            status.summary_profile_source =
+                environment.summary_profile.map(|_| CodexSource::Bridge);
+        }
+    }
+
+    pub(super) fn save_summary_profile(
+        &self,
+        environment: &Environment,
+        profile: SummaryProfile,
+        status: &mut CodexStatus,
+    ) -> Result<(), SummaryFailure> {
+        if let Some(root) = &self.storage {
+            discovery::write_json(
+                &root.join(DETECTED_PROFILE_FILE),
+                &DetectedProfile {
+                    path: environment.path.clone(),
+                    bridge_profile: environment.summary_profile,
+                    profile,
+                },
+            )?;
+        }
+        status.summary_profile = Some(profile);
+        status.summary_profile_source = Some(CodexSource::Auto);
+        Ok(())
     }
 
     pub(super) fn log_elapsed<T>(
@@ -448,7 +493,7 @@ impl Invocation {
         let status = child.wait().ok();
         let stdout = read_tail(&mut stdout, STREAM_LIMIT).unwrap_or_default();
         let stderr = read_tail(&mut stderr, LOG_BYTES).unwrap_or_default();
-        Err(SummaryFailure::new(
+        let mut error = SummaryFailure::new(
             failure.0,
             &metadata(
                 stage,
@@ -460,7 +505,12 @@ impl Invocation {
                 proxy_injected,
             ),
         )
-        .with_stdout(stage, &stdout))
+        .with_stdout(stage, &stdout);
+        error.retry_connection = stage == SUMMARY_STAGE
+            && error.kind == SummaryError::Timeout
+            && stdout.is_empty()
+            && stderr.is_empty();
+        Err(error)
     }
 
     fn error_events(&self) -> impl Iterator<Item = String> + '_ {
@@ -505,7 +555,15 @@ impl Invocation {
     }
 
     pub(super) fn failure(&self, kind: SummaryError, note: &str) -> SummaryFailure {
-        SummaryFailure::new(kind, &self.metadata(note)).with_stdout(self.stage, &self.stdout)
+        let mut error =
+            SummaryFailure::new(kind, &self.metadata(note)).with_stdout(self.stage, &self.stdout);
+        error.retry_connection = self.stage == SUMMARY_STAGE
+            && kind == SummaryError::Execution
+            && !self.status.success()
+            && self
+                .error_events()
+                .any(|message| stream_disconnected(&message));
+        error
     }
 
     pub(super) fn metadata(&self, note: &str) -> String {
@@ -532,6 +590,26 @@ fn error_event(event: &serde_json::Value) -> Option<(&str, &str)> {
     Some((kind, message.as_str()?))
 }
 
+fn stream_disconnected(message: &str) -> bool {
+    static DISCONNECT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bstream[-_\s]+(?:was\s+)?disconnect(?:ed|ion)?\b|\bstream (?:closed|ended) before completion\b|\bdisconnect(?:ed|ion)? (?:from|in) (?:the )?(?:response )?stream\b|响应流断开").unwrap()
+    });
+    DISCONNECT.is_match(message)
+}
+
+fn redact_error_event(message: &str) -> String {
+    static BEARER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)\b(bearer[ \t]+)[a-z0-9._~+/=-]+").unwrap());
+    static QUERY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)([a-z][a-z0-9+.-]*://[^\s<>"'?`]+\?)[^\s<>"'#`]+"#).unwrap()
+    });
+    static HEX: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)(?:0x)?[0-9a-f]{24,}").unwrap());
+    let message = QUERY.replace_all(message, "${1}[已遮蔽]");
+    let message = BEARER.replace_all(&message, "${1}[已遮蔽]");
+    HEX.replace_all(&message, "[已遮蔽]").into_owned()
+}
+
 fn stdout_detail(stdout: &str) -> String {
     let mut detail = String::from("\n\nstdout 错误事件尾部（最多 5 条）");
     let errors: Vec<_> = stdout
@@ -540,7 +618,7 @@ fn stdout_detail(stdout: &str) -> String {
         .filter_map(|line| {
             let event = serde_json::from_str(line).ok()?;
             let (kind, message) = error_event(&event)?;
-            Some(format!("{kind} · ERROR: {}", diagnostic_message(message)))
+            Some(format!("{kind} · ERROR: {}", redact_error_event(message)))
         })
         .take(STDOUT_DETAIL_LINES)
         .collect();
@@ -565,7 +643,7 @@ fn stdout_detail(stdout: &str) -> String {
         if let Some((kind, message)) = error_event(&event) {
             detail.push_str(kind);
             detail.push_str(" · ");
-            detail.push_str(diagnostic_message(message));
+            detail.push_str(&redact_error_event(message));
         } else {
             detail.push_str(match event["type"].as_str() {
                 Some(
@@ -669,12 +747,12 @@ fn diagnostic_line(line: &str) -> Option<String> {
     } else {
         "WARN"
     };
-    Some(format!("{level}: {}", diagnostic_message(&parts[2])))
+    diagnostic_message(&parts[2]).map(|message| format!("{level}: {message}"))
 }
 
-fn diagnostic_message(message: &str) -> &'static str {
+fn diagnostic_message(message: &str) -> Option<&'static str> {
     if login_error(message) {
-        return "需要 Codex 登录";
+        return Some("需要 Codex 登录");
     }
     let message = message.to_ascii_lowercase();
     for (prefix, label) in [
@@ -688,7 +766,7 @@ fn diagnostic_message(message: &str) -> &'static str {
         ("unexpected argument", "CLI 参数异常"),
     ] {
         if message.starts_with(prefix) {
-            return label;
+            return Some(label);
         }
     }
     for (hint, label) in [
@@ -707,10 +785,10 @@ fn diagnostic_message(message: &str) -> &'static str {
         ("unsupported_model", "模型不可用"),
     ] {
         if message.contains(hint) {
-            return label;
+            return Some(label);
         }
     }
-    "详细信息已隐藏"
+    None
 }
 
 #[cfg(test)]

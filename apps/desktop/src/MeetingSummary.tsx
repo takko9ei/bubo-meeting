@@ -1,9 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { timestamp, type MeetingView, type SummaryItem, type SummaryStage } from './api'
-
-const stageLabels: Record<SummaryStage, string> = {
-  preflight: '预检中', waiting_for_model: '等待模型', checking_citations: '校验引用',
-}
+import { summaryStageLabel, timestamp, type MeetingView, type SummaryItem, type SummaryStage } from './api'
 
 function Elapsed({ started }: { started: number }) {
   const [elapsed, setElapsed] = useState(() => performance.now() - started)
@@ -66,7 +62,7 @@ export function MeetingSummary({ view, enabled, pending, blocked, job, onGenerat
       onChange={event => void onToggle(event.target.checked)} />启用 Codex 纪要</label>
     <p className={error && enabled && !job ? 'job-error' : 'muted'}>
       <span role="status">
-        {!enabled ? '纪要功能已关闭' : job ? job.cancelling ? '正在取消生成…' : stageLabels[job.stage ?? 'preflight'] :
+        {!enabled ? '纪要功能已关闭' : job ? job.cancelling ? '正在取消生成…' : summaryStageLabel(job.stage ?? 'preflight') :
           error ? `待生成 · ${error}` : summary ? '已生成' :
             view.segments.length ? '待生成' : '待生成 · 请先生成转录稿'}
       </span>
@@ -85,13 +81,14 @@ export function MeetingSummary({ view, enabled, pending, blocked, job, onGenerat
       <h3 id="summary-consent-title">确认生成纪要</h3>
       <p>转录文本（含发言人和时间戳）及已保存的手动笔记将通过 Codex 发送至云端推理。音频不出本机。</p>
       <div className="summary-dialog-actions">
-        <button type="button" className="quiet" autoFocus onClick={() => dialog.current?.close()}>取消</button>
+        <button type="button" className="quiet" onClick={() => dialog.current?.close()}>取消</button>
         <button type="button" className="primary" disabled={!enabled || pending || blocked}
           onClick={generate}>确认并生成</button>
       </div>
     </dialog>
     {summary && <div className="summary-content">
       {error && <p className="muted">上次生成的纪要</p>}
+      {summary.title && summary.title !== view.meeting.title && <h3 className="summary-name">{summary.title}</h3>}
       <SummarySection title="概要" items={summary.overview} />
       <SummarySection title="议题" items={summary.topics} />
       <SummarySection title="观点" items={summary.viewpoints} />

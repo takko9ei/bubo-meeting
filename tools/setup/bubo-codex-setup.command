@@ -139,22 +139,20 @@ function run(args) {
     return JSON.stringify({ path: args[1], path_env: args[2], version: args[3],
       proxy_env, summary_profile: args[4] || null }, null, 2);
   }
-  if (args[0] === 'profiles' || args[0] === 'args') {
+  if (args[0] === 'args') {
     const template = readJSON(args[1]);
-    const profiles = ['default', ...template.filter(arg => typeof arg !== 'string').map(arg => arg.drop_from)];
-    if (args[0] === 'profiles') return profiles.join('\n');
-    const selected = profiles.indexOf(args[2]);
-    if (selected < 0) throw Error('Unknown summary profile');
     const result = [];
     for (const arg of template) {
       if (typeof arg === 'string') result.push(arg);
-      else if (selected < profiles.indexOf(arg.drop_from)) result.push(...arg.args);
+      else if (arg.profiles.includes(args[2])) result.push(...arg.args);
     }
     return result.join('\n');
   }
   const summary = readJSON(args[1]);
   const arrays = ['议题', '观点', '结论', '待办', '未决问题'];
-  if (typeof summary?.概要?.内容 !== 'string' || !summary.概要.内容.trim() ||
+  if (typeof summary?.title !== 'string' || !summary.title.trim() ||
+      Array.from(summary.title.trim()).length > 20 || /[\r\n]/.test(summary.title) ||
+      typeof summary?.概要?.内容 !== 'string' || !summary.概要.内容.trim() ||
       !Array.isArray(summary.概要.时间戳) ||
       !summary.概要.时间戳.some(span => span.开始毫秒 === 0 && span.结束毫秒 === 8000) ||
       !arrays.every(key => Array.isArray(summary[key]))) {
@@ -191,15 +189,11 @@ printf '已找到 Codex（%s）。正在发送公开英文样本，验证 Codex 
 {"来源":"转录","开始毫秒":0,"结束毫秒":8000,"发言人":"Alex","内容":"We agreed to publish the documentation on Friday. Alex will check the examples before publication."}
 SAMPLE
 
-profiles=$(/usr/bin/osascript -l JavaScript setup.js profiles "$args_template" 2>/dev/null) \
-  || fail '无法读取候选参数组。'
-while IFS= read -r profile; do
+for profile in respect_user_config respect_user_rules minimal; do
   case "$profile" in
-    default) label='默认参数' ;;
-    user_config) label='去掉 --ignore-user-config' ;;
-    default_sandbox) label='再去掉 --sandbox read-only' ;;
-    default_provider) label='再去掉 model_provider 覆盖' ;;
-    *) fail '未知候选参数组。' ;;
+    respect_user_config) label='默认参数（允许用户配置）' ;;
+    respect_user_rules) label='去掉 --ignore-rules' ;;
+    minimal) label='最小参数' ;;
   esac
   printf '测试参数组 %s（每组最多 300 秒）…\n' "$label"
   args_text=$(/usr/bin/osascript -l JavaScript setup.js args "$args_template" "$profile" 2>/dev/null) \
@@ -223,6 +217,6 @@ while IFS= read -r profile; do
       printf '参数组 %s 失败，Codex 退出码 %s。\n' "$label" "$smoke_exit"
     fi
   fi
-done <<< "$profiles"
+done
 save_bridge ''
 fail '所有参数组均未通过。已保存 PATH 和代理环境，可在应用内重试并查看错误详情。'

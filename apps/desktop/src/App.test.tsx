@@ -2,9 +2,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { App } from './App'
-import type { Bootstrap, InputLevel, MeetingView, Progress, Recording, SummaryStage } from './api'
+import type { Bootstrap, InputLevel, Meeting, MeetingView, Participant, Progress, Recording, SummaryStage } from './api'
 
 const events = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>())
+HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
+HTMLDialogElement.prototype.close = function () { this.removeAttribute('open') }
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
   Channel: class {
@@ -18,9 +20,9 @@ vi.mock('@tauri-apps/api/event', () => ({
   }),
 }))
 
-const meeting = { id: 17, title: '设计周会', created_at_ms: 1796781600000 }
-const participant = { id: 42, name: '小林', shortcut: 1, color: '#536a48' }
-const secondParticipant = { id: 43, name: '发言人 2', shortcut: 2, color: '#997246' }
+const meeting: Meeting = { id: 17, title: '设计周会', created_at_ms: 1796781600000, title_source: 'manual' }
+const participant: Participant = { id: 42, name: '小林', shortcut: 1, color: '#536a48', source: 'manual' }
+const secondParticipant: Participant = { id: 43, name: '发言人 2', shortcut: 2, color: '#997246', source: 'manual' }
 const segment = { start_ms: 1250, end_ms: 3000, speaker: null, speaker_name: '未标记', text: '确认设计方案。', uncertain: true }
 let view: MeetingView
 let initial: Bootstrap
@@ -28,7 +30,7 @@ let initial: Bootstrap
 beforeEach(() => {
   view = {
     meeting, participants: [participant], segments: [], audio: { chunks: [], total_duration_ms: 0 },
-    notes: [], diarization_intervals: [], speaker_mappings: {}, summary: null, glossary: [],
+    notes: [], automatic_speakers: [], speaker_mappings: {}, summary: null, glossary: [],
   }
   initial = {
     acknowledged: true, meetings: [meeting], recording: null, recording_switches: [], processing: null, importing: null,
@@ -38,6 +40,7 @@ beforeEach(() => {
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'bootstrap') return initial
     if (command === 'open_meeting') return view
+    if (command === 'list_meetings') return initial.meetings
     if (command === 'codex_status') return { path: null, version: null, error: '找不到 Codex CLI' }
     if (command === 'set_preferences') return (args as { preferences: Bootstrap['preferences'] }).preferences
     if (command === 'list_inputs') return [{ id: 'input', name: '测试麦克风', is_default: true }]
@@ -53,6 +56,163 @@ afterEach(() => {
 })
 
 describe('Bubo Meeting', () => {
+  it('creates a default-titled meeting and edits its name from the list and the detail header', async () => {
+    const newMeeting: Meeting = { ...meeting, id: 18, title: '2026-12-09 10:30 会议', title_source: 'auto' }
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'bootstrap') return initial
+      if (command === 'list_inputs') return []
+      if (command === 'open_meeting') return view
+      if (command === 'create_meeting') {
+        view = { ...view, meeting: newMeeting }
+        return newMeeting
+      }
+      if (command === 'rename_meeting') {
+        const updated: Meeting = { ...view.meeting, title: (args as { name: string }).name, title_source: 'manual' }
+        view = { ...view, meeting: updated }
+        return updated
+      }
+    })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: /新建/ }))
+    expect(await screen.findByRole('heading', { name: newMeeting.title })).toBeTruthy()
+    expect(invoke).toHaveBeenCalledWith('create_meeting')
+
+    const list = screen.getByRole('navigation', { name: '选择会议' })
+    fireEvent.doubleClick(within(list).getByRole('button', { name: /10:30 会议/ }))
+    const listInput = screen.getByRole('textbox', { name: '会议列表中的会议名称' })
+    fireEvent.change(listInput, { target: { value: '  新设计周会  ' } })
+    fireEvent.submit(listInput.closest('form')!)
+    expect(await screen.findByRole('heading', { name: '新设计周会' })).toBeTruthy()
+    expect(invoke).toHaveBeenCalledWith('rename_meeting', { meeting: 18, name: '新设计周会' })
+
+    fireEvent.click(screen.getByRole('button', { name: '重命名' }))
+    const detailInput = screen.getByRole('textbox', { name: '会议标题' })
+    fireEvent.change(detailInput, { target: { value: '取消此编辑' } })
+    fireEvent.keyDown(detailInput, { key: 'Escape' })
+    expect(screen.getByRole('heading', { name: '新设计周会' })).toBeTruthy()
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'rename_meeting')).toHaveLength(1)
+    fireEvent.doubleClick(screen.getByRole('heading', { name: '新设计周会' }))
+    const secondEdit = screen.getByRole('textbox', { name: '会议标题' })
+    fireEvent.change(secondEdit, { target: { value: '设计决策会' } })
+    fireEvent.submit(secondEdit.closest('form')!)
+    expect(await screen.findByRole('heading', { name: '设计决策会' })).toBeTruthy()
+    expect(within(list).getByRole('button', { name: /设计决策会/ })).toBeTruthy()
+  })
+
+  it('exports from the context submenu and confirms deletion with duration before focusing a neighbor', async () => {
+    const newer = { ...meeting, id: 18, title: '新会议' }
+    const older = { ...meeting, id: 16, title: '旧会议' }
+    initial.meetings = [newer, meeting, older]
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'bootstrap') return initial
+      if (command === 'list_inputs') return []
+      if (command === 'meeting_audio_duration') return 62000
+      if (command === 'open_meeting') {
+        const id = (args as { meeting: number }).meeting
+        return { ...view, meeting: initial.meetings.find(meeting => meeting.id === id) }
+      }
+    })
+    render(<App />)
+    const list = await screen.findByRole('navigation', { name: '选择会议' })
+    const row = within(list).getByRole('button', { name: /设计周会/ })
+    fireEvent.click(row)
+    await screen.findByRole('heading', { name: '设计周会' })
+
+    fireEvent.contextMenu(row, { clientX: 100, clientY: 200 })
+    let menu = screen.getByRole('menu', { name: '设计周会 的操作' })
+    fireEvent.click(within(menu).getByRole('menuitem', { name: '导出' }))
+    const formats = within(menu).getByRole('group', { name: '导出格式' })
+    expect(within(formats).getAllByRole('menuitem').map(item => item.textContent)).toEqual(['MD', 'TXT', 'JSON'])
+    fireEvent.click(within(formats).getByRole('menuitem', { name: 'JSON' }))
+    expect(invoke).toHaveBeenCalledWith('export_meeting', { meeting: 17, format: 'json' })
+    await waitFor(() => expect((screen.getByRole('button', { name: '删除会议' }) as HTMLButtonElement).disabled).toBe(false))
+
+    fireEvent.contextMenu(row)
+    menu = screen.getByRole('menu')
+    fireEvent.click(within(menu).getByRole('menuitem', { name: '删除会议' }))
+    const dialog = await screen.findByRole('dialog', { name: '确认删除会议' })
+    expect(within(dialog).getByText('设计周会')).toBeTruthy()
+    expect(within(dialog).getByText('00:01:02')).toBeTruthy()
+    expect(invoke).toHaveBeenCalledWith('meeting_audio_duration', { meeting: 17 })
+    expect(invoke).not.toHaveBeenCalledWith('delete_meeting', { meeting: 17 })
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    expect(document.activeElement).toBe(row)
+    fireEvent.keyDown(row, { key: 'Delete' })
+    fireEvent.click(within(await screen.findByRole('dialog', { name: '确认删除会议' })).getByRole('button', { name: '确认删除' }))
+    expect(await screen.findByRole('heading', { name: '旧会议' })).toBeTruthy()
+    expect(within(list).queryByRole('button', { name: /设计周会/ })).toBeNull()
+    const previousRow = within(list).getByRole('button', { name: /旧会议/ })
+    await waitFor(() => expect(document.activeElement).toBe(previousRow))
+    expect(invoke).toHaveBeenCalledWith('delete_meeting', { meeting: 17 })
+
+    fireEvent.keyDown(previousRow, { key: 'Backspace' })
+    fireEvent.click(within(await screen.findByRole('dialog', { name: '确认删除会议' })).getByRole('button', { name: '确认删除' }))
+    expect(await screen.findByRole('heading', { name: '新会议' })).toBeTruthy()
+    await waitFor(() => expect(document.activeElement).toBe(within(list).getByRole('button', { name: /新会议/ })))
+    expect(invoke).toHaveBeenCalledWith('delete_meeting', { meeting: 16 })
+  })
+
+  it('assigns every paragraph of an anonymous speaker and keeps the uncertainty marker', async () => {
+    view.automatic_speakers = [{ label: 'speaker_00', name: '说话人 A' }]
+    view.segments = [
+      { ...segment, speaker: 'speaker_00', speaker_name: '说话人 A', uncertain: false },
+      { ...segment, start_ms: 5000, end_ms: 6500, speaker: 'speaker_00', speaker_name: '说话人 A', text: '下一步安排。' },
+      { ...segment, start_ms: 8000, end_ms: 9000, speaker: 42, speaker_name: '小林', uncertain: false, text: '手动标记。' },
+    ]
+    vi.mocked(invoke).mockImplementation(async command => {
+      if (command === 'bootstrap') return initial
+      if (command === 'list_inputs') return []
+      if (command === 'open_meeting') return view
+      if (command === 'map_speaker') view = { ...view, speaker_mappings: { speaker_00: 42 } }
+    })
+    render(<App />)
+    const transcript = await screen.findByRole('region', { name: '转录稿' })
+    const speakers = screen.getByRole('region', { name: '发言人' })
+    expect(within(transcript).getAllByText('点击指派')).toHaveLength(2)
+    expect(within(transcript).getAllByText('不确定')).toHaveLength(1)
+    const anonymous = within(speakers).getByRole('button', { name: '说话人 A' })
+    const row = anonymous.closest('li')!
+    expect(within(row).getByText('自动')).toBeTruthy()
+    expect(within(row).getByText('2 段')).toBeTruthy()
+    fireEvent.click(anonymous)
+    fireEvent.click(within(row).getByRole('button', { name: '指派给已有参会者' }))
+    fireEvent.change(within(row).getByRole('combobox', { name: '指派给已有参会者' }), { target: { value: '42' } })
+
+    expect(await within(speakers).findByText('3 段')).toBeTruthy()
+    expect(within(speakers).queryByRole('button', { name: '说话人 A' })).toBeNull()
+    expect(within(transcript).queryByText('点击指派')).toBeNull()
+    expect(within(transcript).getAllByRole('button', { name: '小林' }).map(button => button.style.getPropertyValue('--speaker-color')))
+      .toEqual(['#536a48', '#536a48'])
+    expect(within(transcript).getAllByText('小林')).toHaveLength(3)
+    expect(within(transcript).getAllByText('不确定')).toHaveLength(1)
+    expect(invoke).toHaveBeenCalledWith('map_speaker', { meeting: 17, label: 'speaker_00', participant: 42 })
+  })
+
+  it('creates all nine visible recording slots with the number keys', async () => {
+    initial.recording = { meeting: 17, state: 'recording', elapsed_ms: 6000 }
+    view.participants = []
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'bootstrap') return initial
+      if (command === 'list_inputs') return []
+      if (command === 'open_meeting') return view
+      if (command === 'mark_speaker') {
+        const { shortcut } = args as { shortcut: number }
+        return { at_ms: 6000 + shortcut, resolved: {
+          ...participant, id: 50 + shortcut, name: `发言人 ${shortcut}`, shortcut,
+        } }
+      }
+    })
+    render(<App />)
+    const chips = await screen.findByRole('group', { name: '发言人快捷键' })
+    expect(within(chips).getAllByRole('button', { name: /按 \d 添加/ })).toHaveLength(9)
+    for (let shortcut = 1; shortcut <= 9; shortcut++) {
+      fireEvent.keyDown(window, { key: String(shortcut) })
+      expect(await within(chips).findByRole('button', { name: new RegExp(`发言人 ${shortcut}`), pressed: true })).toBeTruthy()
+      expect(invoke).toHaveBeenCalledWith('mark_speaker', { meeting: 17, participant: null, shortcut })
+    }
+    expect(within(chips).queryByRole('button', { name: /按 \d 添加/ })).toBeNull()
+  })
+
   it('asks for privacy acknowledgment and waits for a transcript before generation', async () => {
     initial.acknowledged = false
     render(<App />)
@@ -64,12 +224,15 @@ describe('Bubo Meeting', () => {
   })
 
   it('confirms cloud processing, retries a pending summary, and displays citation checks', async () => {
+    view.meeting = { ...meeting, title: '2026-12-09 10:00 会议', title_source: 'auto' }
+    initial.meetings = [view.meeting]
     view.segments = [segment]
     view.summary_error = '找不到 Codex CLI，请安装后重试'
     let attempts = 0
     vi.mocked(invoke).mockImplementation(async command => {
       if (command === 'bootstrap') return initial
       if (command === 'open_meeting') return { ...view }
+      if (command === 'list_meetings') return [view.meeting]
       if (command === 'list_inputs') return []
       if (command === 'generate_summary') {
         if (++attempts === 1) {
@@ -78,7 +241,9 @@ describe('Bubo Meeting', () => {
         } else {
           delete view.summary_error
           delete view.summary_error_detail
+          view.meeting = { ...view.meeting, title: '设计方案确认' }
           view.summary = {
+            title: '设计方案确认',
             overview: [], topics: [], conclusions: [], actions: [], open_questions: [],
             viewpoints: [{
               text: '建议确认设计方案。', speaker: '小林',
@@ -90,9 +255,6 @@ describe('Bubo Meeting', () => {
     })
     render(<App />)
     expect(await screen.findByText(/待生成 · 找不到 Codex/)).toBeTruthy()
-    const dialog = document.querySelector('dialog')!
-    dialog.showModal = () => dialog.setAttribute('open', '')
-    dialog.close = () => dialog.removeAttribute('open')
     fireEvent.click(screen.getByRole('button', { name: '重试纪要' }))
     expect(within(screen.getByRole('dialog')).getByText(/音频不出本机/)).toBeTruthy()
     expect(invoke).not.toHaveBeenCalledWith('generate_summary', expect.anything())
@@ -108,6 +270,8 @@ describe('Bubo Meeting', () => {
     fireEvent.click(screen.getByRole('button', { name: '重试纪要' }))
     fireEvent.click(screen.getByRole('button', { name: '确认并生成' }))
     expect(await screen.findByText(/引用未核实/)).toBeTruthy()
+    expect(screen.getByRole('heading', { name: '设计方案确认' })).toBeTruthy()
+    expect(within(screen.getByRole('navigation', { name: '选择会议' })).getByRole('button', { name: /设计方案确认/ })).toBeTruthy()
     expect(invoke).toHaveBeenCalledWith('generate_summary', { meeting: 17, consent: true, progress: expect.anything() })
     await waitFor(() => expect((screen.getByLabelText('启用 Codex 纪要') as HTMLInputElement).disabled).toBe(false))
     fireEvent.click(screen.getByLabelText('启用 Codex 纪要'))
@@ -148,6 +312,8 @@ describe('Bubo Meeting', () => {
     expect(screen.getByText(/已用时 00:00:00/)).toBeTruthy()
     act(() => report('waiting_for_model'))
     expect(screen.getByText('等待模型')).toBeTruthy()
+    act(() => report({ trying_connection: 2 }))
+    expect(screen.getByText('正在尝试备用连接方式（第 2 组）')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /另一场会议/ }))
     await screen.findByRole('heading', { name: '另一场会议' })
     act(() => report('checking_citations'))
@@ -170,7 +336,7 @@ describe('Bubo Meeting', () => {
       if (command === 'list_inputs') return []
       if (command === 'codex_status') {
         return saved.codex_path
-          ? { path: saved.codex_path, version: 'codex-cli 0.173.0', source: 'manual', summary_profile: 'user_config', error_code: null, error: null }
+          ? { path: saved.codex_path, version: 'codex-cli 0.173.0', source: 'manual', summary_profile: 'user_config', summary_profile_source: 'bridge', error_code: null, error: null }
           : { path: null, version: null, source: null, summary_profile: null, error_code: 'CODEX_UNAVAILABLE', error: '找不到 Codex CLI，请安装后重试' }
       }
       if (command === 'set_preferences') {
@@ -183,9 +349,9 @@ describe('Bubo Meeting', () => {
     expect(await screen.findByText('未找到 Codex')).toBeTruthy()
     expect(screen.getByText('纪要参数组 默认参数 · 应用默认')).toBeTruthy()
     expect((screen.getByLabelText('术语表') as HTMLTextAreaElement).value).toBe('SSQ\nROS')
-    expect((screen.getByLabelText('纪要生成总超时（秒）') as HTMLInputElement).value).toBe('300')
+    expect((screen.getByLabelText('每组纪要生成超时（秒）') as HTMLInputElement).value).toBe('300')
     fireEvent.change(screen.getByLabelText('Codex CLI 路径'), { target: { value: '/opt/test/bin/codex' } })
-    fireEvent.change(screen.getByLabelText('纪要生成总超时（秒）'), { target: { value: '90' } })
+    fireEvent.change(screen.getByLabelText('每组纪要生成超时（秒）'), { target: { value: '90' } })
     fireEvent.change(screen.getByLabelText('术语表'), { target: { value: ' HRV \n\nSRT' } })
     fireEvent.click(screen.getByLabelText(/中文 Whisper 标点提示/))
     fireEvent.click(screen.getByLabelText('转录后自动补全中文标点'))
@@ -199,6 +365,35 @@ describe('Bubo Meeting', () => {
       codex_path: '/opt/test/bin/codex', summary_timeout_secs: 90,
       chinese_prompt: false, restore_punctuation: false, glossary: ['HRV', 'SRT'],
     })
+  })
+
+  it('reprobes the Codex connection and shows its progress and discovered group', async () => {
+    const status = { path: '/opt/test/bin/codex', version: 'codex-cli 0.173.0', source: 'auto',
+      summary_profile: null, summary_profile_source: null, error_code: null, error: null }
+    let report: (stage: SummaryStage) => void
+    let finish: () => void
+    const fallback = vi.mocked(invoke).getMockImplementation()!
+    vi.mocked(invoke).mockImplementation((command, args) => {
+      if (command === 'codex_status') return Promise.resolve(status)
+      if (command === 'reprobe_codex') {
+        report = (args as { progress: { onmessage: (stage: SummaryStage) => void } }).progress.onmessage
+        return new Promise(resolve => {
+          finish = () => resolve({ ...status, summary_profile: 'respect_user_rules', summary_profile_source: 'auto' })
+        })
+      }
+      return fallback(command, args)
+    })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '设置' }))
+    await screen.findByText('已连接')
+    const button = screen.getByRole('button', { name: '重新探测连接方式' }) as HTMLButtonElement
+    fireEvent.click(button)
+    expect(button.disabled).toBe(true)
+    act(() => report({ trying_connection: 2 }))
+    expect(screen.getByText('正在尝试备用连接方式（第 2 组）')).toBeTruthy()
+    act(() => finish())
+    expect(await screen.findByText('纪要参数组 允许用户规则 · 自动探测')).toBeTruthy()
+    expect(button.disabled).toBe(false)
   })
 
   it('shows live levels and marks from digits or clicks while leaving text input editable', async () => {
@@ -230,9 +425,9 @@ describe('Bubo Meeting', () => {
     expect(screen.getByText('点击窗口后可用数字键切换')).toBeTruthy()
     fireEvent.focus(window)
     expect(screen.queryByText('点击窗口后可用数字键切换')).toBeNull()
-    fireEvent.click(within(chips).getByRole('button', { name: /发言人 2/ }))
+    fireEvent.click(within(chips).getByRole('button', { name: /按 2 添加/ }))
     expect(within(indicator).getByText('发言人 2')).toBeTruthy()
-    expect(within(chips).getByRole('button', { name: /发言人 2/, pressed: true })).toBeTruthy()
+    expect(within(chips).getByRole('button', { name: /按 2 添加/, pressed: true })).toBeTruthy()
     expect(within(history).getAllByRole('listitem').map(item => item.textContent)).toEqual([
       '00:03发言人 1 · 小林', '00:03发言人 2',
     ])
@@ -247,7 +442,7 @@ describe('Bubo Meeting', () => {
       ['mark_speaker', { meeting: 17, participant: null, shortcut: 2 }],
       ['mark_speaker', { meeting: 17, participant: null }],
     ])
-    fireEvent.click(screen.getByRole('button', { name: '暂停' }))
+    fireEvent.keyDown(window, { key: ' ' })
     expect(invoke).toHaveBeenCalledWith('control_recording', { meeting: 17, control: 'pause' })
   })
 
