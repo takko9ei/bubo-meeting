@@ -1,0 +1,96 @@
+name: P2 desktop
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-ci:
+    name: Linux core and frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup update stable && rustup default stable
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install audio build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - name: Fetch verified sherpa-onnx libraries
+        run: |
+          native_dir=$(tools/pipeline/fetch-native.sh "$RUNNER_TEMP/bubo-native")
+          echo "SHERPA_ONNX_LIB_DIR=$native_dir" >> "$GITHUB_ENV"
+      - name: Check core crate and run all core tests
+        env:
+          BUBO_EXPECT_NO_AUDIO: '1'
+        run: |
+          cargo fmt --all --check
+          cargo check --locked -p bubo-core
+          cargo test --locked -p bubo-core --all-features
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+      - name: Test and build the frontend
+        working-directory: apps/desktop
+        run: npm test && npm run build
+
+  macos-app:
+    name: macOS app bundle
+    runs-on: macos-latest
+    timeout-minutes: 35
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup update stable && rustup default stable
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Fetch verified sherpa-onnx libraries
+        run: |
+          native_dir=$(tools/pipeline/fetch-native.sh "$RUNNER_TEMP/bubo-native")
+          echo "SHERPA_ONNX_LIB_DIR=$native_dir" >> "$GITHUB_ENV"
+      - name: Build whisper.cpp sidecar
+        run: |
+          source_dir="$RUNNER_TEMP/whisper.cpp"
+          build_dir="$RUNNER_TEMP/whisper-build"
+          git clone --depth 1 --branch v1.8.3 https://github.com/ggml-org/whisper.cpp.git "$source_dir"
+          test "$(git -C "$source_dir" rev-parse HEAD)" = 2eeeba56e9edd762b4b38467bab96c2517163158
+          cmake -S "$source_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" -DBUILD_SHARED_LIBS=OFF \
+            -DWHISPER_BUILD_TESTS=OFF -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DGGML_METAL=OFF
+          cmake --build "$build_dir" --target whisper-cli --parallel 3
+          target=$(rustc -vV | sed -n 's/^host: //p')
+          mkdir -p apps/desktop/src-tauri/binaries
+          install -m 755 "$build_dir/bin/whisper-cli" "apps/desktop/src-tauri/binaries/whisper-cli-$target"
+          install -m 644 "$source_dir/LICENSE" apps/desktop/src-tauri/binaries/whisper-license.txt
+      - name: Build the ad-hoc signed app
+        working-directory: apps/desktop
+        run: npm ci && npm run tauri -- build --bundles app -- --locked
+      - name: Verify and archive the app
+        run: |
+          app="target/release/bundle/macos/Bubo Meeting.app"
+          codesign --verify --deep --strict "$app"
+          /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$app/Contents/Info.plist"
+          test -x "$app/Contents/MacOS/whisper-cli"
+          "$app/Contents/MacOS/whisper-cli" --help
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/Bubo-Meeting-macOS.zip"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Bubo-Meeting-macOS
+          path: ${{ runner.temp }}/Bubo-Meeting-macOS.zip
+          if-no-files-found: error

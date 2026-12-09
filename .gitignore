@@ -6,3 +6,9 @@ __pycache__/
 /tools/pipeline/models/
 /tools/pipeline/samples/
 /tools/pipeline/output/
+/.p2-work/
+/apps/desktop/node_modules/
+/apps/desktop/dist/
+/apps/desktop/src-tauri/gen/
+/apps/desktop/src-tauri/binaries/
+/apps/desktop/*.tsbuildinfo
