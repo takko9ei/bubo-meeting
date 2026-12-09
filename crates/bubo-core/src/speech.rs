@@ -473,6 +473,34 @@ fn speech_regions(
     Ok(regions)
 }
 
+/// Run the desktop diarizer on a normalized 16 kHz mono PCM16 WAV.
+pub fn diarize_wav(
+    path: &Path,
+    models: &Path,
+    cancel: &Cancellation,
+) -> Result<Vec<DiarizationInterval>, SpeechError> {
+    let reader = hound::WavReader::open(path).map_err(io::Error::other)?;
+    let spec = reader.spec();
+    if spec.channels != 1
+        || spec.sample_rate != SAMPLE_RATE
+        || spec.bits_per_sample != 16
+        || spec.sample_format != hound::SampleFormat::Int
+    {
+        return Err(SpeechError::Engine("分离需要 16 kHz 单声道 PCM16 WAV"));
+    }
+    if reader.duration() > i32::MAX as u32 {
+        return Err(SpeechError::Engine("音频超过 sherpa-onnx 支持的样本数"));
+    }
+    let waveform = reader
+        .into_samples::<i16>()
+        .map(|sample| sample.map(|value| f32::from(value) / 32768.0))
+        .collect::<hound::Result<Vec<_>>>()
+        .map_err(io::Error::other)?;
+    let segmentation = SEGMENTATION.ensure(models, cancel)?;
+    let embedding = EMBEDDING.ensure(models, cancel)?;
+    diarize(&waveform, &segmentation, &embedding, None, cancel)
+}
+
 fn diarize(
     waveform: &[f32],
     segmentation: &Path,

@@ -1,6 +1,6 @@
 //! 原型的 JSON 桥接，让 Python 管线复用实际 ASR 解析和词归属逻辑。
 
-use std::io;
+use std::io::{self, Read};
 use std::path::PathBuf;
 
 use bubo_core::align::assign_speakers;
@@ -58,7 +58,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             assign_speakers(&mut input.words, &[], &input.diarization_intervals);
             serde_json::to_writer(io::stdout().lock(), &Transcript { words: input.words })?;
         }
-        _ => return Err("用法：pipeline_core transcribe|align < input.json".into()),
+        Some("whisper-words") => {
+            let mut input = Vec::new();
+            io::stdin().lock().read_to_end(&mut input)?;
+            let words = bubo_core::asr::parse_whisper_json(&input)?;
+            serde_json::to_writer(io::stdout().lock(), &Transcript { words })?;
+        }
+        #[cfg(feature = "speech")]
+        Some("diarize") => {
+            let mut args = std::env::args_os().skip(2);
+            let path = PathBuf::from(args.next().ok_or("缺少 WAV 路径")?);
+            let models = PathBuf::from(args.next().ok_or("缺少模型目录")?);
+            let intervals = bubo_core::speech::diarize_wav(
+                &path, &models, &bubo_core::pipeline::Cancellation::default(),
+            )?;
+            serde_json::to_writer(io::stdout().lock(), &intervals)?;
+        }
+        _ => return Err("用法：pipeline_core transcribe|align|whisper-words < input.json，或 diarize WAV MODELS".into()),
     }
     Ok(())
 }

@@ -117,6 +117,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: rustup update stable && rustup default stable
+      - name: Fetch verified sherpa-onnx libraries
+        run: |
+          native_dir=$(tools/pipeline/fetch-native.sh "$RUNNER_TEMP/bubo-native")
+          echo "SHERPA_ONNX_LIB_DIR=$native_dir" >> "$GITHUB_ENV"
       - name: Build benchmark executables
         run: |
           test "$(uname -m)" = arm64
@@ -128,26 +132,42 @@ jobs:
           cmake -S "$source_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" -DBUILD_SHARED_LIBS=OFF \
             -DWHISPER_BUILD_TESTS=OFF -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF \
-            -DWHISPER_COREML=ON -DWHISPER_COREML_ALLOW_FALLBACK=OFF
+            -DWHISPER_COREML=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON
           cmake --build "$build_dir" --target whisper-cli --parallel 3
-          cargo build --locked --release -p bubo-core --example summary_smoke
-      - name: Smoke-test audio normalization on macOS
+          cargo build --locked --release -p bubo-core --features speech --example summary_smoke --example pipeline_core
+      - name: Smoke-test audio normalization and Whisper inference on macOS
         run: |
-          PYTHONPATH="$PWD/tools/verify/asr-compare" python3 -B - <<'PY'
+          src=tools/verify/asr-compare
+          PYTHONPATH="$PWD/$src" python3 -B - <<'PY'
           import os
-          import tempfile
-          import wave
           from pathlib import Path
-          from compare import Sample, environment, normalize
+          from compare import Sample, WHISPER_HF, download, environment, normalize, whisper_infer
+          from runner import StageError, command
 
-          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
-              root = Path(directory)
-              source = root / "source.wav"
-              with wave.open(str(source), "wb") as audio:
-                  audio.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
-                  audio.writeframes(bytes(48000 * 4))
+          parent = Path(os.environ["RUNNER_TEMP"])
+          root = parent / "whisper-smoke"
+          root.mkdir()
+          env = environment(root, root)
+          source = root / "source.wav"
+          model = "ggml-base.bin"
+          try:
+              command(["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@48000", "-c", "2",
+                       str(parent / "whisper.cpp/samples/jfk.wav"), str(source)], "生成 48 kHz 冒烟输入",
+                      timeout=60, env=env)
+              weights = download(root / model, WHISPER_HF + model,
+                                 "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe", env)
               sample = normalize(Sample("sample", "en", source, "test"), root, environment(root, root))
-              assert abs(sample.duration_s - 1) < .01
+              assert 10 < sample.duration_s < 12, sample.duration_s
+              process, data = whisper_infer(parent / "whisper-build/bin/whisper-cli", weights, sample.wav,
+                                            "en", root / "output.json", env, preset="base")
+          except StageError as error:
+              print(error.failure(), flush=True)
+              raise
+          print(process.stderr_head, process.stderr_tail, flush=True)
+          assert "bubo_inference_seconds=" in process.stderr_tail
+          assert process.peak_rss_bytes > 0
+          assert any("country" in item["text"].lower() for item in data["transcription"]), data["transcription"]
+          assert any(token.get("t_dtw", -1) >= 0 for segment in data["transcription"] for token in segment["tokens"])
           PY
       - name: Verify and archive the comparison package
         run: |
@@ -155,15 +175,20 @@ jobs:
           mkdir -p "$staging/bin"
           src=tools/verify/asr-compare
           install -m 755 "$src/bubo-asr-compare.command" "$staging/"
-          install -m 644 "$src/compare.py" "$src/metrics.py" "$src/qwen_worker.py" "$src/README.md" "$staging/"
+          install -m 644 "$src/compare.py" "$src/metrics.py" "$src/qwen_worker.py" "$src/runner.py" \
+            "$src/speaker_eval.py" "$src/summary_check.py" "$src/README.md" "$staging/"
           cp -R "$src/references" "$staging/"
           install -m 644 crates/bubo-core/src/default-glossary.txt "$staging/"
+          mkdir "$staging/eval"
+          install -m 644 tools/eval/der.py tools/eval/align_accuracy.py "$staging/eval/"
           install -m 755 "$RUNNER_TEMP/whisper-build/bin/whisper-cli" "$staging/bin/"
           install -m 755 target/release/examples/summary_smoke "$staging/bin/"
+          install -m 755 target/release/examples/pipeline_core "$staging/bin/"
           install -m 644 "$RUNNER_TEMP/whisper.cpp/LICENSE" "$staging/bin/whisper-license.txt"
           "$staging/bin/whisper-cli" --help
-          otool -L "$staging/bin/whisper-cli" | grep 'CoreML.framework'
+          otool -L "$staging/bin/whisper-cli" | grep 'Metal.framework'
           test -x "$staging/bin/summary_smoke"
+          test -x "$staging/bin/pipeline_core"
           "$staging/bubo-asr-compare.command" --dry-run
           ditto -c -k --sequesterRsrc --keepParent "$staging" "$RUNNER_TEMP/bubo-asr-compare.zip"
       - uses: actions/upload-artifact@v6
