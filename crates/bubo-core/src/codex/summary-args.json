@@ -1,0 +1,21 @@
+[
+  "exec",
+  "--skip-git-repo-check",
+  "--ephemeral",
+  {"drop_from":"user_config","args":["--ignore-user-config"]},
+  "--ignore-rules",
+  {"drop_from":"default_sandbox","args":["--sandbox","read-only"]},
+  "-c",
+  "approval_policy=\"never\"",
+  {"drop_from":"default_provider","args":["-c","model_provider=\"openai\""]},
+  "-c",
+  "features.shell_tool=false",
+  "-c",
+  "web_search=\"disabled\"",
+  "--json",
+  "--output-schema",
+  "schema.json",
+  "--output-last-message",
+  "answer.json",
+  "-"
+]

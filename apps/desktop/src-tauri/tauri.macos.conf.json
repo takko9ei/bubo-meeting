@@ -5,7 +5,9 @@
       "binaries/whisper-license.txt": "licenses/whisper.cpp.txt",
       "../../../tools/setup/bubo-codex-setup.command": "codex-setup/bubo-codex-setup.command",
       "../../../crates/bubo-core/src/summary.schema.json": "codex-setup/summary.schema.json",
-      "../../../crates/bubo-core/src/summary-prompt.txt": "codex-setup/summary-prompt.txt"
+      "../../../crates/bubo-core/src/summary-prompt.txt": "codex-setup/summary-prompt.txt",
+      "../../../crates/bubo-core/src/codex/login-env.sh": "codex-setup/login-env.sh",
+      "../../../crates/bubo-core/src/codex/summary-args.json": "codex-setup/summary-args.json"
     }
   }
 }

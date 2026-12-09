@@ -2,6 +2,12 @@ import { useEffect, useState } from 'react'
 import { api, ASR_MODELS, type AsrModel, type CodexStatus, type Preferences } from './api'
 
 const codexSources = { auto: '自动探测', bridge: '桥接脚本', manual: '手动指定' }
+const summaryProfiles = {
+  default: '默认参数',
+  user_config: '允许用户配置',
+  default_sandbox: '允许用户配置，使用默认沙箱',
+  default_provider: '允许用户配置，使用默认沙箱和提供方',
+}
 const codexStates: Record<string, string> = {
   CODEX_UNAVAILABLE: '未找到 Codex', NOT_LOGGED_IN: '未登录', TIMEOUT: '检查超时',
 }
@@ -29,7 +35,7 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
     void api.codexStatus().then(result => {
       if (current) setStatus(result)
     }).catch(reason => {
-      if (current) setStatus({ error: String(reason), path: null, version: null, source: null, error_code: null })
+      if (current) setStatus({ error: String(reason), path: null, version: null, source: null, summary_profile: null, error_code: null })
     })
     return () => { current = false }
   }, [check])
@@ -69,6 +75,8 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
           {status.version && <div>版本 <code>{status.version}</code></div>}
           {status.source && <div>来源 {codexSources[status.source]}</div>}
           {status.path && <div>实际路径 <code>{status.path}</code></div>}
+          <div>纪要参数组 {summaryProfiles[status.summary_profile ?? 'default']}
+            {' · '}{status.summary_profile ? '桥接脚本验证' : '应用默认'}</div>
           {status.error && <div>{status.error}</div>}
         </> : '正在检查 Codex…'}
       </div>

@@ -74,7 +74,7 @@ describe('Bubo Meeting', () => {
       if (command === 'generate_summary') {
         if (++attempts === 1) {
           view.summary_error = 'Codex 额度已用完，请稍后重试'
-          view.summary_error_detail = '命令：codex exec\n退出码：1\nstderr 尾部：quota'
+          view.summary_error_detail = '退出码：1\nstdout 错误事件尾部（最多 5 条）\nturn.failed · ERROR: 用量已达上限\nstdout 尾部脱敏摘要（最后 5 行）\nitem.completed'
         } else {
           delete view.summary_error
           delete view.summary_error_detail
@@ -102,6 +102,8 @@ describe('Bubo Meeting', () => {
     expect(details.open).toBe(false)
     fireEvent.click(within(details).getByText('查看错误详情'))
     expect(within(details).getByText(/退出码：1/)).toBeTruthy()
+    expect(within(details).getByText(/turn.failed · ERROR: 用量已达上限/)).toBeTruthy()
+    expect(within(details).getByText(/stdout 尾部脱敏摘要（最后 5 行）.*item.completed/)).toBeTruthy()
     await waitFor(() => expect((screen.getByRole('button', { name: '重试纪要' }) as HTMLButtonElement).disabled).toBe(false))
     fireEvent.click(screen.getByRole('button', { name: '重试纪要' }))
     fireEvent.click(screen.getByRole('button', { name: '确认并生成' }))
@@ -168,8 +170,8 @@ describe('Bubo Meeting', () => {
       if (command === 'list_inputs') return []
       if (command === 'codex_status') {
         return saved.codex_path
-          ? { path: saved.codex_path, version: 'codex-cli 0.173.0', source: 'manual', error_code: null, error: null }
-          : { path: null, version: null, source: null, error_code: 'CODEX_UNAVAILABLE', error: '找不到 Codex CLI，请安装后重试' }
+          ? { path: saved.codex_path, version: 'codex-cli 0.173.0', source: 'manual', summary_profile: 'user_config', error_code: null, error: null }
+          : { path: null, version: null, source: null, summary_profile: null, error_code: 'CODEX_UNAVAILABLE', error: '找不到 Codex CLI，请安装后重试' }
       }
       if (command === 'set_preferences') {
         saved = (args as { preferences: Bootstrap['preferences'] }).preferences
@@ -179,6 +181,7 @@ describe('Bubo Meeting', () => {
     render(<App />)
     fireEvent.click(await screen.findByRole('button', { name: '设置' }))
     expect(await screen.findByText('未找到 Codex')).toBeTruthy()
+    expect(screen.getByText('纪要参数组 默认参数 · 应用默认')).toBeTruthy()
     expect((screen.getByLabelText('术语表') as HTMLTextAreaElement).value).toBe('SSQ\nROS')
     expect((screen.getByLabelText('纪要生成总超时（秒）') as HTMLInputElement).value).toBe('300')
     fireEvent.change(screen.getByLabelText('Codex CLI 路径'), { target: { value: '/opt/test/bin/codex' } })
@@ -191,6 +194,7 @@ describe('Bubo Meeting', () => {
     expect(screen.getByText('/opt/test/bin/codex')).toBeTruthy()
     expect(screen.getByText('已连接')).toBeTruthy()
     expect(screen.getByText('来源 手动指定')).toBeTruthy()
+    expect(screen.getByText('纪要参数组 允许用户配置 · 桥接脚本验证')).toBeTruthy()
     expect(saved).toEqual({
       codex_path: '/opt/test/bin/codex', summary_timeout_secs: 90,
       chinese_prompt: false, restore_punctuation: false, glossary: ['HRV', 'SRT'],

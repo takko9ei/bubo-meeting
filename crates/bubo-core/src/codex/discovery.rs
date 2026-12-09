@@ -1,5 +1,6 @@
 use std::{
-    env, fs,
+    collections::BTreeMap,
+    env, fmt, fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -7,11 +8,55 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DISCOVERY_TIMEOUT, Invocation, RunControl, SummaryError, SummaryFailure, version_line,
+    DISCOVERY_TIMEOUT, Invocation, RunControl, SummaryError, SummaryFailure, SummaryProfile,
+    version_line,
 };
 
 pub(crate) const BRIDGE_FILE: &str = "codex-bridge.json";
 pub(crate) const CACHE_FILE: &str = "codex-runtime.json";
+const PROXY_NAMES: [&str; 8] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+#[derive(Clone, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(transparent)]
+struct ProxyEnvironment(BTreeMap<String, String>);
+
+impl fmt::Debug for ProxyEnvironment {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProxyEnvironment")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProxyEnvironment {
+    fn capture(mut get: impl FnMut(&str) -> Option<String>) -> Self {
+        Self(
+            PROXY_NAMES
+                .into_iter()
+                .filter_map(|key| {
+                    get(key)
+                        .filter(|value| !value.contains('\0'))
+                        .map(|value| (key.to_owned(), value))
+                })
+                .collect(),
+        )
+    }
+}
+
+pub(super) fn proxies_injected(command: &Command) -> bool {
+    command.get_envs().any(|(key, value)| {
+        value.is_some() && key.to_str().is_some_and(|key| PROXY_NAMES.contains(&key))
+    })
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,6 +71,14 @@ pub(crate) struct Environment {
     pub(crate) path: PathBuf,
     pub(super) path_env: String,
     pub(crate) version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_env: Option<ProxyEnvironment>,
+    #[serde(
+        default,
+        deserialize_with = "SummaryProfile::from_bridge",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) summary_profile: Option<SummaryProfile>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -53,6 +106,13 @@ struct Discovery {
     npm_prefixes: Vec<PathBuf>,
     ambient: Vec<PathBuf>,
     system: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+struct LoginEnvironment {
+    program: Option<PathBuf>,
+    bins: Vec<PathBuf>,
+    proxies: Option<ProxyEnvironment>,
 }
 
 pub(super) fn resolve(
@@ -113,16 +173,28 @@ impl Discovery {
         let bridge = root
             .and_then(load_bridge)
             .map(|resolved| resolved.environment);
+        if manual.is_none()
+            && let Some(verified) = &bridge
+            && verified.summary_profile.is_some()
+        {
+            return Ok(Resolved {
+                environment: verified.clone(),
+                source: CodexSource::Bridge,
+            });
+        }
         if !refresh
             && let Some(cached) =
                 root.and_then(|root| read_json::<Resolved>(&root.join(CACHE_FILE)))
             && cached.environment.valid()
+            && cached.environment.proxy_env.is_some()
             && match (&manual, cached.source) {
                 (Some(path), CodexSource::Manual) => *path == cached.environment.path,
                 (None, CodexSource::Auto) => true,
                 (None, CodexSource::Bridge) => bridge.as_ref().is_some_and(|bridge| {
                     bridge.path == cached.environment.path
                         && bridge.path_env == cached.environment.path_env
+                        && bridge.proxy_env == cached.environment.proxy_env
+                        && bridge.summary_profile == cached.environment.summary_profile
                 }),
                 _ => false,
             }
@@ -130,7 +202,11 @@ impl Discovery {
             return Ok(cached);
         }
 
-        let (shell_program, shell_path) = self.login_shell(directory, control);
+        let LoginEnvironment {
+            program: shell_program,
+            mut bins,
+            proxies,
+        } = self.login_shell(directory, control);
         control.check()?;
         let mut primary: Vec<_> = self
             .home
@@ -146,7 +222,6 @@ impl Discovery {
             })
             .collect();
         let prefix_bins: Vec<_> = self.npm_prefixes.iter().map(|p| p.join("bin")).collect();
-        let mut bins = shell_path;
         for bin in primary
             .iter()
             .chain(&prefix_bins)
@@ -172,7 +247,10 @@ impl Discovery {
             (manual, CodexSource::Manual)
         } else if let Some(program) = installed() {
             (program, CodexSource::Auto)
-        } else if let Some(bridge) = bridge {
+        } else if let Some(mut bridge) = bridge {
+            bridge.proxy_env.get_or_insert_with(|| {
+                proxies.unwrap_or_else(|| ProxyEnvironment::capture(|key| env::var(key).ok()))
+            });
             return Ok(Resolved {
                 environment: bridge,
                 source: CodexSource::Bridge,
@@ -196,21 +274,20 @@ impl Discovery {
                 path: program,
                 path_env,
                 version: None,
+                proxy_env: Some(
+                    proxies.unwrap_or_else(|| ProxyEnvironment::capture(|key| env::var(key).ok())),
+                ),
+                summary_profile: None,
             },
             source,
         })
     }
 
-    fn login_shell(
-        &self,
-        directory: &Path,
-        control: &RunControl<'_>,
-    ) -> (Option<PathBuf>, Vec<PathBuf>) {
+    fn login_shell(&self, directory: &Path, control: &RunControl<'_>) -> LoginEnvironment {
         let mut command = Command::new(&self.shell);
-        command.current_dir(directory).args([
-            "-lc",
-            r#"printf '\n__BUBO_CODEX__=%s\n__BUBO_PATH__=%s\n' "$(command -v codex)" "$PATH""#,
-        ]);
+        command
+            .current_dir(directory)
+            .args(["-lc", include_str!("login-env.sh")]);
         let Ok(output) = Invocation::run(
             &mut command,
             None,
@@ -218,22 +295,29 @@ impl Discovery {
             DISCOVERY_TIMEOUT,
             control,
         ) else {
-            return (None, Vec::new());
+            return LoginEnvironment::default();
         };
-        let field = |marker| {
-            output
-                .stdout
-                .lines()
-                .rev()
-                .find_map(|line| line.strip_prefix(marker))
+        let Some((_, fields)) = output.stdout.split_once("\0BUBO_ENV_V1\0") else {
+            return LoginEnvironment::default();
         };
-        let program = field("__BUBO_CODEX__=")
-            .map(PathBuf::from)
-            .filter(|path| is_executable(path));
-        let bins = field("__BUBO_PATH__=")
-            .map(|path| path_entries(path.as_ref()))
-            .unwrap_or_default();
-        (program, bins)
+        let fields: BTreeMap<_, _> = fields
+            .split('\0')
+            .take_while(|field| !field.is_empty())
+            .filter_map(|field| field.split_once('='))
+            .collect();
+        LoginEnvironment {
+            program: fields
+                .get("CODEX")
+                .map(PathBuf::from)
+                .filter(|path| is_executable(path)),
+            bins: fields
+                .get("PATH")
+                .map(|path| path_entries(path.as_ref()))
+                .unwrap_or_default(),
+            proxies: Some(ProxyEnvironment::capture(|key| {
+                fields.get(key).map(|value| (*value).to_owned())
+            })),
+        }
     }
 }
 
@@ -244,6 +328,36 @@ impl Environment {
             && env::split_paths(&self.path_env).all(|dir| dir.is_absolute())
     }
 
+    pub(super) fn with_bridge(&self, bridge: Option<&Self>) -> Self {
+        let mut effective = self.clone();
+        if let Some(bridge) = bridge {
+            let same_program = self.path == bridge.path
+                || fs::canonicalize(&self.path).ok().is_some_and(|path| {
+                    fs::canonicalize(&bridge.path).is_ok_and(|bridge_path| path == bridge_path)
+                });
+            let local = self.proxy_env.as_ref().map(|proxies| &proxies.0);
+            let bridged = bridge.proxy_env.as_ref().map(|proxies| &proxies.0);
+            if local.is_some() || bridged.is_some() {
+                effective.proxy_env = Some(ProxyEnvironment::capture(|key| {
+                    let local = local.and_then(|values| values.get(key));
+                    let bridged = bridged.and_then(|values| values.get(key));
+                    if same_program && bridge.summary_profile.is_some() {
+                        bridged.or(local).cloned()
+                    } else {
+                        local.or(bridged).cloned()
+                    }
+                }));
+            }
+            if same_program {
+                effective.summary_profile = bridge.summary_profile;
+                if bridge.summary_profile.is_some() {
+                    effective.path_env.clone_from(&bridge.path_env);
+                }
+            }
+        }
+        effective
+    }
+
     pub(crate) fn command(&self, directory: &Path) -> Command {
         let mut command = Command::new(&self.path);
         command
@@ -252,6 +366,21 @@ impl Environment {
             .env_remove("OPENAI_API_KEY")
             .env_remove("CODEX_API_KEY")
             .env_remove("OPENAI_BASE_URL");
+        for key in PROXY_NAMES {
+            let value = match &self.proxy_env {
+                Some(proxies) => proxies
+                    .0
+                    .get(key)
+                    .filter(|value| !value.contains('\0'))
+                    .map(Into::into),
+                None => env::var_os(key),
+            };
+            if let Some(value) = value {
+                command.env(key, value);
+            } else {
+                command.env_remove(key);
+            }
+        }
         command
     }
 }
@@ -261,6 +390,8 @@ fn npm_codex(directory: &Path, bins: &[PathBuf], control: &RunControl<'_>) -> Op
         path: find("npm", bins)?,
         path_env: join_path(bins).ok()?,
         version: None,
+        proxy_env: None,
+        summary_profile: None,
     };
     let mut command = npm.command(directory);
     command.args(["prefix", "--global"]);
@@ -277,12 +408,22 @@ fn npm_codex(directory: &Path, bins: &[PathBuf], control: &RunControl<'_>) -> Op
 }
 
 pub(super) fn load_bridge(root: &Path) -> Option<Resolved> {
-    let environment = read_json::<Environment>(&root.join(BRIDGE_FILE))?;
+    let mut environment = read_json::<Environment>(&root.join(BRIDGE_FILE))?;
+    if let Some(proxies) = environment.proxy_env.as_mut() {
+        proxies
+            .0
+            .retain(|key, value| PROXY_NAMES.contains(&key.as_str()) && !value.contains('\0'));
+    }
     let version = environment.version.as_deref()?;
     (environment.valid() && version_line(version) == Some(version)).then_some(Resolved {
         environment,
         source: CodexSource::Bridge,
     })
+}
+
+pub(crate) fn has_current_runtime(root: &Path) -> bool {
+    read_json::<Resolved>(&root.join(CACHE_FILE))
+        .is_some_and(|cached| cached.environment.valid() && cached.environment.proxy_env.is_some())
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -371,7 +512,7 @@ mod tests {
         executable(
             &probe.shell,
             &format!(
-                "test \"$1\" = -lc && printf '%s\\n' 'shell startup message' '__BUBO_CODEX__={}' '__BUBO_PATH__={}'",
+                "test \"$1\" = -lc && printf 'shell startup message\\n\\000BUBO_ENV_V1\\000CODEX=%s\\000PATH=%s\\000\\000' '{}' '{}'",
                 login.display(),
                 login.parent().unwrap().display(),
             ),
@@ -429,6 +570,8 @@ mod tests {
             path: bridge_path,
             path_env: root.join("bridge/bin").to_str().unwrap().to_owned(),
             version: Some("codex-cli 0.173.0".into()),
+            proxy_env: Some(ProxyEnvironment::default()),
+            summary_profile: None,
         };
         let bridge_file = root.join(BRIDGE_FILE);
         fs::write(&bridge_file, serde_json::to_vec(&bridge).unwrap()).unwrap();
@@ -501,7 +644,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let probe = fixture(root);
-        let helper = executable(&root.join("shell/node/bin/node-for-codex"), "echo found");
+        let helper = executable(
+            &root.join("shell/node/bin/node-for-codex"),
+            "test \"$HTTPS_PROXY\" = 'http://fixture.invalid' && test \"${no_proxy+x}:$no_proxy\" = 'x:' && test -z \"${HTTP_PROXY+x}\" && echo found",
+        );
         let cli = executable(&root.join("shell/codex/bin/codex"), "node-for-codex");
         let bins = join_path(&[
             cli.parent().unwrap().into(),
@@ -511,7 +657,7 @@ mod tests {
         executable(
             &probe.shell,
             &format!(
-                "printf '%s\\n' '__BUBO_CODEX__={}' '__BUBO_PATH__={bins}'",
+                "printf '\\000BUBO_ENV_V1\\000CODEX=%s\\000PATH=%s\\000HTTPS_PROXY=%s\\000no_proxy=\\000\\000' '{}' '{bins}' 'http://fixture.invalid'",
                 cli.display(),
             ),
         );
@@ -519,6 +665,14 @@ mod tests {
             .resolve(None, Some(root), true, root, &RunControl::default())
             .unwrap();
         discovered.save(root).unwrap();
+        assert_eq!(
+            fs::metadata(root.join(CACHE_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
         fs::remove_file(&probe.shell).unwrap();
 
         let restored = probe
