@@ -38,6 +38,8 @@ fn main() {
             commands::map_speaker,
             commands::merge_speakers,
             commands::save_notes,
+            commands::set_summary_enabled,
+            commands::generate_summary,
             commands::export_meeting,
         ])
         .build(tauri::generate_context!())

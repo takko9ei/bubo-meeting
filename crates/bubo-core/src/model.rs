@@ -139,6 +139,8 @@ pub struct Citation {
 pub struct SummaryItem {
     pub text: String,
     pub citations: Vec<Citation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

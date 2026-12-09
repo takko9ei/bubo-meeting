@@ -112,8 +112,12 @@ pub struct TranscriptSegment {
 }
 
 pub fn transcript(data: &MeetingData) -> Vec<TranscriptSegment> {
+    transcript_words(data, &data.words)
+}
+
+pub(crate) fn transcript_words(data: &MeetingData, words: &[Word]) -> Vec<TranscriptSegment> {
     // Keep long turns readable and expose useful ranges for reassignment.
-    data.words
+    words
         .chunk_by(|left, right| right.start_ms.saturating_sub(left.end_ms) < 1_500)
         .flat_map(Segment::project)
         .map(|segment| TranscriptSegment {

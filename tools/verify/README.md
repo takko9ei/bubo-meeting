@@ -4,6 +4,6 @@ Muse 云端无法直接在 Li 的 Mac 上跑命令，本机验证走「一键脚
 
 | 脚本 | 用途 | 状态 |
 |---|---|---|
-| bubo-env-probe.command | 环境探针：macOS/芯片/内存/磁盘/工具链/Codex 登录状态/音频设备 | v0 就绪 |
+| bubo-env-probe.command | 环境探针：macOS/芯片/内存/磁盘/工具链/Codex 登录状态/音频设备 | v1 就绪 |
 
-脚本约束：只读检查为主，不自动安装任何东西；结果不含密钥与个人数据。
+ASR 对比包含隔离的 Python venv 和模型下载。把 Actions 的 `bubo-asr-compare.zip` 解压后双击包内脚本。样本、回传文件及指标口径见 [ASR 对比说明](asr-compare/README.md)。

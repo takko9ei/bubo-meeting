@@ -1,0 +1,61 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["概要", "议题", "观点", "结论", "待办", "未决问题"],
+  "properties": {
+    "概要": { "type": "array", "items": { "$ref": "#/$defs/条目" } },
+    "议题": { "type": "array", "items": { "$ref": "#/$defs/条目" } },
+    "观点": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["发言人", "内容", "时间戳"],
+        "properties": {
+          "发言人": { "type": "string" },
+          "内容": { "type": "string" },
+          "时间戳": { "$ref": "#/$defs/时间戳列表" }
+        }
+      }
+    },
+    "结论": { "type": "array", "items": { "$ref": "#/$defs/条目" } },
+    "待办": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["事项", "负责人", "截止", "时间戳"],
+        "properties": {
+          "事项": { "type": "string" },
+          "负责人": { "type": ["string", "null"] },
+          "截止": { "type": ["string", "null"] },
+          "时间戳": { "$ref": "#/$defs/时间戳列表" }
+        }
+      }
+    },
+    "未决问题": { "type": "array", "items": { "$ref": "#/$defs/条目" } }
+  },
+  "$defs": {
+    "条目": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["内容", "时间戳"],
+      "properties": {
+        "内容": { "type": "string" },
+        "时间戳": { "$ref": "#/$defs/时间戳列表" }
+      }
+    },
+    "时间戳列表": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["开始毫秒", "结束毫秒"],
+        "properties": {
+          "开始毫秒": { "type": "integer" },
+          "结束毫秒": { "type": "integer" }
+        }
+      }
+    }
+  }
+}

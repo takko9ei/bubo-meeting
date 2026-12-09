@@ -1,5 +1,5 @@
 #!/bin/sh
-# Bubo Meeting 本机环境探针 v0（2026-12-09）
+# Bubo Meeting 本机环境探针 v1（2026-12-09）
 # 只读检查，不安装任何东西，不收集密钥。结果写到桌面 bubo-verify-results/。
 set -u
 OUT="$HOME/Desktop/bubo-verify-results"
@@ -24,10 +24,10 @@ check_tool() {
   name="$1"; shift
   if command -v "$name" >/dev/null 2>&1; then
     ver=$("$@" 2>&1 | head -1)
-    say "[有] $name: $ver"
+    say "[有] $name: $ver" >&2
     echo "$name=present"
   else
-    say "[无] $name 未安装"
+    say "[无] $name 未安装" >&2
     echo "$name=absent"
   fi
 }
@@ -41,7 +41,11 @@ R_BREW=$(check_tool brew brew --version)
 CODEX_STATE="absent"
 if command -v codex >/dev/null 2>&1; then
   CODEX_VER=$(codex --version 2>&1 | head -1)
-  CODEX_LOGIN=$(codex login status 2>&1 | head -2 | tr '\n' ' ')
+  if codex login status >/dev/null 2>&1; then
+    CODEX_LOGIN="已登录"
+  else
+    CODEX_LOGIN="未登录或状态不可用"
+  fi
   CODEX_STATE="present"
   say "[有] codex: $CODEX_VER"
   say "codex 登录状态: $CODEX_LOGIN"
@@ -59,7 +63,7 @@ say "提示：麦克风授权状态需在 系统设置>隐私与安全性>麦克
 # JSON 汇总（手工拼装，值均为简单字符串）
 cat > "$JSON" <<EOF
 {
-  "probe": "env-probe-v0",
+  "probe": "env-probe-v1",
   "timestamp": "$(date '+%Y-%m-%dT%H:%M:%S%z')",
   "macos": "$OS_VER",
   "macos_build": "$OS_BUILD",
@@ -82,5 +86,7 @@ say "=== 完成 ==="
 say "结果已写入: $OUT"
 say "请回到 Muse 对话里说一声「跑完了」，Muse 会取回结果。"
 echo ""
-echo "按任意键关闭窗口…"
-read -n 1 -s 2>/dev/null || true
+if [ -t 0 ]; then
+  echo "按回车关闭窗口…"
+  read -r _ignored || true
+fi

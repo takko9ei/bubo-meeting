@@ -15,6 +15,7 @@ use bubo_core::{
     recording::{Level, RecordingState},
     speech::{self, SpeechError, SpeechOptions},
     store::{ExportRecord, MeetingData, Store},
+    summary::Codex,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
@@ -31,6 +32,7 @@ pub struct Activity {
     recording: Option<(MeetingId, CaptureHandle)>,
     processing: Option<Processing>,
     importing: Option<MeetingId>,
+    summarizing: Option<MeetingId>,
 }
 
 struct Processing {
@@ -73,6 +75,8 @@ pub struct Bootstrap {
     recording: Option<RecordingStatus>,
     processing: Option<PipelineProgress>,
     importing: Option<MeetingId>,
+    summary_enabled: bool,
+    codex_reason: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -94,6 +98,14 @@ impl Desktop {
         self.activity
             .lock()
             .map_err(|_| "后台任务状态暂不可用".into())
+    }
+
+    fn summary_enabled(&self) -> Result<bool> {
+        match fs::read(self.paths.root.join("summary-disabled")) {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(display(error)),
+        }
     }
 
     pub fn shutdown(&self) {
@@ -138,6 +150,7 @@ impl Activity {
                 .as_ref()
                 .is_some_and(|job| job.meeting == meeting)
             || self.importing == Some(meeting)
+            || self.summarizing == Some(meeting)
         {
             return Err("请先结束此会议正在运行的任务".into());
         }
@@ -173,18 +186,89 @@ fn audio_status(directory: &std::path::Path) -> Result<AudioManifest> {
 }
 
 #[tauri::command]
-pub fn bootstrap(state: State<'_, Desktop>) -> Result<Bootstrap> {
-    let activity = state.activity()?;
-    Ok(Bootstrap {
-        acknowledged: state.paths.root.join("privacy-acknowledged").is_file(),
-        meetings: state.store()?.list_meetings().map_err(display)?,
-        recording: activity.recording_status(),
-        processing: activity.processing.as_ref().map(|job| PipelineProgress {
-            meeting: job.meeting,
-            progress: job.progress.clone(),
-        }),
-        importing: activity.importing,
+pub async fn bootstrap(app: AppHandle) -> Result<Bootstrap> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let codex_reason = Codex::default().status().err().map(display);
+        let activity = state.activity()?;
+        Ok(Bootstrap {
+            acknowledged: state.paths.root.join("privacy-acknowledged").is_file(),
+            meetings: state.store()?.list_meetings().map_err(display)?,
+            recording: activity.recording_status(),
+            processing: activity.processing.as_ref().map(|job| PipelineProgress {
+                meeting: job.meeting,
+                progress: job.progress.clone(),
+            }),
+            importing: activity.importing,
+            summary_enabled: state.summary_enabled()?,
+            codex_reason,
+        })
     })
+    .await
+    .map_err(display)?
+}
+
+#[tauri::command]
+pub fn set_summary_enabled(state: State<'_, Desktop>, enabled: bool) -> Result<()> {
+    let activity = state.activity()?;
+    if activity.summarizing.is_some() {
+        return Err("请先等待当前纪要生成完成".into());
+    }
+    let path = state.paths.root.join("summary-disabled");
+    if enabled {
+        match fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(display(error)),
+            _ => Ok(()),
+        }
+    } else {
+        fs::write(path, b"1\n").map_err(display)
+    }
+}
+
+#[tauri::command]
+pub async fn generate_summary(app: AppHandle, meeting: MeetingId, consent: bool) -> Result<()> {
+    if !consent {
+        return Err("请先确认 Codex 云端推理提示".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let snapshot = {
+            let mut activity = state.activity()?;
+            activity.require_meeting_idle(meeting)?;
+            if activity.summarizing.is_some() {
+                return Err("另一份纪要正在生成，请稍后重试".into());
+            }
+            if !state.summary_enabled()? {
+                return Err("纪要功能已关闭".into());
+            }
+            let snapshot = state.store()?.meeting_data(meeting).map_err(display)?;
+            activity.summarizing = Some(meeting);
+            snapshot
+        };
+
+        let generated = Codex::default().generate(&snapshot);
+        let mut activity = state.activity()?;
+        activity.summarizing = None;
+        let mut store = state.store()?;
+        let current = store.meeting_data(meeting).map_err(display)?;
+        if current.words != snapshot.words
+            || current.notes != snapshot.notes
+            || current.participants != snapshot.participants
+            || current.speaker_mappings != snapshot.speaker_mappings
+        {
+            return store
+                .set_summary_error(meeting, "会议资料已更新，请重新生成")
+                .map_err(display);
+        }
+        match generated {
+            Ok(summary) => store.set_summary(meeting, Some(&summary)).map_err(display),
+            Err(error) => store
+                .set_summary_error(meeting, &error.to_string())
+                .map_err(display),
+        }
+    })
+    .await
+    .map_err(display)?
 }
 
 #[tauri::command]
@@ -252,6 +336,7 @@ pub async fn start_recording(
         let state = app.state::<Desktop>();
         let mut activity = state.activity()?;
         activity.require_idle()?;
+        activity.require_meeting_idle(meeting)?;
         let store = state.store()?;
         let directory = store.meeting_directory(meeting).map_err(display)?;
         if !audio_status(&directory)?.chunks.is_empty() {
@@ -338,6 +423,7 @@ pub async fn import_audio(window: WebviewWindow, meeting: MeetingId) -> Result<b
         let directory = {
             let mut activity = state.activity()?;
             activity.require_idle()?;
+            activity.require_meeting_idle(meeting)?;
             let directory = state.store()?.meeting_directory(meeting).map_err(display)?;
             if !audio_status(&directory)?.chunks.is_empty() {
                 return Err("此会议已有录音或导入音频".into());
@@ -358,6 +444,7 @@ pub fn start_pipeline(app: AppHandle, meeting: MeetingId, options: SpeechOptions
     let state = app.state::<Desktop>();
     let mut activity = state.activity()?;
     activity.require_idle()?;
+    activity.require_meeting_idle(meeting)?;
     let directory = state.store()?.meeting_directory(meeting).map_err(display)?;
     if audio_status(&directory)?.chunks.is_empty() {
         return Err("请先录音或导入 WAV".into());
