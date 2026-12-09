@@ -6,6 +6,7 @@ import {
 } from './api'
 import { Notes, Participants, Transcript } from './MeetingDetails'
 import { RecordingPanel } from './RecordingPanel'
+import { Settings } from './Settings'
 import { MeetingSummary } from './MeetingSummary'
 
 const STAGES = {
@@ -214,22 +215,16 @@ export function App() {
           <button type="button" className="quiet" onClick={() => setMicrophoneError('')}>关闭</button>
         </div>
       </div>}
-      {showSettings && <section className="meeting-content settings-pane" aria-labelledby="settings-title">
-        <header className="meeting-header"><h1 id="settings-title">设置</h1></header>
-        <label htmlFor="asr-model">ASR 模型</label>
-        <select id="asr-model" value={bootstrap.asr_model} disabled={pending} onChange={event => {
-          const model = event.target.value as AsrModel
-          void run(async () => {
-            await api.setAsrModel(model)
-            setBootstrap(current => current && { ...current, asr_model: model })
-          })
-        }}>
-          <option value="large_v3_turbo">{ASR_MODELS.large_v3_turbo}（约 547 MiB）</option>
-          <option value="base">{ASR_MODELS.base}（约 141 MiB）</option>
-        </select>
-        <p className="muted">首次转录时下载所选模型。选择会用于之后启动的转录，也可在旧会议中重新处理。</p>
-        <button type="button" onClick={() => setShowSettings(false)}>返回会议</button>
-      </section>}
+      {showSettings && <Settings preferences={bootstrap.preferences} model={bootstrap.asr_model} pending={pending}
+        onClose={() => setShowSettings(false)}
+        onSave={preferences => run(async () => {
+          const saved = await api.setPreferences(preferences)
+          setBootstrap(current => current && { ...current, preferences: saved })
+        })}
+        onSetModel={model => run(async () => {
+          await api.setAsrModel(model)
+          setBootstrap(current => current && { ...current, asr_model: model })
+        })} />}
       <div hidden={showSettings}>
         {open ? <MeetingPane key={open.meeting.id} view={open} recording={currentRecording}
           level={level?.meeting === selected ? level : null} progress={progress?.meeting === selected ? progress : null}
@@ -260,11 +255,10 @@ export function App() {
     <aside className="notes-pane" aria-label="笔记与参会者">
       {open && <div className="meeting-aside" hidden={showSettings} key={open.meeting.id}>
         <Notes view={open} pending={pending} run={run} />
-        <MeetingSummary view={open} enabled={bootstrap.summary_enabled} codexReason={bootstrap.codex_reason}
+        <MeetingSummary view={open} enabled={bootstrap.summary_enabled}
           pending={pending} blocked={currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected}
           onGenerate={() => run(async () => {
             await api.generateSummary(open.meeting.id)
-            setBootstrap(current => current && { ...current, codex_reason: null })
           }, true)}
           onToggle={enabled => run(async () => {
             await api.setSummaryEnabled(enabled)

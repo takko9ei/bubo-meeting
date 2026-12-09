@@ -1,5 +1,6 @@
 use std::{
-    fs,
+    fs::{self, OpenOptions},
+    io::Write,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
@@ -11,12 +12,12 @@ use bubo_core::{
     capture::{self, CaptureControl, CaptureError, CaptureEvent, CaptureHandle, InputDevice},
     export::{self, ExportFormat, TranscriptSegment},
     model::{Meeting, MeetingId, Note, Participant, ParticipantId, RecordingSwitch},
-    paths::AppPaths,
+    paths::{AppPaths, Preferences},
     pipeline::{Cancellation, Progress, ProgressTracker, Stage},
     recording::{Level, RecordingState},
     speech::{self, SpeechError, SpeechOptions},
     store::{ExportRecord, MeetingData, Store},
-    summary::Codex,
+    summary::CodexStatus,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, ipc::Channel};
@@ -115,7 +116,7 @@ pub struct Bootstrap {
     processing: Option<PipelineProgress>,
     importing: Option<MeetingId>,
     summary_enabled: bool,
-    codex_reason: Option<String>,
+    preferences: Preferences,
     asr_model: AsrModel,
 }
 
@@ -125,6 +126,7 @@ pub struct MeetingView {
     data: MeetingData,
     segments: Vec<TranscriptSegment>,
     audio: AudioManifest,
+    summary_error_detail: Option<String>,
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -232,7 +234,6 @@ fn audio_status(directory: &std::path::Path) -> Result<AudioManifest> {
 pub async fn bootstrap(app: AppHandle) -> Result<Bootstrap> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Desktop>();
-        let codex_reason = Codex::default().status().err().map(display);
         let activity = state.activity()?;
         let store = state.store()?;
         let recording = activity.recording_status();
@@ -251,7 +252,7 @@ pub async fn bootstrap(app: AppHandle) -> Result<Bootstrap> {
             }),
             importing: activity.importing,
             summary_enabled: state.summary_enabled()?,
-            codex_reason,
+            preferences: state.paths.preferences().map_err(display)?,
             asr_model: state.paths.asr_model().map_err(display)?,
         })
     })
@@ -263,6 +264,66 @@ pub async fn bootstrap(app: AppHandle) -> Result<Bootstrap> {
 pub fn set_asr_model(state: State<'_, Desktop>, model: AsrModel) -> Result<()> {
     let _activity = state.activity()?;
     state.paths.set_asr_model(model).map_err(display)
+}
+
+#[tauri::command]
+pub fn set_preferences(
+    state: State<'_, Desktop>,
+    mut preferences: Preferences,
+) -> Result<Preferences> {
+    let _activity = state.activity()?;
+    preferences.codex_path = preferences.codex_path.trim().into();
+    preferences.glossary = preferences
+        .glossary
+        .iter()
+        .flat_map(|term| term.lines())
+        .map(str::trim)
+        .filter(|term| !term.is_empty())
+        .map(str::to_owned)
+        .collect();
+    state.paths.set_preferences(&preferences).map_err(display)?;
+    Ok(preferences)
+}
+
+#[tauri::command]
+pub async fn codex_status(app: AppHandle) -> Result<CodexStatus> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let preferences = app
+            .state::<Desktop>()
+            .paths
+            .preferences()
+            .map_err(display)?;
+        Ok(preferences.codex().inspect())
+    })
+    .await
+    .map_err(display)?
+}
+
+fn log_summary_failure(
+    paths: &AppPaths,
+    meeting: MeetingId,
+    error: &bubo_core::summary::SummaryFailure,
+) {
+    let mut open = OpenOptions::new();
+    open.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let entry = format!(
+        "{} 会议 {} · {}\n{}\n\n",
+        now(),
+        meeting,
+        error,
+        error.detail
+    );
+    if let Err(log_error) = open
+        .open(paths.root.join("codex.log"))
+        .and_then(|mut file| file.write_all(entry.as_bytes()))
+    {
+        eprintln!("无法写入 Codex 应用日志：{log_error}\n{entry}");
+    }
 }
 
 #[tauri::command]
@@ -289,7 +350,7 @@ pub async fn generate_summary(app: AppHandle, meeting: MeetingId, consent: bool)
     }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Desktop>();
-        let snapshot = {
+        let (snapshot, codex) = {
             let mut activity = state.activity()?;
             activity.require_meeting_idle(meeting)?;
             if activity.summarizing.is_some() {
@@ -299,11 +360,15 @@ pub async fn generate_summary(app: AppHandle, meeting: MeetingId, consent: bool)
                 return Err("纪要功能已关闭".into());
             }
             let snapshot = state.store()?.meeting_data(meeting).map_err(display)?;
+            let codex = state.paths.preferences().map_err(display)?.codex();
             activity.summarizing = Some(meeting);
-            snapshot
+            (snapshot, codex)
         };
 
-        let generated = Codex::default().generate(&snapshot);
+        let generated = codex.generate(&snapshot);
+        if let Err(error) = &generated {
+            log_summary_failure(&state.paths, meeting, error);
+        }
         let mut activity = state.activity()?;
         activity.summarizing = None;
         let mut store = state.store()?;
@@ -320,7 +385,7 @@ pub async fn generate_summary(app: AppHandle, meeting: MeetingId, consent: bool)
         match generated {
             Ok(summary) => store.set_summary(meeting, Some(&summary)).map_err(display),
             Err(error) => store
-                .set_summary_error(meeting, &error.to_string())
+                .set_summary_failure(meeting, &error.to_string(), Some(&error.detail))
                 .map_err(display),
         }
     })
@@ -358,6 +423,7 @@ pub fn open_meeting(state: State<'_, Desktop>, meeting: MeetingId) -> Result<Mee
         data,
         segments,
         audio,
+        summary_error_detail: store.summary_error_detail(meeting).map_err(display)?,
     })
 }
 
@@ -586,6 +652,9 @@ pub fn start_pipeline(
         return Err("请先录音或导入 WAV".into());
     }
     options.model = state.paths.asr_model().map_err(display)?;
+    let preferences = state.paths.preferences().map_err(display)?;
+    preferences.apply_transcription(&mut options.transcription);
+    options.restore_punctuation = preferences.restore_punctuation;
     let cancel = Arc::new(Cancellation::default());
     let initial = Progress {
         stage: Stage::Models,

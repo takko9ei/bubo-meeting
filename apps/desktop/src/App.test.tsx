@@ -28,15 +28,18 @@ let initial: Bootstrap
 beforeEach(() => {
   view = {
     meeting, participants: [participant], segments: [], audio: { chunks: [], total_duration_ms: 0 },
-    notes: [], diarization_intervals: [], speaker_mappings: {}, summary: null,
+    notes: [], diarization_intervals: [], speaker_mappings: {}, summary: null, glossary: [],
   }
   initial = {
     acknowledged: true, meetings: [meeting], recording: null, recording_switches: [], processing: null, importing: null,
-    summary_enabled: true, codex_reason: null, asr_model: 'large_v3_turbo',
+    summary_enabled: true, asr_model: 'large_v3_turbo',
+    preferences: { codex_path: '', chinese_prompt: true, restore_punctuation: true, glossary: ['SSQ', 'ROS'] },
   }
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === 'bootstrap') return initial
     if (command === 'open_meeting') return view
+    if (command === 'codex_status') return { path: null, version: null, error: '找不到 Codex CLI' }
+    if (command === 'set_preferences') return (args as { preferences: Bootstrap['preferences'] }).preferences
     if (command === 'list_inputs') return [{ id: 'input', name: '测试麦克风', is_default: true }]
     if (command === 'mark_speaker') return { at_ms: 3500, resolved: 'shortcut' in (args as object) ? secondParticipant : null }
     return undefined
@@ -62,16 +65,19 @@ describe('Bubo Meeting', () => {
 
   it('confirms cloud processing, retries a pending summary, and displays citation checks', async () => {
     view.segments = [segment]
-    initial.codex_reason = '找不到 Codex CLI，请安装后重试'
+    view.summary_error = '找不到 Codex CLI，请安装后重试'
     let attempts = 0
     vi.mocked(invoke).mockImplementation(async command => {
       if (command === 'bootstrap') return initial
       if (command === 'open_meeting') return { ...view }
       if (command === 'list_inputs') return []
       if (command === 'generate_summary') {
-        if (++attempts === 1) view.summary_error = 'Codex 额度已用完，请稍后重试'
-        else {
+        if (++attempts === 1) {
+          view.summary_error = 'Codex 额度已用完，请稍后重试'
+          view.summary_error_detail = '命令：codex exec\n退出码：1\nstderr 尾部：quota'
+        } else {
           delete view.summary_error
+          delete view.summary_error_detail
           view.summary = {
             overview: [], topics: [], conclusions: [], actions: [], open_questions: [],
             viewpoints: [{
@@ -92,6 +98,10 @@ describe('Bubo Meeting', () => {
     expect(invoke).not.toHaveBeenCalledWith('generate_summary', expect.anything())
     fireEvent.click(screen.getByRole('button', { name: '确认并生成' }))
     expect(await screen.findByText(/待生成 · Codex 额度已用完/)).toBeTruthy()
+    const details = screen.getByText('查看错误详情').closest('details')!
+    expect(details.open).toBe(false)
+    fireEvent.click(within(details).getByText('查看错误详情'))
+    expect(within(details).getByText(/退出码：1/)).toBeTruthy()
     await waitFor(() => expect((screen.getByRole('button', { name: '重试纪要' }) as HTMLButtonElement).disabled).toBe(false))
     fireEvent.click(screen.getByRole('button', { name: '重试纪要' }))
     fireEvent.click(screen.getByRole('button', { name: '确认并生成' }))
@@ -101,6 +111,38 @@ describe('Bubo Meeting', () => {
     fireEvent.click(screen.getByLabelText('启用 Codex 纪要'))
     expect(await screen.findByText('纪要功能已关闭')).toBeTruthy()
     expect(invoke).toHaveBeenCalledWith('set_summary_enabled', { enabled: false })
+  })
+
+  it('shows Codex resolution and saves pronunciation and punctuation settings', async () => {
+    let saved = initial.preferences
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'bootstrap') return initial
+      if (command === 'open_meeting') return view
+      if (command === 'list_inputs') return []
+      if (command === 'codex_status') {
+        return saved.codex_path
+          ? { path: saved.codex_path, version: 'codex-cli 0.173.0', error: null }
+          : { path: null, version: null, error: '找不到 Codex CLI，请安装后重试' }
+      }
+      if (command === 'set_preferences') {
+        saved = (args as { preferences: Bootstrap['preferences'] }).preferences
+        return saved
+      }
+    })
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '设置' }))
+    expect(await screen.findByText(/找不到 Codex CLI/)).toBeTruthy()
+    expect((screen.getByLabelText('术语表') as HTMLTextAreaElement).value).toBe('SSQ\nROS')
+    fireEvent.change(screen.getByLabelText('Codex CLI 路径'), { target: { value: '/opt/test/bin/codex' } })
+    fireEvent.change(screen.getByLabelText('术语表'), { target: { value: ' HRV \n\nSRT' } })
+    fireEvent.click(screen.getByLabelText(/中文 Whisper 标点提示/))
+    fireEvent.click(screen.getByLabelText('转录后自动补全中文标点'))
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }))
+    expect(await screen.findByText('codex-cli 0.173.0')).toBeTruthy()
+    expect(screen.getByText('/opt/test/bin/codex')).toBeTruthy()
+    expect(saved).toEqual({
+      codex_path: '/opt/test/bin/codex', chinese_prompt: false, restore_punctuation: false, glossary: ['HRV', 'SRT'],
+    })
   })
 
   it('shows live levels and marks from digits or clicks while leaving text input editable', async () => {

@@ -38,6 +38,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         options.expected_speakers = Some(count.parse()?);
     }
     let (paths, mut store) = AppPaths::open(&root)?;
+    options.model = paths.asr_model()?;
+    let preferences = paths.preferences()?;
+    preferences.apply_transcription(&mut options.transcription);
+    options.restore_punctuation = preferences.restore_punctuation;
     let created = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
     let title = input.file_stem().unwrap_or_default().to_string_lossy();
     let meeting = store.create_meeting(&title, created)?;

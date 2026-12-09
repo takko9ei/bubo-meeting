@@ -93,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "{}",
             json!({
                 "status": "failed", "elapsed_s": seconds,
-                "schema_valid": (error == SummaryError::InvalidOutput).then_some(false),
+                "schema_valid": (error.kind == SummaryError::InvalidOutput).then_some(false),
                 "reason": error.to_string(),
             })
         ),

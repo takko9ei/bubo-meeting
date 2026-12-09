@@ -1,12 +1,8 @@
 use std::{
     collections::HashSet,
-    ffi::OsString,
     fs::{self, File},
     io::{self, Read},
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    path::Path,
 };
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -24,90 +20,24 @@ const CHUNK_MS: u64 = 4 * 60_000;
 const RESPONSE_BYTES: u64 = 12 * 1024;
 const TOLERANCE_MS: u64 = 2_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum SummaryError {
-    #[error("找不到 Codex CLI，请安装后重试")]
-    Missing,
-    #[error("请先在 Codex CLI 中使用 ChatGPT 登录")]
-    LoggedOut,
-    #[error("Codex 额度已用完，请稍后重试")]
-    Quota,
-    #[error("Codex 响应超时，请重试")]
-    Timeout,
-    #[error("Codex 调用失败，请检查连接与登录状态后重试")]
-    Execution,
-    #[error("Codex 两次返回的纪要均不符合格式，请重试")]
-    InvalidOutput,
-    #[error("单条转录记录超过纪要输入限制，请缩短发言人名称")]
-    InputTooLarge,
-    #[error("请先生成转录稿")]
-    NoTranscript,
-}
+pub use crate::codex::{Codex, CodexStatus, SummaryError, SummaryFailure};
 
-#[derive(Clone)]
-pub struct Codex {
-    program: PathBuf,
-    path: OsString,
-}
-
-impl Default for Codex {
-    fn default() -> Self {
-        // Finder launches the app with a shorter PATH than a login shell.
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let mut dirs: Vec<_> = std::env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .collect();
-        if cfg!(target_os = "macos") {
-            dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-                dirs.extend(
-                    [".local/bin", ".npm-global/bin", ".volta/bin"].map(|dir| home.join(dir)),
-                );
-            }
-        }
-        Self {
-            program: "codex".into(),
-            path: std::env::join_paths(dirs).unwrap_or(path),
-        }
-    }
-}
+use crate::codex::{Executable, Invocation, login_error};
 
 impl Codex {
-    pub fn new(program: impl Into<PathBuf>) -> Self {
-        Self {
-            program: program.into(),
-            ..Self::default()
-        }
-    }
-
-    pub fn status(&self) -> Result<(), SummaryError> {
-        let directory = tempfile::tempdir().map_err(|_| SummaryError::Execution)?;
-        let mut command = self.command(directory.path());
-        command.args(["login", "status"]).stdin(Stdio::null());
-        let (success, message) = run(&mut command, directory.path(), Duration::from_secs(15))?;
-        if success
-            && message
-                .to_ascii_lowercase()
-                .contains("logged in using chatgpt")
-        {
-            Ok(())
-        } else {
-            Err(SummaryError::LoggedOut)
-        }
-    }
-
-    pub fn generate(&self, data: &MeetingData) -> Result<Summary, SummaryError> {
-        self.status()?;
+    pub fn generate(&self, data: &MeetingData) -> Result<Summary, SummaryFailure> {
         if data.words.is_empty() {
-            return Err(SummaryError::NoTranscript);
+            return Err(SummaryError::NoTranscript.into());
         }
-        let directory = tempfile::tempdir().map_err(|_| SummaryError::Execution)?;
+        let executable = self.preflight(&mut CodexStatus::default())?;
+        let directory = tempfile::tempdir()?;
         let path = directory.path();
-        fs::write(path.join("schema.json"), SCHEMA).map_err(|_| SummaryError::Execution)?;
+        fs::write(path.join("schema.json"), SCHEMA)?;
         let mut parts = Vec::new();
         let mut source_references = HashSet::new();
         for chunk in chunks(data)? {
             let draft = self.request(
+                &executable,
                 path,
                 &format!("整理这一批会议资料（每行一个 JSON 记录）：\n{chunk}"),
             )?;
@@ -124,7 +54,7 @@ impl Codex {
                 };
                 let input =
                     serde_json::to_string(&[first, second]).map_err(|_| SummaryError::Execution)?;
-                merged.push(self.request(path, &format!(
+                merged.push(self.request(&executable, path, &format!(
                     "合并以下连续资料的分段纪要，归并跨段议题和重复条目，保留不同观点、结论、待办和未决问题。必须原样复制所属条目的时间戳及观点发言人。不要新增引用。\n{input}"
                 ))?);
             }
@@ -136,38 +66,30 @@ impl Codex {
             .checked(data, &source_references))
     }
 
-    fn command(&self, directory: &Path) -> Command {
-        let mut command = Command::new(&self.program);
-        command
-            .current_dir(directory)
-            .env("PATH", &self.path)
-            .env_remove("OPENAI_API_KEY")
-            .env_remove("CODEX_API_KEY")
-            .env_remove("OPENAI_BASE_URL");
-        command
-    }
-
-    fn request(&self, path: &Path, task: &str) -> Result<Draft, SummaryError> {
+    fn request(
+        &self,
+        executable: &Executable,
+        path: &Path,
+        task: &str,
+    ) -> Result<Draft, SummaryFailure> {
         let output = path.join("answer.json");
+        let input = path.join("input.txt");
+        let mut last_failure = SummaryFailure::from(SummaryError::InvalidOutput);
         for attempt in 0..2 {
-            if let Err(error) = fs::remove_file(&output)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                return Err(SummaryError::Execution);
+            match fs::remove_file(&output) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => {}
             }
             let correction = if attempt == 0 {
                 ""
             } else {
                 "\n上一次返回格式有误。请仅返回完整 JSON，严格遵守 schema。\n"
             };
-            let input = path.join("input.txt");
-            fs::write(&input, format!("{PROMPT}{correction}\n{task}"))
-                .map_err(|_| SummaryError::Execution)?;
-            let mut command = self.command(path);
+            let prompt = format!("{PROMPT}{correction}\n{task}");
+            fs::write(&input, &prompt)?;
+            let mut command = executable.command(path);
             command
                 .args([
-                    "-a",
-                    "never",
                     "exec",
                     "--skip-git-repo-check",
                     "--ephemeral",
@@ -176,98 +98,66 @@ impl Codex {
                     "--sandbox",
                     "read-only",
                     "-c",
+                    "approval_policy=\"never\"",
+                    "-c",
                     "model_provider=\"openai\"",
                     "-c",
                     "features.shell_tool=false",
                     "-c",
                     "web_search=\"disabled\"",
+                    "--json",
                     "--output-schema",
                     "schema.json",
                     "--output-last-message",
                     "answer.json",
                     "-",
                 ])
-                .stdin(File::open(input).map_err(|_| SummaryError::Execution)?);
-            let (success, diagnostics) = run(&mut command, path, Duration::from_secs(300))?;
-            if !success {
-                let diagnostics = diagnostics.to_ascii_lowercase();
-                return Err(
-                    if diagnostics.contains("usage limit")
-                        || diagnostics.contains("quota")
-                        || diagnostics.contains("rate limit")
-                    {
-                        SummaryError::Quota
-                    } else if diagnostics.contains("unauthorized") || diagnostics.contains("401") {
-                        SummaryError::LoggedOut
-                    } else {
-                        SummaryError::Execution
-                    },
-                );
+                .stdin(File::open(&input)?);
+            let response = Invocation::run(&mut command, "生成纪要", self.timeout, &prompt)?;
+            if !response.status.success() {
+                let message = response.message();
+                let kind = if ["usage limit", "quota", "rate limit"]
+                    .iter()
+                    .any(|hint| message.contains(hint))
+                {
+                    SummaryError::Quota
+                } else if login_error(&message) {
+                    SummaryError::LoggedOut
+                } else if [
+                    "invalid schema",
+                    "invalid json schema",
+                    "invalid_json_schema",
+                    "schema validation",
+                    "failed to load output schema",
+                ]
+                .iter()
+                .any(|hint| message.contains(hint))
+                {
+                    SummaryError::InvalidOutput
+                } else {
+                    SummaryError::Execution
+                };
+                return Err(response.failure(kind, "", &prompt));
             }
             let mut payload = Vec::new();
-            if let Ok(file) = File::open(&output)
-                && file
-                    .take(RESPONSE_BYTES + 1)
-                    .read_to_end(&mut payload)
-                    .is_ok()
-                && payload.len() as u64 <= RESPONSE_BYTES
-                && let Ok(draft) = serde_json::from_slice::<Draft>(&payload)
+            let note = match File::open(&output)
+                .and_then(|file| file.take(RESPONSE_BYTES + 1).read_to_end(&mut payload))
             {
-                return Ok(draft);
-            }
+                Err(error) => format!("未能读取纪要输出：{error}"),
+                Ok(_) if payload.len() as u64 > RESPONSE_BYTES => "纪要输出超过大小限制。".into(),
+                Ok(_) => match serde_json::from_slice::<Draft>(&payload) {
+                    Ok(draft) => return Ok(draft),
+                    Err(error) => format!(
+                        "纪要输出不符合 schema（第 {} 行，第 {} 列）。",
+                        error.line(),
+                        error.column()
+                    ),
+                },
+            };
+            last_failure = response.failure(SummaryError::InvalidOutput, &note, &prompt);
         }
-        Err(SummaryError::InvalidOutput)
+        Err(last_failure)
     }
-}
-
-fn run(
-    command: &mut Command,
-    path: &Path,
-    timeout: Duration,
-) -> Result<(bool, String), SummaryError> {
-    let log = path.join("codex.log");
-    let file = File::create(&log).map_err(|_| SummaryError::Execution)?;
-    command
-        .stdout(file.try_clone().map_err(|_| SummaryError::Execution)?)
-        .stderr(file);
-    let mut child = command.spawn().map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => SummaryError::Missing,
-        _ => SummaryError::Execution,
-    })?;
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(30)),
-            pending => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(if pending.is_err() {
-                    SummaryError::Execution
-                } else {
-                    SummaryError::Timeout
-                });
-            }
-        }
-    };
-    // CLI diagnostics can include the prompt. Only inspect a bounded tail for known errors.
-    use io::{Seek, SeekFrom};
-    let mut file = File::open(log).map_err(|_| SummaryError::Execution)?;
-    let tail = file
-        .metadata()
-        .map_err(|_| SummaryError::Execution)?
-        .len()
-        .min(8_192);
-    file.seek(SeekFrom::End(-(tail as i64)))
-        .map_err(|_| SummaryError::Execution)?;
-    let mut diagnostics = Vec::new();
-    file.take(tail)
-        .read_to_end(&mut diagnostics)
-        .map_err(|_| SummaryError::Execution)?;
-    Ok((
-        status.success(),
-        String::from_utf8_lossy(&diagnostics).into_owned(),
-    ))
 }
 
 fn chunks(data: &MeetingData) -> Result<Vec<String>, SummaryError> {
@@ -582,5 +472,49 @@ pub fn refresh_citations(data: &MeetingData, summary: &mut Summary) {
                 item.speaker.as_deref().or(legacy_name.as_deref()),
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    use super::*;
+    use crate::{model::Word, store::Store};
+
+    #[test]
+    fn timed_out_fake_codex_preserves_exit_and_redacted_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("codex");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+case "$1" in
+  --version) echo 'codex-cli 0.173.0' ;;
+  login) echo 'Logged in using ChatGPT' >&2 ;;
+  exec) echo 'running slowly' >&2; cat >&2; sleep 30 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut store = Store::open(":memory:", dir.path()).unwrap();
+        let meeting = store.create_meeting("test", 0).unwrap();
+        store
+            .replace_transcript(
+                meeting.id,
+                vec![Word::new("不应进入日志的会议内容", 0, 100)],
+            )
+            .unwrap();
+        let mut codex = Codex::new(executable);
+        codex.timeout = Duration::from_millis(400);
+        let error = codex
+            .generate(&store.meeting_data(meeting.id).unwrap())
+            .unwrap_err();
+        assert_eq!(error.kind, SummaryError::Timeout);
+        assert!(error.to_string().contains("响应超时"));
+        assert!(error.detail.contains("running slowly"));
+        assert!(error.detail.contains("退出码："));
+        assert!(!error.detail.contains("不应进入日志的会议内容"));
     }
 }

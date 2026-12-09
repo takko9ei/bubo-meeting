@@ -157,6 +157,7 @@ jobs:
           install -m 755 "$src/bubo-asr-compare.command" "$staging/"
           install -m 644 "$src/compare.py" "$src/metrics.py" "$src/qwen_worker.py" "$src/README.md" "$staging/"
           cp -R "$src/references" "$staging/"
+          install -m 644 crates/bubo-core/src/default-glossary.txt "$staging/"
           install -m 755 "$RUNNER_TEMP/whisper-build/bin/whisper-cli" "$staging/bin/"
           install -m 755 target/release/examples/summary_smoke "$staging/bin/"
           install -m 644 "$RUNNER_TEMP/whisper.cpp/LICENSE" "$staging/bin/whisper-license.txt"

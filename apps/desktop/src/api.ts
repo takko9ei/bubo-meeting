@@ -30,6 +30,8 @@ export type MeetingView = {
   notes: { at_ms: number | null; text: string }[]
   summary: Summary | null
   summary_error?: string
+  summary_error_detail?: string | null
+  glossary: string[]
   speaker_mappings: Record<string, number>
   diarization_intervals: { speaker_label: string }[]
   audio: { total_duration_ms: number; chunks: unknown[] }
@@ -59,9 +61,18 @@ export type Bootstrap = {
   processing: Progress | null
   importing: number | null
   summary_enabled: boolean
-  codex_reason: string | null
+  preferences: Preferences
   asr_model: AsrModel
 }
+
+export type Preferences = {
+  codex_path: string
+  chinese_prompt: boolean
+  restore_punctuation: boolean
+  glossary: string[]
+}
+
+export type CodexStatus = { path: string | null; version: string | null; error: string | null }
 
 export type AsrModel = 'large_v3_turbo' | 'base'
 export const ASR_MODELS: Record<AsrModel, string> = {
@@ -75,6 +86,8 @@ export type CaptureControl = 'pause' | 'resume' | 'stop'
 export const api = {
   bootstrap: () => invoke<Bootstrap>('bootstrap'),
   setSummaryEnabled: (enabled: boolean) => invoke("set_summary_enabled", { enabled }),
+  setPreferences: (preferences: Preferences) => invoke<Preferences>('set_preferences', { preferences }),
+  codexStatus: () => invoke<CodexStatus>('codex_status'),
   setAsrModel: (model: AsrModel) => invoke('set_asr_model', { model }),
   generateSummary: (meeting: number) => invoke("generate_summary", { meeting, consent: true }),
   acceptPrivacy: () => invoke('accept_privacy'),

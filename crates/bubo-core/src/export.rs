@@ -202,6 +202,44 @@ mod tests {
     };
 
     #[test]
+    fn json_exports_the_glossary_snapshot_of_the_saved_transcript() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("meetings.sqlite3");
+        let audio = directory.path().join("audio");
+        let mut store = Store::open(&database, &audio).unwrap();
+        let meeting = store.create_meeting("术语快照", 42).unwrap();
+        let glossary = vec!["SSQ".to_owned(), "聚散调节冲突".to_owned()];
+        assert!(store.meeting_data(meeting.id).unwrap().glossary.is_empty());
+        store
+            .apply_pipeline_with_glossary(
+                meeting.id,
+                100,
+                "generation",
+                vec![Word::new("SSQ", 0, 100)],
+                &[],
+                &glossary,
+            )
+            .unwrap();
+        drop(store);
+
+        let mut store = Store::open(&database, &audio).unwrap();
+        let saved = store.meeting_data(meeting.id).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&ExportFormat::Json.render(&saved).unwrap()).unwrap();
+        assert_eq!(json["glossary"], serde_json::json!(glossary));
+        store
+            .apply_pipeline(
+                meeting.id,
+                100,
+                "generation",
+                vec![Word::new("SSQ", 0, 100)],
+                &[],
+            )
+            .unwrap();
+        assert!(store.meeting_data(meeting.id).unwrap().glossary.is_empty());
+    }
+
+    #[test]
     fn exports_names_text_notes_and_unassigned_words() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = Store::open(":memory:", directory.path()).unwrap();

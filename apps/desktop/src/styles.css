@@ -63,6 +63,15 @@ time, .timer { font-variant-numeric: tabular-nums; }
 .settings-pane .meeting-header { margin-bottom: 18px; }
 .settings-pane label { font-weight: 650; }
 .settings-pane > button { margin-top: 8px; }
+.settings-pane form { display: grid; gap: 10px; width: min(100%, 32rem); }
+.settings-pane form h2 { margin-bottom: 0; }
+.settings-pane textarea { resize: vertical; }
+.settings-pane .settings-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.settings-pane code { overflow-wrap: anywhere; }
+.summary-error-detail { margin-block: .5rem; }
+.summary-error-detail summary { cursor: pointer; }
+.summary-error-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 15rem; overflow: auto; }
+
 .meeting-header > time { display: block; font-size: .85rem; margin-bottom: 13px; }
 .meeting-header h1, .welcome h1, .empty-meetings h1 {
   font-family: Georgia, "Songti SC", "Noto Serif CJK SC", serif;

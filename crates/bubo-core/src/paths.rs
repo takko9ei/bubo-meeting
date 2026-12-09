@@ -2,7 +2,48 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::{asr::AsrModel, store::Store};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    asr::{AsrModel, DEFAULT_GLOSSARY, TranscribeOptions},
+    store::Store,
+    summary::Codex,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub codex_path: String,
+    pub chinese_prompt: bool,
+    pub restore_punctuation: bool,
+    pub glossary: Vec<String>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            codex_path: String::new(),
+            chinese_prompt: true,
+            restore_punctuation: true,
+            glossary: DEFAULT_GLOSSARY.lines().map(str::to_owned).collect(),
+        }
+    }
+}
+
+impl Preferences {
+    pub fn codex(&self) -> Codex {
+        if self.codex_path.is_empty() {
+            Codex::default()
+        } else {
+            Codex::new(&self.codex_path)
+        }
+    }
+
+    pub fn apply_transcription(&self, options: &mut TranscribeOptions) {
+        options.chinese_prompt = self.chinese_prompt;
+        options.glossary.clone_from(&self.glossary);
+    }
+}
 
 pub struct AppPaths {
     pub root: PathBuf,
@@ -24,6 +65,22 @@ impl AppPaths {
         serde_json::to_writer(file.as_file_mut(), &model)?;
         file.as_file().sync_all()?;
         file.persist(self.root.join("asr-model.json"))?;
+        File::open(&self.root)?.sync_all()
+    }
+
+    pub fn preferences(&self) -> io::Result<Preferences> {
+        match File::open(self.root.join("preferences.json")) {
+            Ok(file) => Ok(serde_json::from_reader(file)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Preferences::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn set_preferences(&self, preferences: &Preferences) -> io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
+        serde_json::to_writer(file.as_file_mut(), preferences)?;
+        file.as_file().sync_all()?;
+        file.persist(self.root.join("preferences.json"))?;
         File::open(&self.root)?.sync_all()
     }
 

@@ -38,6 +38,33 @@ pub enum LanguagePolicy {
 pub struct TranscribeOptions {
     pub language: LanguagePolicy,
     pub glossary: Vec<String>,
+    pub chinese_prompt: bool,
+}
+
+pub const DEFAULT_GLOSSARY: &str = include_str!("default-glossary.txt");
+
+const CHINESE_PUNCTUATION_PROMPT: &str =
+    "上一项已经完成，接下来讨论下一项。时间到了，我们明天继续。";
+
+impl TranscribeOptions {
+    fn whisper_prompt(&self) -> String {
+        let chinese = matches!(&self.language, LanguagePolicy::Locked(lang) if lang.eq_ignore_ascii_case("zh"));
+        let glossary = self.glossary.join(if chinese { "、" } else { ", " });
+        if !chinese || !self.chinese_prompt {
+            return glossary;
+        }
+        if glossary.is_empty() {
+            CHINESE_PUNCTUATION_PROMPT.into()
+        } else {
+            format!("{glossary}。{CHINESE_PUNCTUATION_PROMPT}")
+        }
+    }
+}
+
+pub(crate) struct WhisperTranscript {
+    pub words: Vec<Word>,
+    #[cfg_attr(not(feature = "speech"), allow(dead_code))]
+    pub language: String,
 }
 
 /// 每次调用处理一个 VAD 片段，词的时间戳相对于输入音频。
@@ -99,6 +126,17 @@ impl AsrEngine for WhisperCli {
         opts: &TranscribeOptions,
         cancel: &Cancellation,
     ) -> Result<Vec<Word>, AsrError> {
+        Ok(self.decode(audio_path, opts, cancel)?.words)
+    }
+}
+
+impl WhisperCli {
+    pub(crate) fn decode(
+        &self,
+        audio_path: &Path,
+        opts: &TranscribeOptions,
+        cancel: &Cancellation,
+    ) -> Result<WhisperTranscript, AsrError> {
         cancel.check()?;
         let language = match &opts.language {
             LanguagePolicy::Auto => "auto",
@@ -131,8 +169,9 @@ impl AsrEngine for WhisperCli {
                 "--output-file",
             ])
             .arg(&output_stem);
-        if !opts.glossary.is_empty() {
-            command.arg("--prompt").arg(opts.glossary.join(", "));
+        let prompt = opts.whisper_prompt();
+        if !prompt.is_empty() {
+            command.arg("--prompt").arg(prompt);
         }
         let log = output_dir.path().join("stderr.log");
         let mut child = command
@@ -158,13 +197,20 @@ impl AsrEngine for WhisperCli {
                 stderr: String::from_utf8_lossy(&fs::read(log)?).trim().into(),
             });
         }
-        parse_whisper_json(&fs::read(output_stem.with_extension("json"))?)
+        decode_whisper_json(&fs::read(output_stem.with_extension("json"))?)
     }
 }
 
 #[derive(Deserialize)]
 struct WhisperOutput {
+    #[serde(default)]
+    result: WhisperResult,
     transcription: Vec<WhisperSegment>,
+}
+
+#[derive(Default, Deserialize)]
+struct WhisperResult {
+    language: String,
 }
 
 #[derive(Deserialize)]
@@ -213,6 +259,10 @@ fn raw_token_text<'de, D: Deserializer<'de>>(reader: D) -> Result<Vec<u8>, D::Er
 }
 
 pub fn parse_whisper_json(json: &[u8]) -> Result<Vec<Word>, AsrError> {
+    Ok(decode_whisper_json(json)?.words)
+}
+
+fn decode_whisper_json(json: &[u8]) -> Result<WhisperTranscript, AsrError> {
     let decoded: WhisperOutput = serde_json::from_slice(json)?;
     let mut words = Vec::new();
     let mut previous_text = String::new();
@@ -252,7 +302,10 @@ pub fn parse_whisper_json(json: &[u8]) -> Result<Vec<Word>, AsrError> {
             words.push(word);
         }
     }
-    Ok(words)
+    Ok(WhisperTranscript {
+        words,
+        language: decoded.result.language,
+    })
 }
 
 fn word_ranges(text: &str) -> Vec<Range<usize>> {
@@ -394,6 +447,23 @@ fn interpolate(span: Offsets, position: usize, total: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chinese_prompt_switch_preserves_glossary_in_other_languages() {
+        let mut options = TranscribeOptions {
+            language: LanguagePolicy::Locked("zh".into()),
+            glossary: vec!["SSQ".into(), "聚散调节冲突".into()],
+            chinese_prompt: true,
+        };
+        let prompt = options.whisper_prompt();
+        assert!(prompt.contains("SSQ、聚散调节冲突"));
+        assert!(prompt.contains("，") && prompt.contains("。"));
+        options.chinese_prompt = false;
+        assert_eq!(options.whisper_prompt(), "SSQ、聚散调节冲突");
+        options.chinese_prompt = true;
+        options.language = LanguagePolicy::Auto;
+        assert_eq!(options.whisper_prompt(), "SSQ, 聚散调节冲突");
+    }
 
     #[test]
     fn uses_aligned_tokens_and_merges_subwords() {

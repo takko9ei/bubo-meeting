@@ -213,19 +213,38 @@ def whisper_turns(segments):
     ]
 
 
-def evaluate(sample, engine, settings, temporary, env, reference_words):
+def read_glossary(home):
+    settings = Path(home) / "Library/Application Support/com.takko9ei.bubo-meeting/preferences.json"
+    try:
+        glossary = json.loads(settings.read_text(encoding="utf-8"))["glossary"]
+        if not isinstance(glossary, list) or not all(isinstance(term, str) for term in glossary):
+            raise ValueError("invalid glossary")
+        return glossary
+    except FileNotFoundError:
+        bundled = HERE / "default-glossary.txt"
+        source = HERE.parents[2] / "crates/bubo-core/src/default-glossary.txt"
+        return (bundled if bundled.is_file() else source).read_text(encoding="utf-8").splitlines()
+    except (OSError, KeyError, ValueError, TypeError):
+        raise StageError("无法读取桌面应用的术语表") from None
+
+
+def evaluate(sample, engine, settings, temporary, env, reference_words, glossary):
     output = temporary / f"{sample.id}-{engine}.json"
     output.unlink(missing_ok=True)
+    stdin = None
     if engine == QWEN:
         args = [str(settings), str(HERE / "qwen_worker.py"), str(sample.wav), sample.language, str(output)]
+        stdin = json.dumps(glossary).encode("utf-8")
     else:
         binary, weights = settings
         args = [
             str(binary), "-m", str(weights), "-f", str(sample.wav), "-l", sample.language,
             "-nfa", "-dtw", "large.v3.turbo", "-ojf", "-of", str(output.with_suffix("")),
         ]
+        if glossary:
+            args.extend(["--prompt", ", ".join(glossary)])
     started = time.perf_counter()
-    process = command(["/usr/bin/time", "-l", *args], "引擎推理", timeout=3600, env=env)
+    process = command(["/usr/bin/time", "-l", *args], "引擎推理", timeout=3600, env=env, stdin=stdin)
     wall = time.perf_counter() - started
     stderr = process.stderr.decode("utf-8", errors="replace")
     data = json.loads(output.read_text(encoding="utf-8", errors="replace"))
@@ -328,6 +347,10 @@ def compare(work, inputs, temporary, results):
         results["setup"]["host"] = {"status": "failed", "reason": "实际推理需要 Apple Silicon macOS"}
         return
     results["setup"]["host"] = {"status": "ok"}
+    glossary, status = step("读取桌面术语表", lambda: read_glossary(env.get("HOME", str(Path.home()))))
+    results["setup"]["glossary"] = status
+    glossary = glossary or []
+    results["glossary_terms"] = len(glossary)
     try:
         reference_words = json.loads((REFERENCES / "en.words.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -366,13 +389,13 @@ def compare(work, inputs, temporary, results):
                 outcome, status = step(
                     f"评测 {sample.id} / {engine}",
                     lambda: evaluate(sample, engine, settings, temporary, env,
-                                     reference_words if sample.id == EN else None),
+                                     reference_words if sample.id == EN else None, glossary),
                 )
                 row.update(status)
                 if outcome:
                     metrics, turns = outcome
                     row.update(metrics)
-                    if sample.id == EN and turns and not smoke_turns:
+                    if sample.id == EN and turns and not smoke_turns and not glossary:
                         smoke_turns, smoke_source = turns, engine
             results["runs"].append(row)
     for row in results["runs"]:
@@ -413,6 +436,8 @@ def report(results):
         details = [row["reason"]] if "reason" in row else row.get("warnings", [])
         for detail in details:
             lines.append(f"- {row['sample']} / {row['engine']} · {detail}")
+    if "glossary_terms" in results:
+        lines.extend(["", f"两个引擎使用的术语数 {results['glossary_terms']}。"])
     lines.extend(["", "## 纪要冒烟", ""])
     smoke = results["summary_smoke"]
     lines.append(f"- 状态 {smoke['status']}" + (f" · {smoke['reason']}" if "reason" in smoke else ""))

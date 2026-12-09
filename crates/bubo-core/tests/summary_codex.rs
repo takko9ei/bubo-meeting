@@ -51,20 +51,30 @@ fn fake(directory: &Path, status: &str, script: &str) -> Codex {
             r#"#!/bin/sh
 set -eu
 fixtures=$(dirname "$0")
+if [ "$1" = --version ]; then
+  printf '%s\n' 'codex-cli 0.173.0'
+  exit 0
+fi
 if [ "$1" = login ]; then
   [ "$2" = status ]
   {status}
 fi
-found_exec=false
+[ "$1" = exec ]
+found_schema=false
+found_sandbox=false
+found_approval=false
+found_json=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    exec) found_exec=true ;;
-    --output-schema) shift; test -s "$1"; grep -q '"未决问题"' "$1" ;;
+    --output-schema) shift; test -s "$1"; grep -q '"未决问题"' "$1"; found_schema=true ;;
+    --sandbox) shift; [ "$1" = read-only ]; found_sandbox=true ;;
+    'approval_policy="never"') found_approval=true ;;
+    --json) found_json=true ;;
     --output-last-message) shift; output="$1" ;;
   esac
   shift
 done
-[ "$found_exec" = true ]
+[ "$found_schema$found_sandbox$found_approval$found_json" = truetruetruetrue ]
 cat > "$fixtures/prompt"
 echo exec >> "$fixtures/calls"
 {script}
@@ -154,7 +164,11 @@ fi
         .remove("截止");
     write_fixture(path, "invalid_schema", &missing_due);
     let codex = fake(path, CHATGPT, r#"cp "$fixtures/invalid_schema" "$output""#);
-    assert_eq!(codex.generate(&data), Err(SummaryError::InvalidOutput));
+    let failure = codex.generate(&data).unwrap_err();
+    assert_eq!(failure.kind, SummaryError::InvalidOutput);
+    assert!(failure.to_string().contains("格式校验"));
+    assert!(failure.detail.contains("纪要输出不符合 schema"));
+    assert!(failure.detail.contains("退出码：0"));
 }
 
 #[test]
@@ -183,7 +197,9 @@ fn missing_or_api_key_only_codex_never_submits_a_prompt() {
     let (mut store, data) = database(path, &[3000]);
     let absent = Codex::new(path.join("missing"));
     let error = absent.generate(&data).unwrap_err();
-    assert_eq!(error, SummaryError::Missing);
+    assert_eq!(error.kind, SummaryError::Missing);
+    assert!(error.to_string().contains("找不到 Codex CLI"));
+    assert!(error.detail.contains("不可执行"));
     store
         .set_summary_error(data.meeting.id, &error.to_string())
         .unwrap();
@@ -194,7 +210,10 @@ fn missing_or_api_key_only_codex_never_submits_a_prompt() {
     );
     assert_eq!(pending.words, data.words);
     let codex = fake(path, "echo 'Logged in using an API key'; exit 0", "exit 99");
-    assert_eq!(codex.generate(&data), Err(SummaryError::LoggedOut));
+    assert_eq!(
+        codex.generate(&data).unwrap_err().kind,
+        SummaryError::LoggedOut
+    );
     assert!(!path.join("calls").exists());
 }
 
@@ -258,5 +277,65 @@ fi
             .lines()
             .count()
             >= 7
+    );
+}
+
+#[test]
+fn logged_out_preflight_keeps_path_version_and_stderr() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (_, data) = database(path, &[3000]);
+    let codex = fake(
+        path,
+        "echo 'Not logged in. Run codex login' >&2; exit 1",
+        "exit 99",
+    );
+    let status = codex.inspect();
+    assert_eq!(status.path, Some(path.join("codex")));
+    assert_eq!(status.version.as_deref(), Some("codex-cli 0.173.0"));
+    assert!(status.error.unwrap().contains("codex login"));
+    let failure = codex.generate(&data).unwrap_err();
+    assert_eq!(failure.kind, SummaryError::LoggedOut);
+    assert!(failure.detail.contains("退出码：1"));
+    assert!(failure.detail.contains("Not logged in"));
+    assert!(!path.join("calls").exists());
+}
+
+#[test]
+fn cli_schema_error_logs_stderr_and_error_events_without_prompt_or_credentials() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut store, data) = database(path, &[3000]);
+    let codex = fake(
+        path,
+        CHATGPT,
+        r#"
+echo 'whisper-sidecar marker' >&2
+echo 'Authorization: Bearer secret-api-token' >&2
+echo '笔记优先事项' >&2
+echo '{"type":"turn.failed","error":{"message":"invalid JSON schema"}}'
+exit 7
+"#,
+    );
+    let failure = codex.generate(&data).unwrap_err();
+    assert_eq!(failure.kind, SummaryError::InvalidOutput);
+    assert!(failure.detail.contains("whisper-sidecar marker"));
+    assert!(failure.detail.contains("退出码：7"));
+    assert!(failure.detail.contains("invalid JSON schema"));
+    assert!(!failure.detail.contains("secret-api-token"));
+    assert!(!failure.detail.contains("笔记优先事项"));
+    store
+        .set_summary_failure(data.meeting.id, &failure.to_string(), Some(&failure.detail))
+        .unwrap();
+    drop(store);
+    let mut reopened = Store::open(path.join("meeting.sqlite3"), path.join("audio")).unwrap();
+    assert_eq!(
+        reopened.summary_error_detail(data.meeting.id).unwrap(),
+        Some(failure.detail)
+    );
+    reopened.set_summary(data.meeting.id, None).unwrap();
+    assert_eq!(
+        reopened.summary_error_detail(data.meeting.id).unwrap(),
+        None
     );
 }

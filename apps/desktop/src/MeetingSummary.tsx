@@ -29,10 +29,9 @@ function SummarySection({ title, items }: { title: string; items: SummaryItem[] 
   </>
 }
 
-export function MeetingSummary({ view, enabled, codexReason, pending, blocked, onGenerate, onToggle }: {
+export function MeetingSummary({ view, enabled, pending, blocked, onGenerate, onToggle }: {
   view: MeetingView
   enabled: boolean
-  codexReason: string | null
   pending: boolean
   onGenerate: () => Promise<boolean>
   blocked: boolean
@@ -40,29 +39,30 @@ export function MeetingSummary({ view, enabled, codexReason, pending, blocked, o
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [generating, setGenerating] = useState(false)
-  const { summary, summary_error: error } = view
-  const reason = error || codexReason
+  const { summary, summary_error: error, summary_error_detail: detail } = view
 
   async function generate() {
     dialog.current?.close()
     setGenerating(true)
-    await onGenerate()
-    setGenerating(false)
+    try { await onGenerate() } finally { setGenerating(false) }
   }
 
   return <section className="summary" aria-labelledby="summary-title">
     <h2 id="summary-title">纪要</h2>
     <label className="checkbox"><input type="checkbox" checked={enabled} disabled={pending}
       onChange={event => void onToggle(event.target.checked)} />启用 Codex 纪要</label>
-    <p className={reason && enabled ? 'job-error' : 'muted'} role="status">
-      {!enabled ? '纪要功能已关闭' : generating ? '正在生成纪要…' :
-        error ? `待生成 · ${error}` : summary ? (codexReason ? `已生成 · ${codexReason}` : '已生成') :
-          codexReason ? `待生成 · ${codexReason}` :
+    <p className={error && enabled ? 'job-error' : 'muted'} role="status">
+      {!enabled ? '纪要功能已关闭' : generating ? '正在检查 Codex 并生成纪要…' :
+        error ? `待生成 · ${error}` : summary ? '已生成' :
           view.segments.length ? '待生成' : '待生成 · 请先生成转录稿'}
     </p>
+    {enabled && !generating && error && detail && <details className="summary-error-detail">
+      <summary>查看错误详情</summary>
+      <pre>{detail}</pre>
+    </details>}
     {enabled && <button type="button" disabled={pending || blocked || !view.segments.length}
       onClick={() => dialog.current?.showModal()}>
-      {reason ? '重试纪要' : summary ? '重新生成纪要' : '生成纪要'}
+      {error ? '重试纪要' : summary ? '重新生成纪要' : '生成纪要'}
     </button>}
     <dialog ref={dialog} className="summary-dialog" aria-labelledby="summary-consent-title">
       <h3 id="summary-consent-title">确认生成纪要</h3>
