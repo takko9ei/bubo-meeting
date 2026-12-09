@@ -79,7 +79,7 @@ echo exec >> "$fixtures/calls"
 fn draft(start: i64, end: i64, person: &str) -> Value {
     let spans = json!([{ "开始毫秒": start, "结束毫秒": end }]);
     json!({
-        "概要": [{ "内容": "项目进展", "时间戳": spans }],
+        "概要": { "内容": "项目进展", "时间戳": spans },
         "议题": [],
         "观点": [{ "内容": "同意推进", "发言人": person, "时间戳": spans }],
         "结论": [],
@@ -163,8 +163,8 @@ fn marks_mismatched_speaker_and_timestamps_independently() {
     let path = directory.path();
     let (_, data) = database(path, &[3000]);
     let mut invalid = draft(3000, 3500, "小周");
-    invalid["议题"] = draft(1000, 5501, "小林")["概要"].clone();
-    invalid["未决问题"] = draft(-1, 3500, "小林")["概要"].clone();
+    invalid["议题"] = json!([draft(1000, 5501, "小林")["概要"]]);
+    invalid["未决问题"] = json!([draft(-1, 3500, "小林")["概要"]]);
     write_fixture(path, "citations", &invalid);
     let codex = fake(path, CHATGPT, r#"cp "$fixtures/citations" "$output""#);
     let result = codex.generate(&data).unwrap();
@@ -216,7 +216,7 @@ fn splits_by_time_and_payload_size_and_keeps_original_merged_citations() {
     write_fixture(path, "early", &draft(3000, 3500, "小林"));
     write_fixture(path, "late", &draft(250000, 250500, "小林"));
     let mut merged = draft(3000, 3500, "小林");
-    merged["概要"][0]["时间戳"].as_array_mut().unwrap().extend([
+    merged["概要"]["时间戳"].as_array_mut().unwrap().extend([
         json!({"开始毫秒": 250000, "结束毫秒": 250500}),
         json!({"开始毫秒": 3001, "结束毫秒": 3500}),
     ]);
@@ -224,7 +224,7 @@ fn splits_by_time_and_payload_size_and_keeps_original_merged_citations() {
     write_fixture(
         path,
         "empty",
-        &json!({"概要":[],"议题":[],"观点":[],"结论":[],"待办":[],"未决问题":[]}),
+        &json!({"概要":{"内容":"","时间戳":[]},"议题":[],"观点":[],"结论":[],"待办":[],"未决问题":[]}),
     );
     let codex = fake(
         path,

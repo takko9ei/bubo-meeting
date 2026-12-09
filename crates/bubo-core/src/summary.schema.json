@@ -3,7 +3,7 @@
   "additionalProperties": false,
   "required": ["概要", "议题", "观点", "结论", "待办", "未决问题"],
   "properties": {
-    "概要": { "type": "array", "items": { "$ref": "#/$defs/条目" } },
+    "概要": { "$ref": "#/$defs/条目" },
     "议题": { "type": "array", "items": { "$ref": "#/$defs/条目" } },
     "观点": {
       "type": "array",

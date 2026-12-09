@@ -408,7 +408,7 @@ fn nullable<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>
 #[serde(deny_unknown_fields)]
 struct Draft {
     #[serde(rename = "概要")]
-    overview: Vec<Entry>,
+    overview: Entry,
     #[serde(rename = "议题")]
     topics: Vec<Entry>,
     #[serde(rename = "观点")]
@@ -423,26 +423,22 @@ struct Draft {
 
 impl Draft {
     fn references(&self) -> impl Iterator<Item = Reference> {
-        [
-            &self.overview,
-            &self.topics,
-            &self.conclusions,
-            &self.open_questions,
-        ]
-        .into_iter()
-        .flatten()
-        .flat_map(|entry| entry.spans.iter().map(|span| (*span, None)))
-        .chain(
-            self.actions
-                .iter()
-                .flat_map(|entry| entry.spans.iter().map(|span| (*span, None))),
-        )
-        .chain(self.viewpoints.iter().flat_map(|entry| {
-            entry
-                .spans
-                .iter()
-                .map(|span| (*span, Some(entry.speaker.clone())))
-        }))
+        std::iter::once(&self.overview)
+            .chain(self.topics.iter())
+            .chain(&self.conclusions)
+            .chain(&self.open_questions)
+            .flat_map(|entry| entry.spans.iter().map(|span| (*span, None)))
+            .chain(
+                self.actions
+                    .iter()
+                    .flat_map(|entry| entry.spans.iter().map(|span| (*span, None))),
+            )
+            .chain(self.viewpoints.iter().flat_map(|entry| {
+                entry
+                    .spans
+                    .iter()
+                    .map(|span| (*span, Some(entry.speaker.clone())))
+            }))
     }
 
     fn checked(self, data: &MeetingData, sources: &HashSet<Reference>) -> Summary {
@@ -478,7 +474,7 @@ impl Draft {
                 .collect()
         };
         Summary {
-            overview: entries(self.overview),
+            overview: vec![item(self.overview.text, self.overview.spans, None)],
             topics: entries(self.topics),
             conclusions: entries(self.conclusions),
             open_questions: entries(self.open_questions),
