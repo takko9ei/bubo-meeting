@@ -89,14 +89,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
             );
         }
-        Err(error) => println!(
-            "{}",
-            json!({
-                "status": "failed", "elapsed_s": seconds,
-                "schema_valid": (error.kind == SummaryError::InvalidOutput).then_some(false),
-                "reason": error.to_string(),
-            })
-        ),
+        Err(error) => {
+            eprintln!("Codex: {error}");
+            println!(
+                "{}",
+                json!({
+                    "status": "failed", "elapsed_s": seconds,
+                    "schema_valid": (error.kind == SummaryError::InvalidOutput).then_some(false),
+                    "reason": error.to_string(),
+                })
+            );
+        }
     }
     Ok(())
 }

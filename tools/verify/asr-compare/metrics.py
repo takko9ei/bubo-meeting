@@ -25,7 +25,7 @@ def error_rate(reference, hypothesis, language):
             "reference_units": len(ref), "value": previous[-1] / len(ref)}
 
 
-def whisper_words(segments):
+def whisper_words(segments, language="en"):
     """Join BPE fragments and use DTW time (units of 10 ms) at each word onset."""
     words = []
     for segment in segments:
@@ -41,14 +41,18 @@ def whisper_words(segments):
                 starts[position] = round(start * 10)
             parts.append(part)
             length += len(part)
-        for word in re.finditer(r"[^\W_]+(?:['’][^\W_]+)*", "".join(parts)):
-            words.append((word.group(), starts.get(word.start())))
+        text = "".join(parts)
+        if language == "en":
+            for word in re.finditer(r"[^\W_]+(?:['’][^\W_]+)*", text):
+                words.append((word.group(), starts.get(word.start())))
+        else:
+            words.extend((char, starts.get(index)) for index, char in enumerate(text) if units(char, language))
     return words
 
 
-def onset_error(reference, hypothesis):
+def onset_error(reference, hypothesis, language="en"):
     """Use monotonic Levenshtein matches, excluding substitutions and missing times."""
-    hyp = [(unit, start) for text, start in hypothesis for unit in units(text, "en")]
+    hyp = [(unit, start) for text, start in hypothesis for unit in units(text, language)]
     n, m = len(reference), len(hyp)
     distance = [[0] * (m + 1) for _ in range(n + 1)]
     distance[0] = list(range(m + 1))
@@ -73,15 +77,13 @@ def onset_error(reference, hypothesis):
             i -= 1
         else:
             j -= 1
-    errors.sort()
+    return onset_summary(errors, n)
+
+
+def onset_summary(errors, n):
     return {
         "matched_words": len(errors), "reference_words": n,
         "mae_ms": statistics.mean(errors) if errors else None,
         "median_ms": statistics.median(errors) if errors else None,
         "max_ms": max(errors, default=None),
     }
-
-
-def peak_rss(stderr):
-    match = re.search(r"^\s*(\d+)\s+maximum resident set size\s*$", stderr, re.MULTILINE)
-    return int(match[1]) if match and int(match[1]) > 0 else None
