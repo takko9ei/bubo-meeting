@@ -16,6 +16,7 @@ fn main() {
                 store: Mutex::new(store),
                 activity: Mutex::default(),
             });
+            commands::probe_codex_at_startup(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

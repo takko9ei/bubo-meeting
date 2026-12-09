@@ -1,11 +1,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     asr::{AsrModel, DEFAULT_GLOSSARY, TranscribeOptions},
+    codex::{BRIDGE_FILE, CACHE_FILE},
     store::Store,
     summary::Codex,
 };
@@ -31,14 +33,6 @@ impl Default for Preferences {
 }
 
 impl Preferences {
-    pub fn codex(&self) -> Codex {
-        if self.codex_path.is_empty() {
-            Codex::default()
-        } else {
-            Codex::new(&self.codex_path)
-        }
-    }
-
     pub fn apply_transcription(&self, options: &mut TranscribeOptions) {
         options.chinese_prompt = self.chinese_prompt;
         options.glossary.clone_from(&self.glossary);
@@ -49,9 +43,28 @@ pub struct AppPaths {
     pub root: PathBuf,
     pub models: PathBuf,
     _lock: File,
+    codex_gate: Arc<Mutex<()>>,
 }
 
 impl AppPaths {
+    pub fn codex(&self) -> io::Result<Codex> {
+        let preferences = self.preferences()?;
+        let codex = if preferences.codex_path.is_empty() {
+            Codex::default()
+        } else {
+            Codex::new(&preferences.codex_path)
+        };
+        Ok(codex.with_storage(self.root.clone(), self.codex_gate.clone()))
+    }
+
+    pub fn has_codex_bridge(&self) -> bool {
+        self.root.join(BRIDGE_FILE).is_file()
+    }
+
+    pub fn has_codex_runtime(&self) -> bool {
+        self.root.join(CACHE_FILE).is_file()
+    }
+
     pub fn asr_model(&self) -> io::Result<AsrModel> {
         match File::open(self.root.join("asr-model.json")) {
             Ok(file) => Ok(serde_json::from_reader(file)?),
@@ -117,6 +130,7 @@ impl AppPaths {
                 root,
                 models,
                 _lock: lock,
+                codex_gate: Arc::default(),
             },
             store,
         ))

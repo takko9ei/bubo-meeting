@@ -1,39 +1,64 @@
+mod discovery;
+
 use std::{
-    ffi::OsString,
-    fs::File,
-    io::{self, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
-    sync::LazyLock,
+    fs::{File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::PathBuf,
+    process::{Command, ExitStatus},
+    sync::{Arc, LazyLock, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
 
+pub use discovery::CodexSource;
+pub(super) use discovery::Environment;
+use discovery::resolve;
+pub(crate) use discovery::{BRIDGE_FILE, CACHE_FILE};
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_BYTES: u64 = 8_192;
+const STREAM_LIMIT: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SummaryError {
     #[error(
-        "找不到 Codex CLI。请在终端运行 npm install -g @openai/codex，或在设置中填写 Codex CLI 的绝对路径"
+        "找不到 Codex CLI 或无法启动。请在终端安装 Codex，在设置中填写绝对路径，或运行 bubo-codex-setup.command"
     )]
     Missing,
-    #[error("Codex CLI 尚未使用 ChatGPT 登录。请在终端运行 codex login 后重试")]
+    #[error("Codex CLI 尚未使用 ChatGPT 登录。请在终端运行 codex login 后重新检查")]
     LoggedOut,
     #[error("Codex 额度已用完，请稍后重试")]
     Quota,
-    #[error("Codex 响应超时，请重试")]
+    #[error("Codex 响应超时。请检查网络后重试")]
     Timeout,
-    #[error("Codex 调用失败，请查看错误详情")]
+    #[error("Codex 调用失败。请在设置中重新检查，或查看错误详情")]
     Execution,
     #[error("Codex 纪要未通过格式校验，请重试")]
     InvalidOutput,
+    #[error("Codex 输出超过大小限制。请缩短会议分段或减少笔记后重试")]
+    OutputTooLarge,
     #[error("单条转录记录超过纪要输入限制，请缩短发言人名称")]
     InputTooLarge,
     #[error("请先生成转录稿")]
     NoTranscript,
+}
+
+impl SummaryError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Missing => "CODEX_UNAVAILABLE",
+            Self::LoggedOut => "NOT_LOGGED_IN",
+            Self::Timeout => "TIMEOUT",
+            Self::InvalidOutput => "SCHEMA_INVALID",
+            Self::OutputTooLarge => "OUTPUT_TOO_LARGE",
+            Self::Execution => "NONZERO_EXIT",
+            Self::Quota => "QUOTA_EXCEEDED",
+            Self::InputTooLarge => "INPUT_TOO_LARGE",
+            Self::NoTranscript => "NO_TRANSCRIPT",
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -43,21 +68,27 @@ pub struct SummaryFailure {
     pub detail: String,
 }
 
-impl From<SummaryError> for SummaryFailure {
-    fn from(kind: SummaryError) -> Self {
+impl SummaryFailure {
+    fn new(kind: SummaryError, metadata: &str) -> Self {
         Self {
             kind,
-            detail: kind.to_string(),
+            detail: format!("分类：{}\n{metadata}", kind.code()),
         }
+    }
+}
+
+impl From<SummaryError> for SummaryFailure {
+    fn from(kind: SummaryError) -> Self {
+        Self::new(kind, "退出码：未启动")
     }
 }
 
 impl From<io::Error> for SummaryFailure {
     fn from(error: io::Error) -> Self {
-        Self {
-            kind: SummaryError::Execution,
-            detail: redact(&error.to_string()),
-        }
+        Self::new(
+            SummaryError::Execution,
+            &format!("本地读写失败（{:?}）。", error.kind()),
+        )
     }
 }
 
@@ -65,12 +96,15 @@ impl From<io::Error> for SummaryFailure {
 pub struct CodexStatus {
     pub path: Option<PathBuf>,
     pub version: Option<String>,
+    pub source: Option<CodexSource>,
+    pub error_code: Option<&'static str>,
     pub error: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct Codex {
     program: Option<PathBuf>,
+    storage: Option<(PathBuf, Arc<Mutex<()>>)>,
     pub(super) timeout: Duration,
 }
 
@@ -78,6 +112,7 @@ impl Default for Codex {
     fn default() -> Self {
         Self {
             program: None,
+            storage: None,
             timeout: Duration::from_secs(300),
         }
     }
@@ -91,217 +126,133 @@ impl Codex {
         }
     }
 
+    pub(crate) fn with_storage(mut self, root: PathBuf, gate: Arc<Mutex<()>>) -> Self {
+        self.storage = Some((root, gate));
+        self
+    }
+
     pub fn inspect(&self) -> CodexStatus {
         let mut status = CodexStatus::default();
-        status.error = self
-            .preflight(&mut status)
-            .err()
-            .map(|error| error.to_string());
+        if let Err(error) = self.preflight(&mut status, true) {
+            self.log_failure(error.kind, status.version.as_deref(), &error.detail);
+            status.error_code = Some(error.kind.code());
+            status.error = Some(error.to_string());
+        }
         status
     }
 
-    pub(super) fn preflight(&self, status: &mut CodexStatus) -> Result<Executable, SummaryFailure> {
-        let directory = tempfile::tempdir()?;
-        let mut executable = self.resolve(directory.path())?;
-        status.path = Some(executable.program.clone());
-        let version = |executable: &Executable| {
-            let mut command = executable.command(directory.path());
-            command.arg("--version");
-            Invocation::run(&mut command, "检查版本", PROBE_TIMEOUT, "")
+    pub(super) fn preflight(
+        &self,
+        status: &mut CodexStatus,
+        refresh: bool,
+    ) -> Result<Environment, SummaryFailure> {
+        let (root, _guard) = match &self.storage {
+            Some((root, gate)) => (
+                Some(root.as_path()),
+                Some(gate.lock().map_err(|_| SummaryError::Execution)?),
+            ),
+            None => (None, None),
         };
-        let mut response = version(&executable)?;
-        // An npm shim may need node from a version manager initialized by the login shell.
-        if !response.status.success() && response.stderr.contains("node") {
-            executable.load_login_path(directory.path());
-            response = version(&executable)?;
+        if let Some(program) = &self.program {
+            status.source = Some(CodexSource::Manual);
+            status.path = Some(program.clone());
         }
-        if !response.status.success() {
-            return Err(response.failure(SummaryError::Execution, "", ""));
+        let directory = tempfile::tempdir()?;
+        let mut resolved = resolve(self.program.as_deref(), root, refresh, directory.path())?;
+        status.path = Some(resolved.environment.path.clone());
+        status.source = Some(resolved.source);
+        let version = |environment: &Environment| {
+            let mut command = environment.command(directory.path());
+            command.arg("--version");
+            let response = Invocation::run(&mut command, "检查版本", PROBE_TIMEOUT)?;
+            if !response.status.success() {
+                return Err(response.failure(response.classify(), ""));
+            }
+            let version = version_line(&response.stdout).or_else(|| version_line(&response.stderr));
+            version
+                .map(str::to_owned)
+                .ok_or_else(|| response.failure(SummaryError::Execution, "未返回 Codex CLI 版本。"))
+        };
+        let detected_version = match version(&resolved.environment) {
+            Err(first) if resolved.source == CodexSource::Auto => {
+                match root.and_then(discovery::load_bridge) {
+                    Some(bridge)
+                        if bridge.environment.path != resolved.environment.path
+                            || bridge.environment.path_env != resolved.environment.path_env =>
+                    {
+                        self.log_failure(first.kind, None, &first.detail);
+                        resolved = bridge;
+                        status.path = Some(resolved.environment.path.clone());
+                        status.source = Some(resolved.source);
+                        version(&resolved.environment)?
+                    }
+                    _ => return Err(first),
+                }
+            }
+            result => result?,
+        };
+        status.version = Some(detected_version.clone());
+        resolved.environment.version = Some(detected_version);
+        if let Some(root) = root {
+            resolved.save(root)?;
         }
-        status.version = response
-            .stdout
-            .lines()
-            .chain(response.stderr.lines())
-            .find(|line| line.starts_with("codex-cli "))
-            .map(str::to_owned);
-        if status.version.is_none() {
-            return Err(response.failure(SummaryError::Execution, "未返回 Codex CLI 版本。", ""));
-        }
-        let mut command = executable.command(directory.path());
+
+        let mut command = resolved.environment.command(directory.path());
         command.args(["login", "status"]);
-        let response = Invocation::run(&mut command, "检查登录状态", PROBE_TIMEOUT, "")?;
+        let response = Invocation::run(&mut command, "检查登录状态", PROBE_TIMEOUT)?;
         let message = response.message();
-        if !response.status.success() || !message.contains("logged in using chatgpt") {
+        if !response.status.success()
+            || !message
+                .lines()
+                .any(|line| line.trim() == "logged in using chatgpt")
+        {
             let kind = if response.status.success() || login_error(&message) {
                 SummaryError::LoggedOut
             } else {
-                SummaryError::Execution
+                response.classify()
             };
-            return Err(response.failure(kind, "", ""));
+            return Err(response.failure(kind, ""));
         }
-        Ok(executable)
+        self.log(None, status.version.as_deref(), &response.metadata(""));
+        Ok(resolved.environment)
     }
 
-    fn resolve(&self, directory: &Path) -> Result<Executable, SummaryFailure> {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let mut bins = Vec::new();
-        if let Some(home) = &home {
-            bins.push(home.join(".local/bin"));
-        }
-        bins.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-        for key in ["NPM_CONFIG_PREFIX", "npm_config_prefix"] {
-            if let Some(prefix) = std::env::var_os(key)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-            {
-                bins.push(prefix.join("bin"));
-            }
-        }
-        if let Some(home) = &home {
-            bins.extend([".npm-global/bin", ".volta/bin"].map(|bin| home.join(bin)));
-        }
-        bins.extend(split_path(std::env::var_os("PATH").unwrap_or_default()));
-        #[cfg(unix)]
-        bins.extend(["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from));
-        let mut executable = Executable {
-            program: PathBuf::new(),
-            bins,
-        };
-        if let Some(configured) = &self.program {
-            let program = match (configured.strip_prefix("~"), &home) {
-                (Ok(relative), Some(home)) => home.join(relative),
-                _ => configured.clone(),
-            };
-            if !is_executable(&program) {
-                return Err(SummaryFailure {
-                    kind: SummaryError::Missing,
-                    detail: format!(
-                        "设置中的 Codex 路径不可执行：{}\n退出码：未启动",
-                        redact(&program.display().to_string())
-                    ),
-                });
-            }
-            executable.program = program;
-        } else if let Some(program) = find("codex", &executable.bins) {
-            executable.program = program;
-        } else if let Some(program) = executable
-            .npm_codex(directory)
-            .or_else(|| executable.load_login_path(directory))
-            .or_else(|| executable.npm_codex(directory))
-        {
-            executable.program = program;
-        } else {
-            return Err(SummaryFailure {
-                kind: SummaryError::Missing,
-                detail:
-                    "已检查常见安装目录、npm 全局目录、应用 PATH 和登录 shell 的 command -v codex。"
-                        .into(),
-            });
-        }
-        // Resolve the displayed path without canonicalizing npm symlinks or shims.
-        if let Some(bin) = executable.program.parent() {
-            executable.bins.insert(0, bin.to_owned());
-        }
-        Ok(executable)
-    }
-}
-
-pub(super) struct Executable {
-    program: PathBuf,
-    bins: Vec<PathBuf>,
-}
-
-impl Executable {
-    pub(super) fn command(&self, directory: &Path) -> Command {
-        let mut command = Command::new(&self.program);
-        command
-            .current_dir(directory)
-            .stdin(Stdio::null())
-            .env_remove("OPENAI_API_KEY")
-            .env_remove("CODEX_API_KEY")
-            .env_remove("OPENAI_BASE_URL");
-        if let Ok(path) = std::env::join_paths(&self.bins) {
-            command.env("PATH", path);
-        }
-        command
+    pub(super) fn log_failure(
+        &self,
+        kind: SummaryError,
+        version: Option<&str>,
+        metadata: &str,
+    ) -> Option<String> {
+        self.log(Some(kind), version, metadata)
     }
 
-    fn npm_codex(&self, directory: &Path) -> Option<PathBuf> {
-        let npm = Self {
-            program: find("npm", &self.bins)?,
-            bins: self.bins.clone(),
-        };
-        let mut command = npm.command(directory);
-        command.args(["prefix", "--global"]);
-        let output = Invocation::run(&mut command, "检查 npm 全局目录", PROBE_TIMEOUT, "").ok()?;
-        let candidate = Path::new(output.stdout.trim()).join("bin/codex");
-        (output.status.success() && is_executable(&candidate)).then_some(candidate)
-    }
-
-    fn load_login_path(&mut self, directory: &Path) -> Option<PathBuf> {
-        const PATH_MARKER: &str = "__BUBO_PATH__=";
-        let shell = std::env::var_os("SHELL")
-            .map(PathBuf::from)
-            .filter(|path| is_executable(path))
-            .unwrap_or_else(|| {
-                PathBuf::from(if cfg!(target_os = "macos") {
-                    "/bin/zsh"
-                } else {
-                    "/bin/sh"
-                })
-            });
-        let mut command = Command::new(shell);
-        command.current_dir(directory).stdin(Stdio::null()).args([
-            "-lc",
-            r#"command -v codex; printf '\n__BUBO_PATH__=%s\n' "$PATH""#,
-        ]);
-        let output = Invocation::run(&mut command, "检查登录 shell", PROBE_TIMEOUT, "").ok()?;
-        if let Some(path) = output
-            .stdout
-            .lines()
-            .rev()
-            .find_map(|line| line.strip_prefix(PATH_MARKER))
-        {
-            self.bins.extend(split_path(path.into()));
-        }
-        output
-            .stdout
-            .lines()
-            .rev()
-            .map(Path::new)
-            .find(|path| {
-                path.file_name().is_some_and(|name| name == "codex") && is_executable(path)
-            })
-            .map(Path::to_owned)
-            .or_else(|| find("codex", &self.bins))
-    }
-}
-
-fn split_path(path: OsString) -> Vec<PathBuf> {
-    std::env::split_paths(&path)
-        .filter(|dir| dir.is_absolute())
-        .collect()
-}
-
-fn find(program: &str, bins: &[PathBuf]) -> Option<PathBuf> {
-    bins.iter()
-        .map(|bin| bin.join(program))
-        .find(|path| is_executable(path))
-}
-
-fn is_executable(path: &Path) -> bool {
-    if !path.is_absolute() {
-        return false;
-    }
-    path.metadata().is_ok_and(|metadata| {
+    pub(super) fn log(
+        &self,
+        kind: Option<SummaryError>,
+        version: Option<&str>,
+        metadata: &str,
+    ) -> Option<String> {
+        let (root, _) = self.storage.as_ref()?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true).read(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        #[cfg(not(unix))]
-        metadata.is_file()
-    })
+        let mut log = options.open(root.join("bubo-codex.log")).ok()?;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let class = kind.map_or("OK", SummaryError::code);
+        let version = version.and_then(version_line).unwrap_or("未知");
+        // Metadata is assembled from fixed stage labels, numbers and allowlisted CLI messages.
+        let entry = format!("{timestamp} ms · {class} · {version}\n{metadata}\n\n");
+        log.lock().ok()?;
+        log.write_all(entry.as_bytes()).ok()?;
+        kind.and_then(|_| tail(&mut log).ok())
+    }
 }
 
 pub(super) struct Invocation {
@@ -309,7 +260,6 @@ pub(super) struct Invocation {
     stdout: String,
     stderr: String,
     stage: &'static str,
-    command: String,
 }
 
 impl Invocation {
@@ -317,18 +267,7 @@ impl Invocation {
         command: &mut Command,
         stage: &'static str,
         timeout: Duration,
-        input: &str,
     ) -> Result<Self, SummaryFailure> {
-        // Callers pass only fixed arguments. Meeting contents go through stdin.
-        let command_text = redact(&format!(
-            "{:?} {}",
-            command.get_program(),
-            command
-                .get_args()
-                .map(|arg| format!("{arg:?}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        ));
         let mut stdout = tempfile::tempfile()?;
         let mut stderr = tempfile::tempfile()?;
         command
@@ -340,231 +279,260 @@ impl Invocation {
             command.process_group(0);
         }
         let mut child = command.spawn().map_err(|error| {
-            diagnostic(
-                if error.kind() == io::ErrorKind::NotFound {
-                    SummaryError::Missing
-                } else {
-                    SummaryError::Execution
-                },
-                stage,
-                &command_text,
-                None,
-                &redact(&error.to_string()),
-                "",
-            )
+            let note = format!(
+                "阶段：{stage}\n退出码：未启动\n无法启动子进程（{:?}）。",
+                error.kind()
+            );
+            SummaryFailure::new(SummaryError::Missing, &note)
         })?;
         let start = Instant::now();
+        let oversized = |file: &File| file.metadata().is_ok_and(|m| m.len() > STREAM_LIMIT);
+        let mut failure = None;
         let status = loop {
+            let output_too_large = oversized(&stdout) || oversized(&stderr);
             match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(25)),
+                Ok(Some(status)) if !output_too_large => break Some(status),
+                Ok(None) if !output_too_large && start.elapsed() < timeout => {
+                    thread::sleep(Duration::from_millis(25));
+                }
                 pending => {
+                    let (kind, note) = if output_too_large {
+                        (SummaryError::OutputTooLarge, "CLI 输出超过 4 MiB。".into())
+                    } else if let Err(error) = pending {
+                        (
+                            SummaryError::Execution,
+                            format!("无法等待子进程（{:?}）。", error.kind()),
+                        )
+                    } else {
+                        (
+                            SummaryError::Timeout,
+                            format!("等待超过 {} 毫秒。", timeout.as_millis()),
+                        )
+                    };
+                    failure = Some((kind, note));
                     #[cfg(unix)]
-                    // The CLI may be launched by a node shim. Stop the whole process group.
+                    // npm shims can have descendants that hold the output files open.
                     unsafe {
                         libc::kill(-(child.id() as i32), libc::SIGKILL);
                     }
                     let _ = child.kill();
-                    let status = child.wait().ok();
-                    let (kind, note) = match pending {
-                        Err(error) => (SummaryError::Execution, redact(&error.to_string())),
-                        _ => (
-                            SummaryError::Timeout,
-                            format!("等待超过 {} 毫秒。", timeout.as_millis()),
-                        ),
-                    };
-                    let stderr = tail(&mut stderr).unwrap_or_default();
-                    return Err(match status {
-                        Some(status) => Self {
-                            status,
-                            stdout: tail(&mut stdout).unwrap_or_default(),
-                            stderr,
-                            stage,
-                            command: command_text,
-                        }
-                        .failure(kind, &note, input),
-                        None => diagnostic(
-                            kind,
-                            stage,
-                            &command_text,
-                            None,
-                            &note,
-                            &redact_stderr(&stderr, input),
-                        ),
-                    });
+                    break child.wait().ok();
                 }
             }
         };
+        if let Some((kind, note)) = failure {
+            let stdout = tail(&mut stdout).unwrap_or_default();
+            let stderr = tail(&mut stderr).unwrap_or_default();
+            return Err(SummaryFailure::new(
+                kind,
+                &metadata(stage, status, &note, &stdout, &stderr),
+            ));
+        }
         Ok(Self {
-            status,
+            status: status.expect("completed invocation has an exit status"),
             stdout: tail(&mut stdout)?,
             stderr: tail(&mut stderr)?,
             stage,
-            command: command_text,
         })
     }
 
-    fn error_events(&self) -> String {
-        self.stdout
-            .lines()
-            .filter_map(|line| {
-                let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
-                let message = match event["type"].as_str()? {
-                    "error" => &event["message"],
-                    "turn.failed" => &event["error"]["message"],
-                    "item.completed" if event["item"]["type"] == "error" => {
-                        &event["item"]["message"]
-                    }
-                    _ => return None,
-                };
-                message.as_str().map(str::to_owned)
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+    fn error_events(&self) -> impl Iterator<Item = String> + '_ {
+        self.stdout.lines().filter_map(error_event)
     }
 
-    pub(super) fn message(&self) -> String {
-        if self.stage == "生成纪要" {
-            return format!("{}\n{}", self.stderr, self.error_events()).to_ascii_lowercase();
-        }
-        format!("{}\n{}", self.stderr, self.stdout).to_ascii_lowercase()
-    }
-
-    pub(super) fn failure(&self, kind: SummaryError, note: &str, input: &str) -> SummaryFailure {
-        let events = redact_stderr(&self.error_events(), input);
-        let note = if events.is_empty() {
-            note.to_owned()
+    fn message(&self) -> String {
+        let stdout = if self.stage == "生成纪要" {
+            self.error_events().collect::<Vec<_>>().join("\n")
         } else {
-            format!("{note}\nCodex 错误事件：\n{events}")
+            self.stdout.clone()
         };
-        diagnostic(
-            kind,
+        format!("{}\n{stdout}", self.stderr).to_ascii_lowercase()
+    }
+
+    pub(super) fn classify(&self) -> SummaryError {
+        let message = self.message();
+        if login_error(&message) {
+            SummaryError::LoggedOut
+        } else if ["usage limit", "quota", "rate limit"]
+            .iter()
+            .any(|hint| message.contains(hint))
+        {
+            SummaryError::Quota
+        } else if [
+            "invalid schema",
+            "invalid json schema",
+            "invalid_json_schema",
+            "schema validation",
+            "failed to load output schema",
+        ]
+        .iter()
+        .any(|hint| message.contains(hint))
+        {
+            SummaryError::InvalidOutput
+        } else {
+            SummaryError::Execution
+        }
+    }
+
+    pub(super) fn failure(&self, kind: SummaryError, note: &str) -> SummaryFailure {
+        SummaryFailure::new(kind, &self.metadata(note))
+    }
+
+    pub(super) fn metadata(&self, note: &str) -> String {
+        metadata(
             self.stage,
-            &self.command,
             Some(self.status),
-            &note,
-            &redact_stderr(&self.stderr, input),
+            note,
+            &self.stdout,
+            &self.stderr,
         )
     }
 }
 
-fn diagnostic(
-    kind: SummaryError,
+fn error_event(line: &str) -> Option<String> {
+    let event = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let message = match event["type"].as_str()? {
+        "error" => &event["message"],
+        "turn.failed" => &event["error"]["message"],
+        "item.completed" if event["item"]["type"] == "error" => &event["item"]["message"],
+        _ => return None,
+    };
+    message.as_str().map(str::to_owned)
+}
+
+fn metadata(
     stage: &str,
-    command: &str,
     status: Option<ExitStatus>,
     note: &str,
+    stdout: &str,
     stderr: &str,
-) -> SummaryFailure {
-    let status = status.map_or_else(
-        || "未启动".into(),
-        |status| {
-            status
-                .code()
-                .map_or_else(|| status.to_string(), |code| code.to_string())
-        },
+) -> String {
+    let status = status.map_or_else(|| "未知".into(), |status| status.to_string());
+    let mut metadata = format!(
+        "阶段：{stage}\n退出码：{}",
+        status.strip_prefix("exit status: ").unwrap_or(&status)
     );
-    let stderr = if stderr.trim().is_empty() {
-        "（空）"
-    } else {
-        stderr.trim()
-    };
-    SummaryFailure {
-        kind,
-        detail: format!(
-            "阶段：{stage}\n命令：{command}\n退出码：{status}\n{note}\nstderr 尾部：\n{stderr}"
-        ),
+    if !note.is_empty() {
+        metadata.push('\n');
+        metadata.push_str(note);
     }
+    let lines = stderr
+        .lines()
+        .chain(stdout.lines())
+        .filter_map(diagnostic_line)
+        .chain(
+            stdout
+                .lines()
+                .filter_map(error_event)
+                .map(|message| format!("ERROR: {}", diagnostic_message(&message))),
+        );
+    for line in lines.take(12) {
+        metadata.push('\n');
+        metadata.push_str(&line);
+    }
+    metadata
 }
 
 fn tail(file: &mut File) -> io::Result<String> {
-    let bytes = file.metadata()?.len().min(LOG_BYTES);
+    let length = file.metadata()?.len();
+    let bytes = length.min(LOG_BYTES);
     file.seek(SeekFrom::End(-(bytes as i64)))?;
     let mut tail = Vec::new();
     file.take(bytes).read_to_end(&mut tail)?;
-    Ok(String::from_utf8_lossy(&tail).into_owned())
+    let text = String::from_utf8_lossy(&tail);
+    Ok(if length > bytes {
+        text.split_once('\n')
+            .map_or("", |(_, rest)| rest)
+            .to_owned()
+    } else {
+        text.into_owned()
+    })
 }
 
-pub(super) fn login_error(message: &str) -> bool {
-    [
-        "not logged in",
-        "not authenticated",
-        "login required",
-        "sign in to codex",
-        "codex login",
-        "please log in",
-        "please login",
-        "authentication required",
-        "unauthorized",
-        "401",
-    ]
-    .iter()
-    .any(|hint| message.contains(hint))
-}
-
-fn redact_stderr(stderr: &str, input: &str) -> String {
-    let mut output = stderr.to_owned();
-    for line in input.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        output = output.replace(line, "[已隐藏输入]");
-        // Remove source text even if the CLI reports an escaped JSON string.
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(line) {
-            redact_json_strings(&mut output, &json);
-        }
-    }
-    redact(&output)
-}
-
-fn redact_json_strings(output: &mut String, json: &serde_json::Value) {
-    match json {
-        serde_json::Value::String(value) if !value.is_ascii() || value.len() >= 4 => {
-            *output = output.replace(value, "[已隐藏输入]");
-            if let Ok(escaped) = serde_json::to_string(value) {
-                *output = output.replace(&escaped[1..escaped.len() - 1], "[已隐藏输入]");
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                redact_json_strings(output, value);
-            }
-        }
-        serde_json::Value::Object(values) => {
-            for (key, value) in values {
-                if key != "来源" {
-                    redact_json_strings(output, value);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn redact(text: &str) -> String {
-    let mut text: String = text
-        .chars()
-        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-        .collect();
-    if let Some(home) = std::env::var_os("HOME").filter(|path| !path.is_empty() && path != "/") {
-        text = text.replace(home.to_string_lossy().as_ref(), "~");
-    }
-    for key in ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"] {
-        if let Ok(secret) = std::env::var(key)
-            && !secret.is_empty()
-        {
-            text = text.replace(&secret, "[已隐藏]");
-        }
-    }
-    static SECRETS: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r#"(?ix)
-        \b(?:authorization|set-cookie|cookie)\s*:\s*[^\r\n]+
-        | \b(?:bearer|basic)\s+[a-z0-9+/_=-]{12,}
-        | \bsk-[a-z0-9_-]+
-        | \beyJ[a-z0-9_-]+\.[a-z0-9_.-]+
-        | \b(?:access_token|refresh_token|api_key|password)["']?\s*[:=]\s*["']?[^\s"'&,;]+
-        | (?:https?|wss?)://[^\s"'<>]+(?:@|\?)[^\s"'<>]+
-    "#,
-        )
-        .expect("valid redaction patterns")
+fn version_line(text: &str) -> Option<&str> {
+    static VERSION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^(?:codex-cli|OpenAI Codex) v?[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(?:-(?:alpha|beta|rc)\.[0-9]{1,5})?$").unwrap()
     });
-    SECRETS.replace_all(&text, "[已隐藏凭据]").into_owned()
+    text.lines()
+        .map(str::trim)
+        .find(|line| VERSION.is_match(line))
+}
+
+fn login_error(message: &str) -> bool {
+    static LOGIN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?ix)
+            \b(?:not\s+(?:logged\s+in|authenticated)|missing\s+(?:api\s+key|authentication)|login\s+required|
+                sign\s+in\s+to\s+codex|please\s+log\s*in|authentication\s+required|
+                (?:http\s+|status(?:\s+code)?\s*[:=]?\s*)401|unauthorized)\b
+            | \b(?:please\s+(?:run\s+)?|run\s+|try\s+)[`'"]?codex\s+login\b
+        "#).unwrap()
+    });
+    LOGIN.is_match(message)
+}
+
+fn diagnostic_line(line: &str) -> Option<String> {
+    if let Some(version) = version_line(line) {
+        return Some(version.to_owned());
+    }
+    static ANSI: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
+    static LEVEL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:\d{4}-\d\d-\d\dT[\d:.]+Z\s+)?(ERROR|WARN(?:ING)?)(?::\s*|\s+)(?:codex_[\w:]+:\s*)?(.*)$").unwrap()
+    });
+    let clean = ANSI.replace_all(line, "");
+    let parts = LEVEL.captures(clean.trim())?;
+    let level = if parts[1].eq_ignore_ascii_case("ERROR") {
+        "ERROR"
+    } else {
+        "WARN"
+    };
+    Some(format!("{level}: {}", diagnostic_message(&parts[2])))
+}
+
+fn diagnostic_message(message: &str) -> &'static str {
+    if login_error(message) {
+        return "需要 Codex 登录";
+    }
+    let message = message.to_ascii_lowercase();
+    for (prefix, label) in [
+        ("invalid json schema", "JSON schema 无效"),
+        ("invalid schema", "schema 无效"),
+        ("failed to load output schema", "无法读取输出 schema"),
+        ("rate limit", "请求触发频率限制"),
+        ("usage limit", "用量已达上限"),
+        ("stream disconnected", "响应流断开"),
+        ("connection refused", "连接被拒绝"),
+        ("unexpected argument", "CLI 参数异常"),
+    ] {
+        if message.starts_with(prefix) {
+            return label;
+        }
+    }
+    "详细信息已隐藏"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_jp_es_login_errors_without_matching_bare_numbers() {
+        for line in [
+            "Not logged in",
+            "ERROR: Missing API key for openai",
+            "missing authentication",
+            "Please run `codex login` to continue.",
+            "Please 'codex login'",
+            "Unexpected status 401 Unauthorized",
+        ] {
+            assert!(login_error(line), "{line}");
+        }
+        for line in [
+            "Logged in using ChatGPT",
+            "processed 1401 events",
+            "codex login helper initialized",
+        ] {
+            assert!(!login_error(line), "{line}");
+        }
+    }
 }

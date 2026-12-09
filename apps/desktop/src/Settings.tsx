@@ -1,6 +1,9 @@
 import { useEffect, useState } from 'react'
 import { api, ASR_MODELS, type AsrModel, type CodexStatus, type Preferences } from './api'
 
+const codexSources = { auto: '自动探测', bridge: '桥接脚本', manual: '手动指定' }
+const codexStates: Record<string, string> = { CODEX_UNAVAILABLE: '未找到 Codex', NOT_LOGGED_IN: '未登录' }
+
 export function Settings({ preferences, model, pending, onClose, onSave, onSetModel }: {
   preferences: Preferences
   model: AsrModel
@@ -23,7 +26,7 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
     void api.codexStatus().then(result => {
       if (current) setStatus(result)
     }).catch(reason => {
-      if (current) setStatus({ error: String(reason), path: null, version: null })
+      if (current) setStatus({ error: String(reason), path: null, version: null, source: null, error_code: null })
     })
     return () => { current = false }
   }, [check])
@@ -55,11 +58,13 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
       <label htmlFor="codex-path">Codex CLI 路径</label>
       <input id="codex-path" value={path} placeholder="留空自动查找"
         disabled={pending} onChange={event => { setPath(event.target.value); setSaved(false) }} />
-      <div role="status" className={status?.error ? 'job-error' : 'muted'}>
+      <div role="status" className={`codex-status ${status?.error ? 'job-error' : ''}`}>
         {status ? <>
-          {status.path && <div>实际路径 <code>{status.path}</code></div>}
+          <strong>{status.error ? codexStates[status.error_code ?? ''] ?? '调用异常' : '已连接'}</strong>
           {status.version && <div>版本 <code>{status.version}</code></div>}
-          <div>{status.error ?? '已使用 ChatGPT 登录'}</div>
+          {status.source && <div>来源 {codexSources[status.source]}</div>}
+          {status.path && <div>实际路径 <code>{status.path}</code></div>}
+          {status.error && <div>{status.error}</div>}
         </> : '正在检查 Codex…'}
       </div>
       <div><button type="button" disabled={pending} onClick={() => setCheck(value => value + 1)}>重新检查</button></div>

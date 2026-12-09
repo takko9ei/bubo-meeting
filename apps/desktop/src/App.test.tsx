@@ -121,8 +121,8 @@ describe('Bubo Meeting', () => {
       if (command === 'list_inputs') return []
       if (command === 'codex_status') {
         return saved.codex_path
-          ? { path: saved.codex_path, version: 'codex-cli 0.173.0', error: null }
-          : { path: null, version: null, error: '找不到 Codex CLI，请安装后重试' }
+          ? { path: saved.codex_path, version: 'codex-cli 0.173.0', source: 'manual', error_code: null, error: null }
+          : { path: null, version: null, source: null, error_code: 'CODEX_UNAVAILABLE', error: '找不到 Codex CLI，请安装后重试' }
       }
       if (command === 'set_preferences') {
         saved = (args as { preferences: Bootstrap['preferences'] }).preferences
@@ -131,7 +131,7 @@ describe('Bubo Meeting', () => {
     })
     render(<App />)
     fireEvent.click(await screen.findByRole('button', { name: '设置' }))
-    expect(await screen.findByText(/找不到 Codex CLI/)).toBeTruthy()
+    expect(await screen.findByText('未找到 Codex')).toBeTruthy()
     expect((screen.getByLabelText('术语表') as HTMLTextAreaElement).value).toBe('SSQ\nROS')
     fireEvent.change(screen.getByLabelText('Codex CLI 路径'), { target: { value: '/opt/test/bin/codex' } })
     fireEvent.change(screen.getByLabelText('术语表'), { target: { value: ' HRV \n\nSRT' } })
@@ -140,6 +140,8 @@ describe('Bubo Meeting', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存设置' }))
     expect(await screen.findByText('codex-cli 0.173.0')).toBeTruthy()
     expect(screen.getByText('/opt/test/bin/codex')).toBeTruthy()
+    expect(screen.getByText('已连接')).toBeTruthy()
+    expect(screen.getByText('来源 手动指定')).toBeTruthy()
     expect(saved).toEqual({
       codex_path: '/opt/test/bin/codex', chinese_prompt: false, restore_punctuation: false, glossary: ['HRV', 'SRT'],
     })

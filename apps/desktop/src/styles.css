@@ -68,6 +68,7 @@ time, .timer { font-variant-numeric: tabular-nums; }
 .settings-pane textarea { resize: vertical; }
 .settings-pane .settings-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 .settings-pane code { overflow-wrap: anywhere; }
+.codex-status { padding: .75rem; border: 1px solid var(--line); border-radius: 8px; }
 .summary-error-detail { margin-block: .5rem; }
 .summary-error-detail summary { cursor: pointer; }
 .summary-error-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 15rem; overflow: auto; }

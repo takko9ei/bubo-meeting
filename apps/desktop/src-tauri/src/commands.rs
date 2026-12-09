@@ -1,6 +1,5 @@
 use std::{
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
@@ -288,46 +287,36 @@ pub fn set_preferences(
 #[tauri::command]
 pub async fn codex_status(app: AppHandle) -> Result<CodexStatus> {
     tauri::async_runtime::spawn_blocking(move || {
-        let preferences = app
+        Ok(app
             .state::<Desktop>()
             .paths
-            .preferences()
-            .map_err(display)?;
-        Ok(preferences.codex().inspect())
+            .codex()
+            .map_err(display)?
+            .inspect())
     })
     .await
     .map_err(display)?
 }
 
-fn log_summary_failure(
-    paths: &AppPaths,
-    meeting: MeetingId,
-    error: &bubo_core::summary::SummaryFailure,
-) {
-    let mut open = OpenOptions::new();
-    open.create(true).append(true);
-    #[cfg(unix)]
+fn probe_codex(app: AppHandle) {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(codex) = app.state::<Desktop>().paths.codex() {
+            codex.inspect();
+        }
+    });
+}
+
+pub fn probe_codex_at_startup(app: AppHandle) {
+    let state = app.state::<Desktop>();
+    if state.paths.has_codex_bridge()
+        || (state.summary_enabled().unwrap_or(false) && !state.paths.has_codex_runtime())
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.mode(0o600);
-    }
-    let entry = format!(
-        "{} 会议 {} · {}\n{}\n\n",
-        now(),
-        meeting,
-        error,
-        error.detail
-    );
-    if let Err(log_error) = open
-        .open(paths.root.join("codex.log"))
-        .and_then(|mut file| file.write_all(entry.as_bytes()))
-    {
-        eprintln!("无法写入 Codex 应用日志：{log_error}\n{entry}");
+        probe_codex(app.clone());
     }
 }
 
 #[tauri::command]
-pub fn set_summary_enabled(state: State<'_, Desktop>, enabled: bool) -> Result<()> {
+pub fn set_summary_enabled(app: AppHandle, state: State<'_, Desktop>, enabled: bool) -> Result<()> {
     let activity = state.activity()?;
     if activity.summarizing.is_some() {
         return Err("请先等待当前纪要生成完成".into());
@@ -335,9 +324,13 @@ pub fn set_summary_enabled(state: State<'_, Desktop>, enabled: bool) -> Result<(
     let path = state.paths.root.join("summary-disabled");
     if enabled {
         match fs::remove_file(path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(display(error)),
-            _ => Ok(()),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(display(error));
+            }
+            _ => {}
         }
+        probe_codex(app);
+        Ok(())
     } else {
         fs::write(path, b"1\n").map_err(display)
     }
@@ -360,15 +353,12 @@ pub async fn generate_summary(app: AppHandle, meeting: MeetingId, consent: bool)
                 return Err("纪要功能已关闭".into());
             }
             let snapshot = state.store()?.meeting_data(meeting).map_err(display)?;
-            let codex = state.paths.preferences().map_err(display)?.codex();
+            let codex = state.paths.codex().map_err(display)?;
             activity.summarizing = Some(meeting);
             (snapshot, codex)
         };
 
         let generated = codex.generate(&snapshot);
-        if let Err(error) = &generated {
-            log_summary_failure(&state.paths, meeting, error);
-        }
         let mut activity = state.activity()?;
         activity.summarizing = None;
         let mut store = state.store()?;
