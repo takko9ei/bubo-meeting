@@ -1,0 +1,262 @@
+#![cfg(unix)]
+
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+use bubo_core::{
+    model::{Note, Word},
+    store::{MeetingData, Store},
+    summary::{Codex, SummaryError},
+};
+use serde_json::{Value, json};
+
+fn database(directory: &Path, starts: &[u64]) -> (Store, MeetingData) {
+    let mut store =
+        Store::open(directory.join("meeting.sqlite3"), directory.join("audio")).unwrap();
+    let meeting = store.create_meeting("纪要测试", 0).unwrap();
+    let person = store
+        .add_participant(meeting.id, "小林", "#000", None)
+        .unwrap();
+    store
+        .replace_transcript(
+            meeting.id,
+            starts
+                .iter()
+                .map(|&start| Word::new(format!("发言 {start}"), start, start + 500))
+                .collect(),
+        )
+        .unwrap();
+    for &start in starts {
+        store
+            .correct_segment(meeting.id, start, start + 500, Some(person.id))
+            .unwrap();
+    }
+    store
+        .replace_notes(
+            meeting.id,
+            &[Note {
+                text: "笔记优先事项".into(),
+                at_ms: None,
+            }],
+        )
+        .unwrap();
+    let data = store.meeting_data(meeting.id).unwrap();
+    (store, data)
+}
+
+fn fake(directory: &Path, status: &str, script: &str) -> Codex {
+    let file = directory.join("codex");
+    fs::write(
+        &file,
+        format!(
+            r#"#!/bin/sh
+set -eu
+fixtures=$(dirname "$0")
+if [ "$1" = login ]; then
+  [ "$2" = status ]
+  {status}
+fi
+found_exec=false
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    exec) found_exec=true ;;
+    --output-schema) shift; test -s "$1"; grep -q '"未决问题"' "$1" ;;
+    --output-last-message) shift; output="$1" ;;
+  esac
+  shift
+done
+[ "$found_exec" = true ]
+cat > "$fixtures/prompt"
+echo exec >> "$fixtures/calls"
+{script}
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    Codex::new(file)
+}
+
+fn draft(start: i64, end: i64, person: &str) -> Value {
+    let spans = json!([{ "开始毫秒": start, "结束毫秒": end }]);
+    json!({
+        "概要": { "内容": "项目进展", "时间戳": spans },
+        "议题": [],
+        "观点": [{ "内容": "同意推进", "发言人": person, "时间戳": spans }],
+        "结论": [],
+        "待办": [{ "事项": "核对稿件", "负责人": "小林", "截止": null, "时间戳": spans }],
+        "未决问题": []
+    })
+}
+
+fn write_fixture(directory: &Path, name: &str, value: &Value) {
+    fs::write(directory.join(name), serde_json::to_vec(value).unwrap()).unwrap();
+}
+
+const CHATGPT: &str = "printf '%s\n' 'Logged in using ChatGPT' >&2; exit 0";
+
+#[test]
+fn generates_strict_json_with_notes_and_persists_checks_in_sqlite() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut store, data) = database(path, &[3000]);
+    write_fixture(path, "valid", &draft(1000, 5500, "小林"));
+    let codex = fake(path, CHATGPT, r#"cp "$fixtures/valid" "$output""#);
+
+    let summary = codex.generate(&data).unwrap();
+    let prompt = fs::read_to_string(path.join("prompt")).unwrap();
+    assert!(prompt.contains("发言 3000"));
+    assert!(prompt.contains("笔记优先事项"));
+    assert!(summary.viewpoints[0].citations[0].verified);
+    assert_eq!(summary.actions[0].due, None);
+    assert_eq!(summary.actions[0].owner.as_deref(), Some("小林"));
+
+    store
+        .set_summary_error(data.meeting.id, "上次生成失败")
+        .unwrap();
+    store.set_summary(data.meeting.id, Some(&summary)).unwrap();
+    drop(store);
+    let mut reopened = Store::open(path.join("meeting.sqlite3"), path.join("audio")).unwrap();
+    let saved = reopened.meeting_data(data.meeting.id).unwrap();
+    assert_eq!(saved.summary, Some(summary));
+    assert_eq!(saved.summary_error, None);
+}
+
+#[test]
+fn retries_invalid_json_once_and_rejects_invalid_schema() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (_, data) = database(path, &[3000]);
+    write_fixture(path, "valid", &draft(3000, 3500, "小林"));
+    let codex = fake(
+        path,
+        CHATGPT,
+        r#"
+if [ "$(wc -l < "$fixtures/calls")" -eq 1 ]; then
+  printf 'not json' > "$output"
+else
+  grep -q '上一次返回格式有误' "$fixtures/prompt"
+  cp "$fixtures/valid" "$output"
+fi
+"#,
+    );
+    assert!(codex.generate(&data).is_ok());
+    assert_eq!(
+        fs::read_to_string(path.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    let mut missing_due = draft(3000, 3500, "小林");
+    missing_due["待办"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("截止");
+    write_fixture(path, "invalid_schema", &missing_due);
+    let codex = fake(path, CHATGPT, r#"cp "$fixtures/invalid_schema" "$output""#);
+    assert_eq!(codex.generate(&data), Err(SummaryError::InvalidOutput));
+}
+
+#[test]
+fn marks_mismatched_speaker_and_timestamps_independently() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (_, data) = database(path, &[3000]);
+    let mut invalid = draft(3000, 3500, "小周");
+    invalid["议题"] = json!([draft(1000, 5501, "小林")["概要"]]);
+    invalid["未决问题"] = json!([draft(-1, 3500, "小林")["概要"]]);
+    write_fixture(path, "citations", &invalid);
+    let codex = fake(path, CHATGPT, r#"cp "$fixtures/citations" "$output""#);
+    let result = codex.generate(&data).unwrap();
+    assert!(result.overview[0].citations[0].verified);
+    assert_eq!(result.viewpoints[0].speaker.as_deref(), Some("小周"));
+    assert!(!result.viewpoints[0].citations[0].verified);
+    assert!(!result.topics[0].citations[0].verified);
+    assert!(!result.open_questions[0].citations[0].verified);
+    assert_eq!(result.open_questions[0].citations[0].start_ms, -1);
+}
+
+#[test]
+fn missing_or_api_key_only_codex_never_submits_a_prompt() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut store, data) = database(path, &[3000]);
+    let absent = Codex::new(path.join("missing"));
+    let error = absent.generate(&data).unwrap_err();
+    assert_eq!(error, SummaryError::Missing);
+    store
+        .set_summary_error(data.meeting.id, &error.to_string())
+        .unwrap();
+    let pending = store.meeting_data(data.meeting.id).unwrap();
+    assert_eq!(
+        pending.summary_error.as_deref(),
+        Some(error.to_string().as_str())
+    );
+    assert_eq!(pending.words, data.words);
+    let codex = fake(path, "echo 'Logged in using an API key'; exit 0", "exit 99");
+    assert_eq!(codex.generate(&data), Err(SummaryError::LoggedOut));
+    assert!(!path.join("calls").exists());
+}
+
+#[test]
+fn splits_by_time_and_payload_size_and_keeps_original_merged_citations() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (mut store, mut data) = database(path, &[3000, 250000]);
+    store
+        .replace_notes(
+            data.meeting.id,
+            &[Note {
+                text: "长".repeat(12_000),
+                at_ms: None,
+            }],
+        )
+        .unwrap();
+    data = store.meeting_data(data.meeting.id).unwrap();
+    write_fixture(path, "early", &draft(3000, 3500, "小林"));
+    write_fixture(path, "late", &draft(250000, 250500, "小林"));
+    let mut merged = draft(3000, 3500, "小林");
+    merged["概要"]["时间戳"].as_array_mut().unwrap().extend([
+        json!({"开始毫秒": 250000, "结束毫秒": 250500}),
+        json!({"开始毫秒": 3001, "结束毫秒": 3500}),
+    ]);
+    write_fixture(path, "merge", &merged);
+    write_fixture(
+        path,
+        "empty",
+        &json!({"概要":{"内容":"","时间戳":[]},"议题":[],"观点":[],"结论":[],"待办":[],"未决问题":[]}),
+    );
+    let codex = fake(
+        path,
+        CHATGPT,
+        r#"
+if grep -q '合并以下' "$fixtures/prompt"; then
+  cp "$fixtures/merge" "$output"
+else
+  test "$(wc -c < "$fixtures/prompt")" -lt 18000
+  if grep -q '发言 3000' "$fixtures/prompt"; then
+    ! grep -q '发言 250000' "$fixtures/prompt"
+    cp "$fixtures/early" "$output"
+  elif grep -q '发言 250000' "$fixtures/prompt"; then
+    cp "$fixtures/late" "$output"
+  else
+    cp "$fixtures/empty" "$output"
+  fi
+fi
+"#,
+    );
+    let result = codex.generate(&data).unwrap();
+    let checked: Vec<_> = result.overview[0]
+        .citations
+        .iter()
+        .map(|c| (c.start_ms, c.verified))
+        .collect();
+    assert_eq!(checked, [(3000, true), (250000, true), (3001, false)]);
+    assert!(
+        fs::read_to_string(path.join("calls"))
+            .unwrap()
+            .lines()
+            .count()
+            >= 7
+    );
+}

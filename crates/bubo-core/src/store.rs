@@ -13,6 +13,7 @@ use crate::model::*;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_initial.sql"),
     include_str!("../migrations/002_corrections.sql"),
+    include_str!("../migrations/003_summary_failures.sql"),
 ];
 const DELETED_PREFIX: &str = ".deleted-meeting-";
 
@@ -52,6 +53,8 @@ pub struct MeetingData {
     pub notes: Vec<Note>,
     pub speaker_mappings: std::collections::BTreeMap<String, ParticipantId>,
     pub summary: Option<Summary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_error: Option<String>,
     pub exports: Vec<ExportRecord>,
 }
 
@@ -183,7 +186,7 @@ impl Store {
                 })
             },
         )?;
-        let data = MeetingData {
+        let mut data = MeetingData {
             meeting,
             participants,
             notes,
@@ -199,10 +202,21 @@ impl Store {
             .collect(),
             speaker_marks: read_marks(&tx, id)?,
             diarization_intervals: merged_diarization(&tx, id)?,
+            summary_error: tx
+                .query_row(
+                    "SELECT reason FROM summary_failures WHERE meeting_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?,
             summary: summary
                 .map(|json| serde_json::from_str(&json))
                 .transpose()?,
         };
+        if let Some(mut summary) = data.summary.take() {
+            crate::summary::refresh_citations(&data, &mut summary);
+            data.summary = Some(summary);
+        }
         tx.commit()?;
         Ok(data)
     }
@@ -450,9 +464,9 @@ impl Store {
         })
     }
 
-    // TODO: Codex CLI 生成、分块合并及引用校验待 ADR-004 的纪要工单接入。
     pub fn set_summary(&mut self, id: MeetingId, summary: Option<&Summary>) -> Result<()> {
         self.update_data(id, |tx| {
+            tx.execute("DELETE FROM summary_failures WHERE meeting_id=?1", [id])?;
             if let Some(summary) = summary {
                 tx.execute(
                     "INSERT INTO summaries(meeting_id, body_json) VALUES (?1, ?2)
@@ -462,6 +476,17 @@ impl Store {
             } else {
                 tx.execute("DELETE FROM summaries WHERE meeting_id=?1", [id])?;
             }
+            Ok(())
+        })
+    }
+
+    pub fn set_summary_error(&mut self, id: MeetingId, reason: &str) -> Result<()> {
+        self.update_data(id, |tx| {
+            tx.execute(
+                "INSERT INTO summary_failures(meeting_id, reason) VALUES (?1, ?2)
+                 ON CONFLICT(meeting_id) DO UPDATE SET reason=excluded.reason",
+                params![id, reason],
+            )?;
             Ok(())
         })
     }
@@ -1019,6 +1044,7 @@ mod tests {
         let summary = Summary {
             overview: vec![SummaryItem {
                 text: "概要".into(),
+                speaker: None,
                 citations: vec![Citation {
                     start_ms: 0,
                     end_ms: 100,

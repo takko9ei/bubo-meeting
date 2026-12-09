@@ -15,6 +15,7 @@ pub mod recording;
 #[cfg(feature = "speech")]
 pub mod speech;
 pub mod store;
+pub mod summary;
 
 /// 采集层交付给分片写入器的 16 kHz 单声道 PCM 接口。
 pub trait PcmSink {

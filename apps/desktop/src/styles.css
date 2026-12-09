@@ -144,3 +144,17 @@ kbd { display: inline-grid; place-items: center; min-width: 18px; min-height: 18
 .welcome h1 { margin: 21px 0 15px; }
 .welcome p:not(.wordmark) { line-height: 1.8; margin-top: 11px; color: var(--muted); }
 .welcome button { margin-top: 20px; }
+
+.summary-content ul { padding-inline-start: 1.25rem; }
+.summary-content li { margin-block: .65rem; overflow-wrap: anywhere; }
+.summary-citations { display: flex; flex-wrap: wrap; gap: .35rem .6rem; font-size: .82rem; }
+.summary-dialog {
+  color: inherit;
+  background: #fffdf7;
+  border: 1px solid #d8d3c5;
+  border-radius: 12px;
+  width: min(28rem, calc(100% - 2rem));
+  padding: 1.25rem;
+}
+.summary-dialog::backdrop { background: rgb(27 33 24 / .45); }
+.summary-dialog-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: .5rem; }

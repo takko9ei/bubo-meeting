@@ -10,11 +10,26 @@ export type Segment = {
   text: string
   uncertain: boolean
 }
+export type SummaryItem = {
+  text: string
+  speaker?: string
+  citations: { start_ms: number; end_ms: number; verified: boolean }[]
+}
+export type Summary = {
+  overview: SummaryItem[]
+  topics: SummaryItem[]
+  viewpoints: SummaryItem[]
+  conclusions: SummaryItem[]
+  actions: { item: SummaryItem; owner: string | null; due: string | null }[]
+  open_questions: SummaryItem[]
+}
 export type MeetingView = {
   meeting: Meeting
   participants: Participant[]
   segments: Segment[]
   notes: { at_ms: number | null; text: string }[]
+  summary: Summary | null
+  summary_error?: string
   speaker_mappings: Record<string, number>
   diarization_intervals: { speaker_label: string }[]
   audio: { total_duration_ms: number; chunks: unknown[] }
@@ -38,6 +53,8 @@ export type Bootstrap = {
   recording: Recording | null
   processing: Progress | null
   importing: number | null
+  summary_enabled: boolean
+  codex_reason: string | null
 }
 
 export type SaveFormat = 'markdown' | 'txt' | 'json'
@@ -45,6 +62,8 @@ export type CaptureControl = 'pause' | 'resume' | 'stop'
 
 export const api = {
   bootstrap: () => invoke<Bootstrap>('bootstrap'),
+  setSummaryEnabled: (enabled: boolean) => invoke("set_summary_enabled", { enabled }),
+  generateSummary: (meeting: number) => invoke("generate_summary", { meeting, consent: true }),
   acceptPrivacy: () => invoke('accept_privacy'),
   listMeetings: () => invoke<Meeting[]>('list_meetings'),
   openMeeting: (meeting: number) => invoke<MeetingView>('open_meeting', { meeting }),

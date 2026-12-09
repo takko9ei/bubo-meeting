@@ -6,6 +6,7 @@ import {
 } from './api'
 import { Notes, Participants, Transcript } from './MeetingDetails'
 import { RecordingPanel } from './RecordingPanel'
+import { MeetingSummary } from './MeetingSummary'
 
 const STAGES = {
   models: '准备本地模型', vad: '检测语音片段', transcribing: '正在转录', diarizing: '正在分离说话人',
@@ -134,7 +135,7 @@ export function App() {
       </> : <>
         <h1>在本机记录会议</h1>
         <p>录音、转录和说话人分离都在本机进行。首次处理时会联网下载语音模型。</p>
-        <p>纪要功能将在 P3 开放。届时生成纪要会通过 Codex 将转录文本发送至云端推理。</p>
+        <p>生成纪要前需要确认。Codex 将转录文本和已保存的手动笔记发送至云端推理，音频留在本机。</p>
         {error && <p role="alert">{error}</p>}
         <button type="button" className="primary" disabled={pending} onClick={() => run(async () => {
           await api.acceptPrivacy()
@@ -203,11 +204,16 @@ export function App() {
     <aside className="notes-pane" aria-label="笔记与参会者">
       {open && <div className="meeting-aside" key={open.meeting.id}>
         <Notes view={open} pending={pending} run={run} />
-        <section className="summary" aria-labelledby="summary-title">
-          <h2 id="summary-title">纪要</h2>
-          <p className="muted" id="summary-availability">纪要将在 P3 开放，生成时将通过 Codex 云端推理。</p>
-          <button type="button" disabled aria-describedby="summary-availability">生成纪要</button>
-        </section>
+        <MeetingSummary view={open} enabled={bootstrap.summary_enabled} codexReason={bootstrap.codex_reason}
+          pending={pending} blocked={currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected}
+          onGenerate={() => run(async () => {
+            await api.generateSummary(open.meeting.id)
+            setBootstrap(current => current && { ...current, codex_reason: null })
+          }, true)}
+          onToggle={enabled => run(async () => {
+            await api.setSummaryEnabled(enabled)
+            setBootstrap(current => current && { ...current, summary_enabled: enabled })
+          })} />
         <Participants view={open} pending={pending} correctionsDisabled={pending || currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected} run={run} />
       </div>}
     </aside>

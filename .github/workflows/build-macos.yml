@@ -27,7 +27,7 @@ jobs:
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
       - name: Install audio build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config shellcheck
       - name: Fetch verified sherpa-onnx libraries
         run: |
           native_dir=$(tools/pipeline/fetch-native.sh "$RUNNER_TEMP/bubo-native")
@@ -45,6 +45,12 @@ jobs:
       - name: Test and build the frontend
         working-directory: apps/desktop
         run: npm test && npm run build
+
+      - name: Check ASR comparison and environment probe scripts
+        run: |
+          shellcheck tools/verify/asr-compare/bubo-asr-compare.command tools/verify/bubo-env-probe.command
+          tools/verify/asr-compare/bubo-asr-compare.command --dry-run
+          python3 -B -m unittest discover -s tools/verify/asr-compare
 
   macos-app:
     name: macOS app bundle
@@ -93,4 +99,67 @@ jobs:
         with:
           name: Bubo-Meeting-macOS
           path: ${{ runner.temp }}/Bubo-Meeting-macOS.zip
+          if-no-files-found: error
+
+  macos-asr-compare:
+    name: Package Apple Silicon ASR comparison
+    runs-on: macos-latest
+    timeout-minutes: 25
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup update stable && rustup default stable
+      - name: Build benchmark executables
+        run: |
+          test "$(uname -m)" = arm64
+          source_dir="$RUNNER_TEMP/whisper.cpp"
+          build_dir="$RUNNER_TEMP/whisper-build"
+          git clone --depth 1 --branch v1.8.3 https://github.com/ggml-org/whisper.cpp.git "$source_dir"
+          test "$(git -C "$source_dir" rev-parse HEAD)" = 2eeeba56e9edd762b4b38467bab96c2517163158
+          git -C "$source_dir" apply "$PWD/tools/verify/asr-compare/whisper-timing.patch"
+          cmake -S "$source_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" -DBUILD_SHARED_LIBS=OFF \
+            -DWHISPER_BUILD_TESTS=OFF -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF \
+            -DWHISPER_COREML=ON -DWHISPER_COREML_ALLOW_FALLBACK=OFF
+          cmake --build "$build_dir" --target whisper-cli --parallel 3
+          cargo build --locked --release -p bubo-core --example summary_smoke
+      - name: Smoke-test audio normalization on macOS
+        run: |
+          PYTHONPATH="$PWD/tools/verify/asr-compare" python3 -B - <<'PY'
+          import os
+          import tempfile
+          import wave
+          from pathlib import Path
+          from compare import Sample, environment, normalize
+
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
+              root = Path(directory)
+              source = root / "source.wav"
+              with wave.open(str(source), "wb") as audio:
+                  audio.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+                  audio.writeframes(bytes(48000 * 4))
+              sample = normalize(Sample("sample", "en", source, "test"), root, environment(root, root))
+              assert abs(sample.duration_s - 1) < .01
+          PY
+      - name: Verify and archive the comparison package
+        run: |
+          staging="$RUNNER_TEMP/bubo-asr-compare"
+          mkdir -p "$staging/bin"
+          src=tools/verify/asr-compare
+          install -m 755 "$src/bubo-asr-compare.command" "$staging/"
+          install -m 644 "$src/compare.py" "$src/metrics.py" "$src/qwen_worker.py" "$src/README.md" "$staging/"
+          cp -R "$src/references" "$staging/"
+          install -m 755 "$RUNNER_TEMP/whisper-build/bin/whisper-cli" "$staging/bin/"
+          install -m 755 target/release/examples/summary_smoke "$staging/bin/"
+          install -m 644 "$RUNNER_TEMP/whisper.cpp/LICENSE" "$staging/bin/whisper-license.txt"
+          "$staging/bin/whisper-cli" --help
+          otool -L "$staging/bin/whisper-cli" | grep 'CoreML.framework'
+          test -x "$staging/bin/summary_smoke"
+          "$staging/bubo-asr-compare.command" --dry-run
+          ditto -c -k --sequesterRsrc --keepParent "$staging" "$RUNNER_TEMP/bubo-asr-compare.zip"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Bubo-ASR-Compare-macOS
+          path: ${{ runner.temp }}/bubo-asr-compare.zip
           if-no-files-found: error
