@@ -11,3 +11,18 @@ serde_json = "1"
 tempfile = "3"
 thiserror = "2"
 unicode-segmentation = "1"
+hound = "3.5"
+cpal = { version = "=0.18.2", optional = true }
+sherpa-onnx = { version = "=2.0.3", optional = true }
+sha2 = { version = "0.10", optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
+bzip2 = { version = "0.6", optional = true }
+tar = { version = "0.4", optional = true }
+
+[features]
+capture = ["dep:cpal"]
+speech = ["dep:sherpa-onnx", "dep:sha2", "dep:ureq", "dep:bzip2", "dep:tar"]
+
+[[example]]
+name = "import_wav"
+required-features = ["speech"]

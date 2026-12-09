@@ -1,0 +1,585 @@
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use bubo_core::{
+    audio::{self, AudioManifest},
+    capture::{self, CaptureControl, CaptureEvent, CaptureHandle, InputDevice},
+    export::{self, ExportFormat, TranscriptSegment},
+    model::{Meeting, MeetingId, Note, ParticipantId},
+    paths::AppPaths,
+    pipeline::{Cancellation, Progress, ProgressTracker, Stage},
+    recording::{Level, RecordingState},
+    speech::{self, SpeechError, SpeechOptions},
+    store::{ExportRecord, MeetingData, Store},
+};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
+
+pub struct Desktop {
+    pub paths: AppPaths,
+    pub store: Mutex<Store>,
+    pub activity: Mutex<Activity>,
+}
+
+#[derive(Default)]
+pub struct Activity {
+    recording: Option<(MeetingId, CaptureHandle)>,
+    processing: Option<Processing>,
+    importing: Option<MeetingId>,
+}
+
+struct Processing {
+    meeting: MeetingId,
+    cancel: Arc<Cancellation>,
+    progress: Progress,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RecordingStatus {
+    meeting: MeetingId,
+    state: RecordingState,
+    elapsed_ms: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RecordingLevel {
+    meeting: MeetingId,
+    #[serde(flatten)]
+    level: Level,
+}
+
+#[derive(Clone, Serialize)]
+pub struct RecordingError {
+    meeting: MeetingId,
+    message: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct PipelineProgress {
+    meeting: MeetingId,
+    #[serde(flatten)]
+    progress: Progress,
+}
+
+#[derive(Serialize)]
+pub struct Bootstrap {
+    acknowledged: bool,
+    meetings: Vec<Meeting>,
+    recording: Option<RecordingStatus>,
+    processing: Option<PipelineProgress>,
+    importing: Option<MeetingId>,
+}
+
+#[derive(Serialize)]
+pub struct MeetingView {
+    #[serde(flatten)]
+    data: MeetingData,
+    segments: Vec<TranscriptSegment>,
+    audio: AudioManifest,
+}
+
+type Result<T> = std::result::Result<T, String>;
+
+impl Desktop {
+    fn store(&self) -> Result<MutexGuard<'_, Store>> {
+        self.store.lock().map_err(|_| "会议数据库暂不可用".into())
+    }
+
+    fn activity(&self) -> Result<MutexGuard<'_, Activity>> {
+        self.activity
+            .lock()
+            .map_err(|_| "后台任务状态暂不可用".into())
+    }
+
+    pub fn shutdown(&self) {
+        if let Ok(mut activity) = self.activity() {
+            if let Some(job) = &activity.processing {
+                job.cancel.cancel();
+            }
+            let recording = activity.recording.take();
+            drop(activity);
+            drop(recording);
+        }
+    }
+}
+
+impl Activity {
+    fn recording_status(&self) -> Option<RecordingStatus> {
+        let (meeting, capture) = self.recording.as_ref()?;
+        let state = capture.state();
+        (state != RecordingState::Idle).then(|| RecordingStatus {
+            meeting: *meeting,
+            state,
+            elapsed_ms: capture.elapsed_ms(),
+        })
+    }
+
+    fn require_idle(&self) -> Result<()> {
+        if self.recording_status().is_some()
+            || self.processing.is_some()
+            || self.importing.is_some()
+        {
+            return Err("请先结束当前录音、导入或处理任务".into());
+        }
+        Ok(())
+    }
+
+    fn require_meeting_idle(&self, meeting: MeetingId) -> Result<()> {
+        if self
+            .recording_status()
+            .is_some_and(|active| active.meeting == meeting)
+            || self
+                .processing
+                .as_ref()
+                .is_some_and(|job| job.meeting == meeting)
+            || self.importing == Some(meeting)
+        {
+            return Err("请先结束此会议正在运行的任务".into());
+        }
+        Ok(())
+    }
+}
+
+fn display(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn title(text: &str) -> Result<&str> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("名称不能为空".into());
+    }
+    Ok(text)
+}
+
+fn audio_status(directory: &std::path::Path) -> Result<AudioManifest> {
+    match audio::recover(directory) {
+        Ok(audio) => Ok(audio),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(AudioManifest::default()),
+        Err(error) => Err(display(error)),
+    }
+}
+
+#[tauri::command]
+pub fn bootstrap(state: State<'_, Desktop>) -> Result<Bootstrap> {
+    let activity = state.activity()?;
+    Ok(Bootstrap {
+        acknowledged: state.paths.root.join("privacy-acknowledged").is_file(),
+        meetings: state.store()?.list_meetings().map_err(display)?,
+        recording: activity.recording_status(),
+        processing: activity.processing.as_ref().map(|job| PipelineProgress {
+            meeting: job.meeting,
+            progress: job.progress.clone(),
+        }),
+        importing: activity.importing,
+    })
+}
+
+#[tauri::command]
+pub fn accept_privacy(state: State<'_, Desktop>) -> Result<()> {
+    fs::write(state.paths.root.join("privacy-acknowledged"), b"1\n").map_err(display)
+}
+
+#[tauri::command]
+pub fn list_meetings(state: State<'_, Desktop>) -> Result<Vec<Meeting>> {
+    state.store()?.list_meetings().map_err(display)
+}
+
+#[tauri::command]
+pub fn open_meeting(state: State<'_, Desktop>, meeting: MeetingId) -> Result<MeetingView> {
+    let activity = state.activity()?;
+    let mut store = state.store()?;
+    let data = store.meeting_data(meeting).map_err(display)?;
+    let directory = store.meeting_directory(meeting).map_err(display)?;
+    let audio = audio_status(&directory)?;
+    if activity
+        .recording_status()
+        .is_none_or(|active| active.meeting != meeting)
+    {
+        store
+            .finalize_recording_marks(meeting, audio.total_duration_ms)
+            .map_err(display)?;
+    }
+    let segments = export::transcript(&data);
+    Ok(MeetingView {
+        data,
+        segments,
+        audio,
+    })
+}
+
+#[tauri::command]
+pub fn create_meeting(state: State<'_, Desktop>, name: String) -> Result<Meeting> {
+    state
+        .store()?
+        .create_meeting(title(&name)?, now())
+        .map_err(display)
+}
+
+#[tauri::command]
+pub fn delete_meeting(state: State<'_, Desktop>, meeting: MeetingId) -> Result<()> {
+    let activity = state.activity()?;
+    activity.require_meeting_idle(meeting)?;
+    state.store()?.delete_meeting(meeting).map_err(display)
+}
+
+#[tauri::command]
+pub async fn list_inputs() -> Result<Vec<InputDevice>> {
+    tauri::async_runtime::spawn_blocking(capture::input_devices)
+        .await
+        .map_err(display)
+}
+
+#[tauri::command]
+pub async fn start_recording(
+    app: AppHandle,
+    meeting: MeetingId,
+    device: Option<String>,
+) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let mut activity = state.activity()?;
+        activity.require_idle()?;
+        let store = state.store()?;
+        let directory = store.meeting_directory(meeting).map_err(display)?;
+        if !audio_status(&directory)?.chunks.is_empty() {
+            return Err("此会议已有录音或导入音频".into());
+        }
+        store.reset_recording_switches(meeting).map_err(display)?;
+        drop(store);
+        let events = app.clone();
+        let handle = CaptureHandle::start(directory, device, move |event| match event {
+            CaptureEvent::State(state) => {
+                let _ = events.emit(
+                    "recording-state",
+                    RecordingStatus {
+                        meeting,
+                        state,
+                        elapsed_ms: 0,
+                    },
+                );
+            }
+            CaptureEvent::Level(level) => {
+                let _ = events.emit("recording-level", RecordingLevel { meeting, level });
+            }
+            CaptureEvent::Error(message) => {
+                let _ = events.emit("recording-error", RecordingError { meeting, message });
+            }
+        })
+        .map_err(display)?;
+        activity.recording = Some((meeting, handle));
+        Ok(())
+    })
+    .await
+    .map_err(display)?
+}
+
+#[tauri::command]
+pub fn control_recording(
+    state: State<'_, Desktop>,
+    meeting: MeetingId,
+    control: CaptureControl,
+) -> Result<()> {
+    let activity = state.activity()?;
+    let (_, handle) = activity
+        .recording
+        .as_ref()
+        .filter(|(id, _)| *id == meeting)
+        .ok_or_else(|| "此会议没有进行中的录音".to_string())?;
+    handle.control(control).map_err(display)
+}
+
+#[tauri::command]
+pub fn mark_speaker(
+    state: State<'_, Desktop>,
+    meeting: MeetingId,
+    participant: Option<ParticipantId>,
+) -> Result<()> {
+    let activity = state.activity()?;
+    let (_, handle) = activity
+        .recording
+        .as_ref()
+        .filter(|(id, handle)| *id == meeting && handle.state() == RecordingState::Recording)
+        .ok_or_else(|| "开始录音后才能标记发言人".to_string())?;
+    state
+        .store()?
+        .record_speaker_switch(meeting, handle.elapsed_ms(), participant)
+        .map_err(display)
+}
+
+#[tauri::command]
+pub async fn import_audio(window: WebviewWindow, meeting: MeetingId) -> Result<bool> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let app = window.app_handle().clone();
+        let Some(source) = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("导入 WAV 文件")
+            .add_filter("WAV 音频", &["wav"])
+            .blocking_pick_file()
+        else {
+            return Ok(false);
+        };
+        let source = source.into_path().map_err(display)?;
+        let state = app.state::<Desktop>();
+        let directory = {
+            let mut activity = state.activity()?;
+            activity.require_idle()?;
+            let directory = state.store()?.meeting_directory(meeting).map_err(display)?;
+            if !audio_status(&directory)?.chunks.is_empty() {
+                return Err("此会议已有录音或导入音频".into());
+            }
+            activity.importing = Some(meeting);
+            directory
+        };
+        let result = audio::import_wav(&source, &directory).map_err(display);
+        state.activity()?.importing = None;
+        result.map(|_| true)
+    })
+    .await
+    .map_err(display)?
+}
+
+#[tauri::command]
+pub fn start_pipeline(app: AppHandle, meeting: MeetingId, options: SpeechOptions) -> Result<()> {
+    let state = app.state::<Desktop>();
+    let mut activity = state.activity()?;
+    activity.require_idle()?;
+    let directory = state.store()?.meeting_directory(meeting).map_err(display)?;
+    if audio_status(&directory)?.chunks.is_empty() {
+        return Err("请先录音或导入 WAV".into());
+    }
+    let cancel = Arc::new(Cancellation::default());
+    let initial = Progress {
+        stage: Stage::Models,
+        percent: 0,
+        message: None,
+    };
+    activity.processing = Some(Processing {
+        meeting,
+        cancel: Arc::clone(&cancel),
+        progress: initial.clone(),
+    });
+    let _ = app.emit(
+        "pipeline-progress",
+        PipelineProgress {
+            meeting,
+            progress: initial,
+        },
+    );
+    drop(activity);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let report = |progress: Progress| {
+            if let Ok(mut activity) = state.activity()
+                && let Some(job) = &mut activity.processing
+            {
+                job.progress = progress.clone();
+            }
+            let _ = app.emit("pipeline-progress", PipelineProgress { meeting, progress });
+        };
+        let mut tracker = ProgressTracker::default();
+        let outcome = speech::process(
+            &directory,
+            &state.paths.models,
+            &options,
+            &cancel,
+            &mut tracker,
+            report,
+        )
+        .and_then(|result| {
+            let mut store = state
+                .store()
+                .map_err(|error| SpeechError::Io(std::io::Error::other(error)))?;
+            cancel.check()?;
+            result.save(&mut store, meeting)
+        });
+        let (stage, message) = match outcome {
+            Ok(()) => (Stage::Completed, None),
+            Err(error) if error.cancelled() || cancel.check().is_err() => (Stage::Cancelled, None),
+            Err(error) => (Stage::Failed, Some(error.to_string())),
+        };
+        if let Ok(mut activity) = state.activity() {
+            activity.processing = None;
+            if let Some(progress) = tracker.update(stage, 1.0, message) {
+                let _ = app.emit("pipeline-progress", PipelineProgress { meeting, progress });
+            }
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_pipeline(state: State<'_, Desktop>, meeting: MeetingId) -> Result<()> {
+    let activity = state.activity()?;
+    if let Some(job) = &activity.processing
+        && job.meeting == meeting
+    {
+        job.cancel.cancel();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn add_participant(state: State<'_, Desktop>, meeting: MeetingId, name: String) -> Result<()> {
+    let mut store = state.store()?;
+    let data = store.meeting_data(meeting).map_err(display)?;
+    let shortcut = (1..=9).find(|number| {
+        !data
+            .participants
+            .iter()
+            .any(|person| person.shortcut == Some(*number))
+    });
+    const COLORS: [&str; 6] = [
+        "#536a48", "#997246", "#79658e", "#417c84", "#995c5b", "#5d6e90",
+    ];
+    store
+        .add_participant(
+            meeting,
+            title(&name)?,
+            COLORS[data.participants.len() % COLORS.len()],
+            shortcut,
+        )
+        .map_err(display)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn rename_participant(
+    state: State<'_, Desktop>,
+    meeting: MeetingId,
+    participant: ParticipantId,
+    name: String,
+) -> Result<()> {
+    let mut store = state.store()?;
+    let mut person = store
+        .meeting_data(meeting)
+        .map_err(display)?
+        .participants
+        .into_iter()
+        .find(|person| person.id == participant)
+        .ok_or_else(|| "找不到参会者".to_string())?;
+    person.name = title(&name)?.into();
+    store.update_participant(&person).map_err(display)
+}
+
+#[tauri::command]
+pub fn correct_segment(
+    state: State<'_, Desktop>,
+    meeting: MeetingId,
+    start_ms: u64,
+    end_ms: u64,
+    participant: Option<ParticipantId>,
+) -> Result<()> {
+    let activity = state.activity()?;
+    activity.require_meeting_idle(meeting)?;
+    state
+        .store()?
+        .correct_segment(meeting, start_ms, end_ms, participant)
+        .map_err(display)
+}
+
+#[tauri::command]
+pub fn map_speaker(
+    state: State<'_, Desktop>,
+    meeting: MeetingId,
+    label: String,
+    participant: Option<ParticipantId>,
+) -> Result<()> {
+    let activity = state.activity()?;
+    activity.require_meeting_idle(meeting)?;
+    state
+        .store()?
+        .map_speaker(meeting, &label, participant)
+        .map_err(display)
+}
+
+#[tauri::command]
+pub fn merge_speakers(
+    state: State<'_, Desktop>,
+    meeting: MeetingId,
+    source: String,
+    target: String,
+) -> Result<()> {
+    let activity = state.activity()?;
+    activity.require_meeting_idle(meeting)?;
+    state
+        .store()?
+        .merge_speakers(meeting, &source, &target)
+        .map_err(display)
+}
+
+#[tauri::command]
+pub fn save_notes(state: State<'_, Desktop>, meeting: MeetingId, text: String) -> Result<()> {
+    let mut store = state.store()?;
+    let mut notes = store.meeting_data(meeting).map_err(display)?.notes;
+    // P1 timestamped notes remain intact. The editor owns the untimed text.
+    notes.retain(|note| note.at_ms.is_some());
+    if !text.trim().is_empty() {
+        notes.push(Note { at_ms: None, text });
+    }
+    store.replace_notes(meeting, &notes).map_err(display)
+}
+
+#[tauri::command]
+pub async fn export_meeting(
+    window: WebviewWindow,
+    meeting: MeetingId,
+    format: ExportFormat,
+) -> Result<bool> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = window.state::<Desktop>();
+        let data = state.store()?.meeting_data(meeting).map_err(display)?;
+        let extension = format.extension();
+        let safe_title = data
+            .meeting
+            .title
+            .replace(['/', '\\', ':', '\r', '\n', '\0'], "-");
+        let Some(destination) = window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("保存会议导出")
+            .add_filter(extension.to_uppercase(), &[extension])
+            .set_file_name(format!("{safe_title}.{extension}"))
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let destination: PathBuf = destination.into_path().map_err(display)?;
+        // Recheck after closing the dialog in case the meeting was deleted while it was open.
+        let store = state.store()?;
+        store.meeting_directory(meeting).map_err(display)?;
+        format.save(&data, &destination).map_err(display)?;
+        let filename = destination
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        store
+            .record_export(
+                meeting,
+                &ExportRecord {
+                    filename,
+                    created_at_ms: now(),
+                },
+            )
+            .map_err(display)?;
+        Ok(true)
+    })
+    .await
+    .map_err(display)?
+}
