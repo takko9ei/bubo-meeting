@@ -333,7 +333,10 @@ export function App() {
     <main className="main-pane">
       {error && <div className="error-banner" role="alert"><span>{error}</span><button type="button" className="quiet" onClick={() => setError('')}>关闭</button></div>}
       {microphoneError && <div className="error-banner microphone-error" role="alert">
-        <div><strong>麦克风未授权或不可用</strong><p>{microphoneError}</p></div>
+        <div><strong>麦克风未授权或不可用</strong>
+          <p>检查麦克风连接和系统权限后再试。</p>
+          <details><summary>麦克风详情</summary><p>{microphoneError}</p></details>
+        </div>
         <div className="microphone-error-actions">
           <button type="button" disabled={pending} onClick={() => run(api.openMicrophoneSettings)}>打开系统设置</button>
           <button type="button" className="quiet" onClick={() => setMicrophoneError('')}>关闭</button>
@@ -379,7 +382,10 @@ export function App() {
           onDelete={trigger => requestDelete(open.meeting, trigger)} />
         : <section className="empty-meetings">
           <h1>{selected === null ? '会议记录' : '正在打开会议…'}</h1>
-          {selected === null && <button type="button" className="primary" disabled={pending} onClick={createMeeting}>新建会议</button>}
+          {selected === null && <>
+            <p className="muted">新建会议后，可以录音或导入已有录音。</p>
+            <button type="button" className="primary" disabled={pending} onClick={createMeeting}>新建会议</button>
+          </>}
           {selected !== null && error && <button type="button" onClick={refresh}>重新打开</button>}
         </section>}
       </div>
@@ -466,18 +472,23 @@ function MeetingPane({
       </div>
   </header>
 
-  const audioControls = recording || (!audio && !importing) ? <RecordingPanel recording={recording} level={level} devices={devices}
-      participants={view.participants} switches={recording ? switches : []} blocked={busy && !recording} pending={pending}
+  const audioUnavailable = view.audio_health === 'unavailable'
+  const audioControls = recording || (!audio && !audioUnavailable) ? <RecordingPanel recording={recording} level={level} devices={devices}
+      participants={view.participants} switches={recording ? switches : []} blocked={busy && !recording} pending={pending} importing={importing}
       shortcutsEnabled={shortcutsEnabled}
-      onRecord={async device => { await runAudio(() => api.record(meeting, device)) }}
+      onRecord={device => runAudio(() => api.record(meeting, device))}
       onTest={(device, onLevel) => runAudio(() => api.testMicrophone(device, onLevel))}
-      onControl={async control => {
-        await (control === 'resume' ? runAudio : run)(() => api.control(meeting, control))
-      }}
+      onControl={control => (control === 'resume' ? runAudio : run)(() => api.control(meeting, control))}
       onMark={onMark} onImport={onImport} onRefreshDevices={refreshDevices} />
-    : importing ? <p className="job-status" role="status">正在导入 WAV…</p>
+    : audioUnavailable ? <section className="audio-actions" aria-label="录音恢复">
+        <p role="status">找不到可转录的录音开头，原音频文件仍保留在本机。</p>
+        <p className="muted">要录音或导入另一段音频，请新建会议。</p>
+      </section>
     : <section className="audio-actions" aria-label="转录与分离">
-        <p className="audio-time"><span className="status-dot" />音频已保存 <time>{timestamp(view.audio.total_duration_ms)}</time></p>
+        <p className="audio-time"><span className="status-dot" />{view.audio_health === 'recovered' ? '已恢复录音' : '音频已保存'} <time>{timestamp(view.audio.total_duration_ms)}</time></p>
+        {view.audio_health === 'recovered' && <p className="job-status">
+          这段录音可能在保存时中断。可转录已恢复的部分，原音频文件保留在本机。
+        </p>}
         {!working && view.segments.length > 0 && view.automatic_speakers.length === 1 &&
           <p className="job-status">
             分离得到 1 个发言人组。若现场有多人，可先在转录稿中修正归属。
@@ -485,8 +496,9 @@ function MeetingPane({
               '已知实际人数时，可填写「预计人数」后重新处理。'}
           </p>}
         {working ? <div className="progress">
-          <div role="status">{STAGES[progress.stage]} · {progress.percent}%{progress.message && ` · ${progress.message}`}</div>
+          <div role="status">{STAGES[progress.stage]} · {progress.percent}%</div>
           <progress value={progress.percent} max={100} aria-label="处理进度" />
+          {progress.message && <details className="muted"><summary>进度详情</summary><p>{progress.message}</p></details>}
           <button type="button" disabled={pending || cancelling} onClick={async () => {
             setCancelling(true)
             if (!await run(() => api.cancel(meeting))) setCancelling(false)
@@ -503,10 +515,10 @@ function MeetingPane({
               可以先阅读转录、修正发言人或保存笔记。只重试分离会使用已保存的转录，可能更新自动归属，并保留人工修正、笔记和已保存的纪要。
             </p>}
           </div>}
-          {progress && <p className={progress.stage === 'failed' ? 'job-error' : 'job-status'}
+          {progress && <><p className={progress.stage === 'failed' ? 'job-error' : 'job-status'}
             role={progress.stage === 'failed' ? 'alert' : 'status'}>
-            {STAGES[progress.stage]}{progress.message && ` · ${progress.message}`}
-          </p>}
+            {STAGES[progress.stage]}{progress.stage === 'failed' && '，音频仍可重新处理。'}
+          </p>{progress.message && <details className="muted"><summary>进度详情</summary><p>{progress.message}</p></details>}</>}
           <form className="process-form" onSubmit={event => {
             event.preventDefault()
             setCancelling(false)

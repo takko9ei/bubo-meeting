@@ -109,6 +109,20 @@ time, .timer { font-variant-numeric: tabular-nums; }
 .empty-meetings { display: grid; min-height: 75vh; justify-items: center; align-content: center; gap: 21px; padding: 25px; text-align: center; }
 
 .recording-panel { margin-top: 30px; border-block: 1px solid var(--line); padding: 26px 4px 19px; text-align: center; }
+.audio-entry {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 1.4rem 2rem;
+  margin-top: 26px;
+  padding: 20px 0;
+  border-block: 1px solid var(--line);
+}
+.audio-entry h2 { margin: 0 0 .4rem; }
+.audio-entry button { margin-top: .55rem; }
+.audio-entry .record-button { margin-inline: 0; }
+.recording-device { margin-top: .85rem; color: var(--muted); }
+.recording-device .device-row { margin-top: .4rem; justify-content: flex-start; }
+.recording-device .level-meter { margin: .65rem 0 0; justify-content: flex-start; }
 .recording-state { color: var(--muted); font-size: .85rem; }
 .status-dot, .live-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 7px; background: #7d8c71; }
 .live-dot { background: var(--red); }

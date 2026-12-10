@@ -73,12 +73,13 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
 
   return <section className="meeting-content settings-pane" aria-labelledby="settings-title">
     <header className="meeting-header"><h1 id="settings-title">设置</h1></header>
-    <label htmlFor="asr-model">ASR 模型</label>
+    <label htmlFor="asr-model">本地转录模型</label>
     <select id="asr-model" value={model} disabled={pending} onChange={event => void onSetModel(event.target.value as AsrModel)}>
-      <option value="large_v3_turbo">{ASR_MODELS.large_v3_turbo}（约 547 MiB）</option>
-      <option value="base">{ASR_MODELS.base}（约 141 MiB）</option>
+      <option value="large_v3_turbo">标准（约 547 MiB）</option>
+      <option value="base">轻量（约 141 MiB）</option>
     </select>
-    <p className="muted">首次转录时下载所选模型。选择会用于之后启动的转录，也可在旧会议中重新处理。</p>
+    <p className="muted">首次转录时会下载所选模型。录音和导入可直接使用。</p>
+    <details className="muted"><summary>模型详情</summary><p>{ASR_MODELS[model]}</p></details>
     <form onSubmit={event => { event.preventDefault(); void save() }}>
       <h2>Codex 纪要</h2>
       <label htmlFor="codex-path">Codex CLI 路径</label>
@@ -98,12 +99,14 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
       <div role="status" className={`codex-status ${!probeStage && status?.error ? 'job-error' : ''}`}>
         {probeStage ? summaryStageLabel(probeStage) : status ? <>
           <strong>{status.error ? codexStates[status.error_code ?? ''] ?? '调用异常' : '已连接'}</strong>
-          {status.version && <div>版本 <code>{status.version}</code></div>}
-          {status.source && <div>来源 {codexSources[status.source]}</div>}
-          {status.path && <div>实际路径 <code>{status.path}</code></div>}
-          {status.model_provider && <div>首选模型 <code>{status.effective_model ?? '由 CLI 选择'}</code> · {status.model_provider}</div>}
-          <div>纪要输出 · 本地校验 JSON</div>
-          {status.error && <div>{status.error}</div>}
+          {(status.version || status.source || status.path || status.model_provider || status.error) && <details>
+            <summary>连接详情</summary>
+            {status.version && <div>版本 <code>{status.version}</code></div>}
+            {status.source && <div>来源 {codexSources[status.source]}</div>}
+            {status.path && <div>实际路径 <code>{status.path}</code></div>}
+            {status.model_provider && <div>首选模型 <code>{status.effective_model ?? '由 CLI 选择'}</code> · {status.model_provider}</div>}
+            {status.error && <div>{status.error}</div>}
+          </details>}
         </> : '正在检查 Codex…'}
       </div>
       {probeError && <p role="alert" className="job-error">{probeError}</p>}
@@ -119,7 +122,7 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
         value={timeout} disabled={pending} onChange={event => { setTimeoutSeconds(event.target.value); setSaved(false) }} />
       <h2>转录</h2>
       <label className="checkbox"><input type="checkbox" checked={chinesePrompt} disabled={pending}
-        onChange={event => { setChinesePrompt(event.target.checked); setSaved(false) }} />中文 Whisper 标点提示（选择中文时生效）</label>
+        onChange={event => { setChinesePrompt(event.target.checked); setSaved(false) }} />中文转录时提示添加标点</label>
       <label className="checkbox"><input type="checkbox" checked={restorePunctuation} disabled={pending}
         onChange={event => { setRestorePunctuation(event.target.checked); setSaved(false) }} />转录后自动补全中文标点</label>
       <label htmlFor="glossary">术语表</label>

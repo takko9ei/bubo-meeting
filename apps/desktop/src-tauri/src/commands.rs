@@ -8,7 +8,7 @@ use std::{
 
 use bubo_core::{
     asr::AsrModel,
-    audio::{self, AudioManifest},
+    audio::{self, AudioManifest, RecordingHealth},
     capture::{self, CaptureControl, CaptureError, CaptureEvent, CaptureHandle, InputDevice},
     export::{self, ExportFormat, TranscriptSegment},
     model::{Meeting, MeetingId, Note, Participant, ParticipantId, RecordingSwitch},
@@ -32,6 +32,7 @@ pub struct Desktop {
 #[derive(Default)]
 pub struct Activity {
     recording: Option<(MeetingId, CaptureHandle)>,
+    starting_recording: Option<MeetingId>,
     testing_microphone: bool,
     processing: Option<Processing>,
     importing: Option<MeetingId>,
@@ -130,6 +131,7 @@ pub struct MeetingView {
     speech_status: Option<SpeechStatus>,
     automatic_speakers: Vec<AutomaticSpeaker>,
     audio: AudioManifest,
+    audio_health: RecordingHealth,
     summary_error_detail: Option<String>,
 }
 
@@ -191,6 +193,7 @@ impl Activity {
             return Err("请等待麦克风测试结束".into());
         }
         if self.recording_status().is_some()
+            || self.starting_recording.is_some()
             || self.processing.is_some()
             || self.importing.is_some()
         {
@@ -203,6 +206,7 @@ impl Activity {
         if self
             .recording_status()
             .is_some_and(|active| active.meeting == meeting)
+            || self.starting_recording == Some(meeting)
             || self
                 .processing
                 .as_ref()
@@ -469,10 +473,12 @@ pub fn open_meeting(state: State<'_, Desktop>, meeting: MeetingId) -> Result<Mee
     let activity = state.activity()?;
     let mut store = state.store()?;
     let directory = store.meeting_directory(meeting).map_err(display)?;
-    let audio = audio_status(&directory)?;
-    if activity
-        .recording_status()
-        .is_none_or(|active| active.meeting != meeting)
+    let (audio, audio_health) = audio::inspect_recording(&directory).map_err(display)?;
+    if !audio.chunks.is_empty()
+        && activity.starting_recording != Some(meeting)
+        && activity
+            .recording_status()
+            .is_none_or(|active| active.meeting != meeting)
     {
         store
             .finalize_recording_marks(meeting, audio.total_duration_ms)
@@ -498,6 +504,7 @@ pub fn open_meeting(state: State<'_, Desktop>, meeting: MeetingId) -> Result<Mee
         speech_status: store.speech_status(meeting).map_err(display)?,
         automatic_speakers,
         audio,
+        audio_health,
         summary_error_detail: store.summary_error_detail(meeting).map_err(display)?,
     })
 }
@@ -563,27 +570,39 @@ pub async fn list_inputs() -> Result<Vec<InputDevice>> {
         .map_err(display)
 }
 
+fn new_audio_directory(
+    state: &Desktop,
+    activity: &Activity,
+    meeting: MeetingId,
+) -> Result<PathBuf> {
+    activity.require_idle()?;
+    activity.require_meeting_idle(meeting)?;
+    let directory = state.store()?.meeting_directory(meeting).map_err(display)?;
+    audio::require_empty_recording(&directory).map_err(display)?;
+    Ok(directory)
+}
+
 #[tauri::command]
 pub async fn start_recording(
     app: AppHandle,
     meeting: MeetingId,
     device: Option<String>,
 ) -> std::result::Result<(), AudioCommandError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<Desktop>();
-        state.activity()?.require_idle()?;
-        capture::request_microphone_access()?;
+    let state = app.state::<Desktop>();
+    let directory = {
         let mut activity = state.activity()?;
-        activity.require_idle()?;
-        activity.require_meeting_idle(meeting)?;
-        let store = state.store()?;
-        let directory = store.meeting_directory(meeting).map_err(display)?;
-        if !audio_status(&directory)?.chunks.is_empty() {
-            return Err(String::from("此会议已有录音或导入音频").into());
-        }
+        let directory = new_audio_directory(&state, &activity, meeting)?;
+        activity.starting_recording = Some(meeting);
+        directory
+    };
+    let events = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        capture::request_microphone_access()?;
+        let desktop = events.state::<Desktop>();
+        audio::require_empty_recording(&directory).map_err(display)?;
+        let store = desktop.store()?;
         store.reset_recording_switches(meeting).map_err(display)?;
         drop(store);
-        let events = app.clone();
         let handle = CaptureHandle::start(directory, device, move |event| match event {
             CaptureEvent::State(state, elapsed_ms) => {
                 let _ = events.emit(
@@ -608,11 +627,13 @@ pub async fn start_recording(
                 );
             }
         })?;
-        activity.recording = Some((meeting, handle));
-        Ok(())
+        Ok::<_, AudioCommandError>(handle)
     })
-    .await
-    .map_err(display)?
+    .await;
+    let mut activity = state.activity()?;
+    activity.starting_recording = None;
+    activity.recording = Some((meeting, result.map_err(display)??));
+    Ok(())
 }
 
 #[tauri::command]
@@ -712,9 +733,17 @@ pub fn mark_speaker(
 
 #[tauri::command]
 pub async fn import_audio(window: WebviewWindow, meeting: MeetingId) -> Result<bool> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let app = window.app_handle().clone();
-        let Some(source) = app
+    let app = window.app_handle().clone();
+    let state = app.state::<Desktop>();
+    let directory = {
+        let mut activity = state.activity()?;
+        let directory = new_audio_directory(&state, &activity, meeting)?;
+        activity.importing = Some(meeting);
+        directory
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let Some(source) = window
+            .app_handle()
             .dialog()
             .file()
             .set_parent(&window)
@@ -725,24 +754,13 @@ pub async fn import_audio(window: WebviewWindow, meeting: MeetingId) -> Result<b
             return Ok(false);
         };
         let source = source.into_path().map_err(display)?;
-        let state = app.state::<Desktop>();
-        let directory = {
-            let mut activity = state.activity()?;
-            activity.require_idle()?;
-            activity.require_meeting_idle(meeting)?;
-            let directory = state.store()?.meeting_directory(meeting).map_err(display)?;
-            if !audio_status(&directory)?.chunks.is_empty() {
-                return Err("此会议已有录音或导入音频".into());
-            }
-            activity.importing = Some(meeting);
-            directory
-        };
-        let result = audio::import_wav(&source, &directory).map_err(display);
-        state.activity()?.importing = None;
-        result.map(|_| true)
+        audio::import_wav(&source, &directory)
+            .map(|_| true)
+            .map_err(display)
     })
-    .await
-    .map_err(display)?
+    .await;
+    state.activity()?.importing = None;
+    result.map_err(display)?
 }
 
 #[tauri::command]
