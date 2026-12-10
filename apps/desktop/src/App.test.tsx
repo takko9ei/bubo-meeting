@@ -57,6 +57,24 @@ afterEach(() => {
 })
 
 describe('Bubo Meeting', () => {
+  it('explains a single automatic group and keeps the expected count empty', async () => {
+    view = { ...view,
+      audio: { total_duration_ms: 9000, chunks: [{}] },
+      automatic_speakers: [{ label: 'speaker_00', name: '说话人 A' }],
+      segments: [{ ...segment, speaker: 'speaker_00', speaker_name: '说话人 A' }],
+    }
+    render(<App />)
+    const audio = await screen.findByRole('region', { name: '转录与分离' })
+    expect(within(audio).getByText(/分离得到 1 个发言人组/)).toBeTruthy()
+    expect(within(audio).getByText(/填写「预计人数」后重新处理/)).toBeTruthy()
+    const count = within(audio).getByRole('spinbutton', { name: '预计人数' }) as HTMLInputElement
+    expect(count.value).toBe('')
+    fireEvent.click(within(audio).getByRole('button', { name: '重新处理' }))
+    expect(invoke).toHaveBeenCalledWith('start_pipeline', { meeting: 17,
+      options: { language: 'auto', expected_speakers: null, fresh: false },
+    })
+  })
+
   it('creates a default-titled meeting and edits its name from the list and the detail header', async () => {
     const newMeeting: Meeting = { ...meeting, id: 18, title: '2026-12-09 10:30 会议', title_source: 'auto' }
     vi.mocked(invoke).mockImplementation(async (command, args) => {

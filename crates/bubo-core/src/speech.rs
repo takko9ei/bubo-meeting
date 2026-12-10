@@ -989,7 +989,8 @@ fn diarize(
         },
         clustering: FastClusteringConfig {
             num_clusters: speakers.map_or(-1, i32::from),
-            threshold: 0.9,
+            // Apply the evaluated threshold only when the user left the count automatic.
+            threshold: if speakers.is_none() { 0.60 } else { 0.90 },
             ..Default::default()
         },
         ..Default::default()
