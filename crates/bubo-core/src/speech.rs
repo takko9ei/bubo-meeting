@@ -460,7 +460,8 @@ fn separate(
 ) -> Result<Diarization, SpeechError> {
     progress(Stage::Diarizing, 0.0, None);
     cancel.check()?;
-    if has_words && let Some(result) = checkpoints.load("diarization.json", &speakers) {
+    let checkpoint = diarization_checkpoint(speakers);
+    if has_words && let Some(result) = checkpoints.load(checkpoint, &speakers) {
         return Ok(result);
     }
     let intervals = if has_words {
@@ -474,8 +475,17 @@ fn separate(
     };
     cancel.check()?;
     let result = Diarization { intervals };
-    checkpoints.save("diarization.json", &speakers, &result)?;
+    checkpoints.save(checkpoint, &speakers, &result)?;
     Ok(result)
+}
+
+fn diarization_checkpoint(speakers: Option<u8>) -> &'static str {
+    // 0.60 changes only automatic clustering. Reuse previous explicit-count checkpoints.
+    if speakers.is_none() {
+        "diarization-auto-v2.json"
+    } else {
+        "diarization.json"
+    }
 }
 
 #[cfg(test)]
@@ -562,7 +572,7 @@ mod tests {
         fn seed_separation(&self, speakers: Option<u8>) {
             self.checkpoints()
                 .save(
-                    "diarization.json",
+                    diarization_checkpoint(speakers),
                     &speakers,
                     &Diarization {
                         intervals: vec![DiarizationInterval {
@@ -592,6 +602,61 @@ mod tests {
             }
             .run(run, &mut ProgressTracker::default(), report)
         }
+    }
+
+    #[test]
+    fn upgrading_automatic_clustering_does_not_reuse_the_legacy_result() {
+        let (fixture, store) = Fixture::new();
+        let old_checkpoint = fixture.checkpoints().directory.join("diarization.json");
+        fixture.seed_separation(None);
+        fs::rename(
+            fixture
+                .checkpoints()
+                .directory
+                .join(diarization_checkpoint(None)),
+            &old_checkpoint,
+        )
+        .unwrap();
+
+        // The fixture has a saved ASR checkpoint and an unusable model directory. Loading
+        // legacy diarization would incorrectly report success on this upgraded run.
+        let error = fixture
+            .run(
+                &store,
+                SpeechRun::Full(SpeechOptions::default()),
+                &Cancellation::default(),
+                |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(error, SpeechError::Io(_)));
+        {
+            let mut store = store.lock().unwrap();
+            let status = store.speech_status(fixture.meeting).unwrap().unwrap();
+            assert_eq!(status.asr, SpeechStageState::Completed);
+            assert_eq!(status.diarization, SpeechStageState::Failed);
+            assert_eq!(store.meeting_data(fixture.meeting).unwrap().words.len(), 4);
+        }
+        assert!(old_checkpoint.is_file());
+
+        fixture.seed_separation(None);
+        fixture
+            .run(
+                &store,
+                SpeechRun::RetrySeparation(None),
+                &Cancellation::default(),
+                |progress| assert!(!matches!(progress.stage, Stage::Vad | Stage::Transcribing)),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .speech_status(fixture.meeting)
+                .unwrap()
+                .unwrap()
+                .diarization,
+            SpeechStageState::Completed
+        );
     }
 
     #[test]

@@ -481,7 +481,8 @@ function MeetingPane({
         {!working && view.segments.length > 0 && view.automatic_speakers.length === 1 &&
           <p className="job-status">
             分离得到 1 个发言人组。若现场有多人，可先在转录稿中修正归属。
-            {Object.keys(view.speaker_mappings).length === 0 && '已知实际人数时，可填写「预计人数」后重新处理。'}
+            {(!speech || speech.diarization === 'completed') && Object.keys(view.speaker_mappings).length === 0 &&
+              '已知实际人数时，可填写「预计人数」后重新处理。'}
           </p>}
         {working ? <div className="progress">
           <div role="status">{STAGES[progress.stage]} · {progress.percent}%{progress.message && ` · ${progress.message}`}</div>
