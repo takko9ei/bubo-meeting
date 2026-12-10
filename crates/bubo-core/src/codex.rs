@@ -1,9 +1,12 @@
+mod connection;
+mod diagnostics;
 mod discovery;
+mod model;
 mod profile;
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::PathBuf,
     process::{Command, ExitStatus, Stdio},
     sync::LazyLock,
@@ -15,12 +18,15 @@ use serde::Serialize;
 
 use crate::pipeline::Cancellation;
 
+pub(crate) use connection::{Connection, Prompt, Reply};
+use diagnostics::{Events, LaunchDiagnostics, OutputLines, event_type};
 pub use discovery::CodexSource;
 pub(super) use discovery::Environment;
 use discovery::resolve;
 pub(crate) use discovery::{BRIDGE_FILE, has_current_runtime};
+pub(crate) use model::{FALLBACK_MODELS, ModelConfig, model_id};
 use profile::DetectedProfile;
-pub use profile::SummaryProfile;
+pub use profile::{ConnectionOptions, SummaryProfile};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -28,8 +34,10 @@ pub(crate) const DEFAULT_SUMMARY_TIMEOUT_SECS: u32 = 300;
 const LOG_BYTES: u64 = 8_192;
 const STREAM_LIMIT: u64 = 4 * 1024 * 1024;
 const STDOUT_DETAIL_LINES: usize = 5;
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
 const SUMMARY_STAGE: &str = "生成纪要";
 const DETECTED_PROFILE_FILE: &str = "codex-summary-profile.json";
+const CONNECTION_REPORT_FILE: &str = "codex-connection-report.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SummaryError {
@@ -43,6 +51,8 @@ pub enum SummaryError {
     Timeout,
     #[error("已取消生成，可以重试")]
     Cancelled,
+    #[error("Codex 模型当前容量不足。请稍后重试或更换模型")]
+    Capacity,
     #[error("Codex 调用失败。请在设置中重新检查，或查看错误详情")]
     Execution,
     #[error("Codex 纪要未通过格式校验，请重试")]
@@ -61,6 +71,7 @@ impl SummaryError {
             Self::Missing => "CODEX_UNAVAILABLE",
             Self::LoggedOut => "NOT_LOGGED_IN",
             Self::Timeout => "TIMEOUT",
+            Self::Capacity => "MODEL_AT_CAPACITY",
             Self::Cancelled => "CANCELLED",
             Self::InvalidOutput => "SCHEMA_INVALID",
             Self::OutputTooLarge => "OUTPUT_TOO_LARGE",
@@ -86,6 +97,14 @@ impl<'a> RunControl<'a> {
         }
     }
 
+    pub(super) fn capped(&self, timeout: Duration) -> Self {
+        let cap = Instant::now() + timeout;
+        Self {
+            deadline: Some(self.deadline.map_or(cap, |deadline| deadline.min(cap))),
+            cancel: self.cancel,
+        }
+    }
+
     pub(super) fn check(&self) -> Result<(), SummaryError> {
         if self.cancel.is_some_and(|cancel| cancel.check().is_err()) {
             Err(SummaryError::Cancelled)
@@ -103,25 +122,20 @@ pub struct SummaryFailure {
     pub kind: SummaryError,
     pub detail: String,
     pub(super) log_detail: String,
-    pub(super) retry_connection: bool,
+    pub(super) disconnects: usize,
+    pub(super) retry_format: bool,
 }
 
 impl SummaryFailure {
-    fn new(kind: SummaryError, metadata: &str) -> Self {
+    pub(super) fn new(kind: SummaryError, metadata: &str) -> Self {
         let detail = format!("分类：{}\n{metadata}", kind.code());
         Self {
             kind,
             log_detail: detail.clone(),
             detail,
-            retry_connection: false,
+            disconnects: 0,
+            retry_format: false,
         }
-    }
-
-    fn with_stdout(mut self, stage: &str, stdout: &str) -> Self {
-        if stage == SUMMARY_STAGE {
-            self.detail.push_str(&stdout_detail(stdout));
-        }
-        self
     }
 }
 
@@ -147,6 +161,11 @@ pub struct CodexStatus {
     pub source: Option<CodexSource>,
     pub summary_profile: Option<SummaryProfile>,
     pub summary_profile_source: Option<CodexSource>,
+    pub connection_options: ConnectionOptions,
+    pub connection_report: Option<String>,
+    pub effective_model: Option<String>,
+    pub model_provider: Option<String>,
+    pub fallback_model: Option<String>,
     pub error_code: Option<&'static str>,
     pub error: Option<String>,
     pub error_detail: Option<String>,
@@ -156,6 +175,7 @@ pub struct CodexStatus {
 pub struct Codex {
     program: Option<PathBuf>,
     storage: Option<PathBuf>,
+    pub(super) selected_model: Option<String>,
     pub(super) timeout: Duration,
 }
 
@@ -164,6 +184,7 @@ impl Default for Codex {
         Self {
             program: None,
             storage: None,
+            selected_model: None,
             timeout: Duration::from_secs(u64::from(DEFAULT_SUMMARY_TIMEOUT_SECS)),
         }
     }
@@ -192,6 +213,22 @@ impl Codex {
             status.error_code = Some(error.kind.code());
             status.error = Some(error.to_string());
         }
+        if let (Some(root), Some(path), Some(version)) =
+            (&self.storage, &status.path, &status.version)
+        {
+            status.connection_report = discovery::read_json::<profile::ConnectionReport>(
+                &root.join(CONNECTION_REPORT_FILE),
+            )
+            .filter(|saved| {
+                &saved.path == path
+                    && &saved.version == version
+                    && saved.requested_model == self.selected_model
+            })
+            .map(|saved| {
+                status.fallback_model = saved.fallback_model;
+                saved.text
+            });
+        }
         status
     }
 
@@ -200,7 +237,7 @@ impl Codex {
         status: &mut CodexStatus,
         refresh: bool,
         control: &RunControl<'_>,
-    ) -> Result<Environment, SummaryFailure> {
+    ) -> Result<(Environment, ModelConfig), SummaryFailure> {
         let root = self.storage.as_deref();
         if let Some(program) = &self.program {
             status.source = Some(CodexSource::Manual);
@@ -257,9 +294,23 @@ impl Codex {
             result => result?,
         };
         status.version = Some(detected_version.clone());
-        self.read_summary_profile(&environment, status);
         resolved.environment.version = Some(detected_version.clone());
         environment.version = Some(detected_version);
+        self.log(
+            None,
+            environment.version.as_deref(),
+            &format!(
+                "Codex CLI：{:?}\n版本来源：当前二进制 --version",
+                environment.path
+            ),
+        );
+        let config = ModelConfig::read();
+        self.read_summary_profile(&environment, &config, status);
+        let (model, provider) = self
+            .primary_connection(&environment, status, &config, None)
+            .effective_model();
+        status.effective_model = model.map(str::to_owned);
+        status.model_provider = Some(provider.to_owned());
         if let Some(root) = root {
             resolved.save(root)?;
         }
@@ -281,10 +332,16 @@ impl Codex {
             return Err(response.failure(kind, ""));
         }
         self.log(None, status.version.as_deref(), &response.metadata(""));
-        Ok(environment)
+        Ok((environment, config))
     }
 
-    fn read_summary_profile(&self, environment: &Environment, status: &mut CodexStatus) {
+    pub(super) fn read_summary_profile(
+        &self,
+        environment: &Environment,
+        config: &ModelConfig,
+        status: &mut CodexStatus,
+    ) {
+        status.connection_options = ConnectionOptions::default();
         if let Some(saved) = self
             .storage
             .as_ref()
@@ -294,9 +351,22 @@ impl Codex {
             .filter(|saved| {
                 saved.path == environment.path
                     && saved.bridge_profile == environment.summary_profile
+                    && (saved.version.is_none() || saved.version == status.version)
+                    && saved.requested_model == self.selected_model
+                    && saved.provider.as_deref().is_none_or(|expected| {
+                        let (model, provider) = config.effective(
+                            saved.profile,
+                            saved.options,
+                            self.selected_model.as_deref(),
+                        );
+                        model == saved.model.as_deref()
+                            && provider == expected
+                            && (!saved.options.force_https || config.can_force_https(provider))
+                    })
             })
         {
             status.summary_profile = Some(saved.profile);
+            status.connection_options = saved.options;
             status.summary_profile_source = Some(CodexSource::Auto);
         } else {
             status.summary_profile = environment.summary_profile;
@@ -307,22 +377,46 @@ impl Codex {
 
     pub(super) fn save_summary_profile(
         &self,
-        environment: &Environment,
-        profile: SummaryProfile,
-        status: &mut CodexStatus,
+        connection: &Connection<'_>,
     ) -> Result<(), SummaryFailure> {
+        let environment = connection.environment;
+        let (model, provider) = connection.effective_model();
         if let Some(root) = &self.storage {
             discovery::write_json(
                 &root.join(DETECTED_PROFILE_FILE),
                 &DetectedProfile {
                     path: environment.path.clone(),
                     bridge_profile: environment.summary_profile,
-                    profile,
+                    profile: connection.profile,
+                    options: connection.options,
+                    version: environment.version.clone(),
+                    model: model.map(str::to_owned),
+                    provider: Some(provider.to_owned()),
+                    requested_model: self.selected_model.clone(),
                 },
             )?;
         }
-        status.summary_profile = Some(profile);
-        status.summary_profile_source = Some(CodexSource::Auto);
+        Ok(())
+    }
+
+    pub(super) fn save_connection_report(
+        &self,
+        environment: &Environment,
+        text: &str,
+        fallback_model: Option<&str>,
+    ) -> Result<(), SummaryFailure> {
+        if let (Some(root), Some(version)) = (&self.storage, &environment.version) {
+            discovery::write_json(
+                &root.join(CONNECTION_REPORT_FILE),
+                &profile::ConnectionReport {
+                    path: environment.path.clone(),
+                    version: version.clone(),
+                    text: text.to_owned(),
+                    requested_model: self.selected_model.clone(),
+                    fallback_model: fallback_model.map(str::to_owned),
+                },
+            )?;
+        }
         Ok(())
     }
 
@@ -385,6 +479,11 @@ pub(super) struct Invocation {
     stage: &'static str,
     elapsed: Duration,
     proxy_injected: bool,
+    diagnostics: String,
+    errors: String,
+    classified_error: Option<SummaryError>,
+    disconnects: usize,
+    pub(super) observed_model: Option<String>,
 }
 
 impl Invocation {
@@ -397,6 +496,17 @@ impl Invocation {
         timeout: Duration,
         control: &RunControl<'_>,
     ) -> Result<Self, SummaryFailure> {
+        Self::run_inner(command, input, stage, timeout, control, None)
+    }
+
+    fn run_inner(
+        command: &mut Command,
+        input: Option<File>,
+        stage: &'static str,
+        timeout: Duration,
+        control: &RunControl<'_>,
+        launch: Option<(&LaunchDiagnostics, bool, Duration)>,
+    ) -> Result<Self, SummaryFailure> {
         let start = Instant::now();
         let proxy_injected = discovery::proxies_injected(command);
         let injection = proxy_label(proxy_injected);
@@ -406,7 +516,7 @@ impl Invocation {
             .map_or(invocation_end, |deadline| deadline.min(invocation_end));
         let interrupted = || match control.check() {
             Err(SummaryError::Timeout) => {
-                Some((SummaryError::Timeout, "达到纪要生成总时限。".into()))
+                Some((SummaryError::Timeout, "达到当前调用预算。".into()))
             }
             Err(kind) => Some((kind, "已请求取消。".into())),
             Ok(()) if Instant::now() >= end => Some((
@@ -415,8 +525,39 @@ impl Invocation {
             )),
             Ok(()) => None,
         };
-        let mut stdout = tempfile::tempfile()?;
-        let mut stderr = tempfile::tempfile()?;
+        let stdout_file = tempfile::NamedTempFile::new()?;
+        let mut stdout = stdout_file.reopen()?;
+        let mut events = Events::default();
+        let mut event_reader = if launch.is_some_and(|(_, json, _)| json) {
+            Some(BufReader::new(stdout_file.reopen()?))
+        } else {
+            None
+        };
+        let diagnostics = |events: &Events| {
+            launch.map_or_else(String::new, |(launch, json, _)| {
+                format!(
+                    "\n{}\n{}",
+                    launch.description,
+                    events.description(json, launch)
+                )
+            })
+        };
+        let stderr_file = tempfile::NamedTempFile::new()?;
+        let mut stderr = stderr_file.reopen()?;
+        let mut stderr_reader = BufReader::new(stderr_file.reopen()?);
+        let mut stderr_lines = OutputLines::default();
+        let mut stdout_lines = OutputLines::default();
+        let mut observe = |events: &mut Events, finished| {
+            if let Some((launch, json, _)) = launch {
+                if let Some(reader) = &mut event_reader {
+                    let _ = stdout_lines
+                        .read(reader, finished, |line| events.observe_json(line, start));
+                }
+                let _ = stderr_lines.read(&mut stderr_reader, finished, |line| {
+                    events.observe_stderr(line, json, launch);
+                });
+            }
+        };
         command
             // An input file reaches EOF independently of the parent process.
             .stdin(input.map_or_else(Stdio::null, Stdio::from))
@@ -430,10 +571,10 @@ impl Invocation {
         if let Some((kind, note)) = interrupted() {
             return Err(SummaryFailure::new(
                 kind,
-                &format!(
+                &(format!(
                     "阶段：{stage}\n退出码：未启动\n耗时：{} 毫秒\n代理变量已注入：{injection}\n{note}",
                     start.elapsed().as_millis()
-                ),
+                ) + &diagnostics(&events)),
             ));
         }
         let mut child = command.spawn().map_err(|error| {
@@ -442,9 +583,11 @@ impl Invocation {
                 start.elapsed().as_millis(),
                 error.kind()
             );
-            SummaryFailure::new(SummaryError::Missing, &note)
+            SummaryFailure::new(SummaryError::Missing, &(note + &diagnostics(&events)))
         })?;
         let oversized = |file: &File| file.metadata().is_ok_and(|m| m.len() > STREAM_LIMIT);
+        let mut plain_activity = start;
+        let mut plain_bytes = (0, 0);
         let failure = loop {
             if let Some(failure) = interrupted() {
                 break failure;
@@ -455,13 +598,25 @@ impl Invocation {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     // The child may have written after the last size check.
+                    if !oversized(&stdout) && !oversized(&stderr) {
+                        observe(&mut events, true);
+                    }
+                    let output = read_tail(&mut stdout, STREAM_LIMIT)?;
+                    let errors = read_tail(&mut stderr, LOG_BYTES)?;
                     let response = Self {
                         status,
-                        stdout: read_tail(&mut stdout, STREAM_LIMIT)?,
-                        stderr: read_tail(&mut stderr, LOG_BYTES)?,
+                        errors: launch.map_or_else(String::new, |(launch, json, _)| {
+                            diagnostic_errors(&output, &errors, launch, json)
+                        }),
+                        stdout: output,
+                        stderr: errors,
                         stage,
                         elapsed: start.elapsed(),
                         proxy_injected,
+                        diagnostics: diagnostics(&events),
+                        classified_error: events.classified_error,
+                        disconnects: events.disconnects,
+                        observed_model: events.model,
                     };
                     if oversized(&stdout) || oversized(&stderr) {
                         return Err(
@@ -471,6 +626,36 @@ impl Invocation {
                     return Ok(response);
                 }
                 Ok(None) => {
+                    observe(&mut events, false);
+                    if let Some(kind) = events.immediate_error() {
+                        break (kind, "CLI 已报告终止性错误。".into());
+                    }
+                    if let Some((_, json, silence_timeout)) = launch {
+                        let silent = if json {
+                            events.silent(silence_timeout)
+                        } else {
+                            let lengths = (
+                                stdout.metadata().map_or(0, |file| file.len()),
+                                stderr.metadata().map_or(0, |file| file.len()),
+                            );
+                            if lengths != plain_bytes {
+                                plain_bytes = lengths;
+                                plain_activity = Instant::now();
+                            }
+                            plain_activity.elapsed() >= silence_timeout
+                        };
+                        if silent {
+                            let observed = if json {
+                                "turn.started 后无新事件"
+                            } else {
+                                "普通输出无新活动"
+                            };
+                            break (
+                                SummaryError::Timeout,
+                                format!("{observed}已达 {} 毫秒。", silence_timeout.as_millis()),
+                            );
+                        }
+                    }
                     thread::sleep(
                         end.saturating_duration_since(Instant::now())
                             .min(Duration::from_millis(25)),
@@ -491,11 +676,19 @@ impl Invocation {
         }
         let _ = child.kill();
         let status = child.wait().ok();
+        if !oversized(&stdout) && !oversized(&stderr) {
+            observe(&mut events, true);
+        }
         let stdout = read_tail(&mut stdout, STREAM_LIMIT).unwrap_or_default();
         let stderr = read_tail(&mut stderr, LOG_BYTES).unwrap_or_default();
+        let kind = if failure.0 == SummaryError::Timeout {
+            events.immediate_error().unwrap_or(failure.0)
+        } else {
+            failure.0
+        };
         let mut error = SummaryFailure::new(
-            failure.0,
-            &metadata(
+            kind,
+            &(metadata(
                 stage,
                 status,
                 start.elapsed(),
@@ -503,66 +696,34 @@ impl Invocation {
                 &stdout,
                 &stderr,
                 proxy_injected,
-            ),
-        )
-        .with_stdout(stage, &stdout);
-        error.retry_connection = stage == SUMMARY_STAGE
-            && error.kind == SummaryError::Timeout
-            && stdout.is_empty()
-            && stderr.is_empty();
+            ) + &diagnostics(&events)),
+        );
+        if let Some((launch, json, _)) = launch {
+            error
+                .detail
+                .push_str(&diagnostic_errors(&stdout, &stderr, launch, json));
+        }
+        error.disconnects = events.disconnects;
         Err(error)
     }
 
-    fn error_events(&self) -> impl Iterator<Item = String> + '_ {
-        self.stdout.lines().filter_map(|line| {
-            let event = serde_json::from_str(line).ok()?;
-            error_event(&event).map(|(_, message)| message.to_owned())
-        })
-    }
-
     fn message(&self) -> String {
-        let stdout = if self.stage == SUMMARY_STAGE {
-            self.error_events().collect::<Vec<_>>().join("\n")
-        } else {
-            self.stdout.clone()
-        };
-        format!("{}\n{stdout}", self.stderr).to_ascii_lowercase()
+        format!("{}\n{}", self.stderr, self.stdout).to_ascii_lowercase()
     }
 
     pub(super) fn classify(&self) -> SummaryError {
-        let message = self.message();
-        if login_error(&message) {
-            SummaryError::LoggedOut
-        } else if ["usage limit", "quota", "rate limit"]
-            .iter()
-            .any(|hint| message.contains(hint))
-        {
-            SummaryError::Quota
-        } else if [
-            "invalid schema",
-            "invalid json schema",
-            "invalid_json_schema",
-            "schema validation",
-            "failed to load output schema",
-        ]
-        .iter()
-        .any(|hint| message.contains(hint))
-        {
-            SummaryError::InvalidOutput
+        if self.stage == SUMMARY_STAGE {
+            self.classified_error.unwrap_or(SummaryError::Execution)
         } else {
-            SummaryError::Execution
+            classify_message(&self.message())
         }
     }
 
     pub(super) fn failure(&self, kind: SummaryError, note: &str) -> SummaryFailure {
-        let mut error =
-            SummaryFailure::new(kind, &self.metadata(note)).with_stdout(self.stage, &self.stdout);
-        error.retry_connection = self.stage == SUMMARY_STAGE
-            && kind == SummaryError::Execution
-            && !self.status.success()
-            && self
-                .error_events()
-                .any(|message| stream_disconnected(&message));
+        let mut error = SummaryFailure::new(kind, &self.metadata(note));
+        error.detail.push_str(&self.errors);
+        error.retry_format = kind == SummaryError::InvalidOutput && self.status.success();
+        error.disconnects = self.disconnects;
         error
     }
 
@@ -575,7 +736,38 @@ impl Invocation {
             &self.stdout,
             &self.stderr,
             self.proxy_injected,
-        )
+        ) + &self.diagnostics
+    }
+
+    pub(super) fn probe_detail(&self) -> String {
+        self.metadata("") + &self.errors
+    }
+}
+
+fn classify_message(message: &str) -> SummaryError {
+    let message = message.to_ascii_lowercase();
+    if login_error(&message) {
+        SummaryError::LoggedOut
+    } else if ["usage limit", "quota", "rate limit"]
+        .iter()
+        .any(|hint| message.contains(hint))
+    {
+        SummaryError::Quota
+    } else if message.contains("at capacity") {
+        SummaryError::Capacity
+    } else if [
+        "invalid schema",
+        "invalid json schema",
+        "invalid_json_schema",
+        "schema validation",
+        "failed to load output schema",
+    ]
+    .iter()
+    .any(|hint| message.contains(hint))
+    {
+        SummaryError::InvalidOutput
+    } else {
+        SummaryError::Execution
     }
 }
 
@@ -607,10 +799,41 @@ fn redact_error_event(message: &str) -> String {
         LazyLock::new(|| regex::Regex::new(r"(?i)(?:0x)?[0-9a-f]{24,}").unwrap());
     let message = QUERY.replace_all(message, "${1}[已遮蔽]");
     let message = BEARER.replace_all(&message, "${1}[已遮蔽]");
-    HEX.replace_all(&message, "[已遮蔽]").into_owned()
+    diagnostics::redact_credentials(&HEX.replace_all(&message, "[已遮蔽]"))
 }
 
-fn stdout_detail(stdout: &str) -> String {
+fn plain_error(line: &str) -> Option<&str> {
+    // Normal mode writes a copy of the user input to stderr. Keep recognizable CLI errors only.
+    let line = line.trim();
+    let message = line
+        .strip_prefix("ERROR: ")
+        .or_else(|| line.strip_prefix("error: "))?;
+    diagnostic_message(message).is_some().then_some(line)
+}
+
+fn diagnostic_errors(stdout: &str, stderr: &str, launch: &LaunchDiagnostics, json: bool) -> String {
+    let mut detail = if json {
+        stdout_detail(stdout, launch)
+    } else {
+        String::new()
+    };
+    let errors: Vec<_> = stderr
+        .lines()
+        .rev()
+        .filter_map(plain_error)
+        .take(STDOUT_DETAIL_LINES)
+        .collect();
+    if !errors.is_empty() {
+        detail.push_str("\n\nstderr 错误（最多 5 条）");
+        for line in errors.into_iter().rev() {
+            detail.push('\n');
+            detail.push_str(&launch.redact(line));
+        }
+    }
+    detail
+}
+
+fn stdout_detail(stdout: &str, launch: &LaunchDiagnostics) -> String {
     let mut detail = String::from("\n\nstdout 错误事件尾部（最多 5 条）");
     let errors: Vec<_> = stdout
         .lines()
@@ -618,7 +841,7 @@ fn stdout_detail(stdout: &str) -> String {
         .filter_map(|line| {
             let event = serde_json::from_str(line).ok()?;
             let (kind, message) = error_event(&event)?;
-            Some(format!("{kind} · ERROR: {}", redact_error_event(message)))
+            Some(format!("{kind} · ERROR: {}", launch.redact(message)))
         })
         .take(STDOUT_DETAIL_LINES)
         .collect();
@@ -643,15 +866,9 @@ fn stdout_detail(stdout: &str) -> String {
         if let Some((kind, message)) = error_event(&event) {
             detail.push_str(kind);
             detail.push_str(" · ");
-            detail.push_str(&redact_error_event(message));
+            detail.push_str(&launch.redact(message));
         } else {
-            detail.push_str(match event["type"].as_str() {
-                Some(
-                    kind @ ("thread.started" | "turn.started" | "turn.completed" | "turn.failed"
-                    | "item.started" | "item.updated" | "item.completed" | "error"),
-                ) => kind,
-                _ => "（未知事件类型）",
-            });
+            detail.push_str(event_type(event["type"].as_str().unwrap_or_default()));
         }
     }
     detail
@@ -770,6 +987,7 @@ fn diagnostic_message(message: &str) -> Option<&'static str> {
         }
     }
     for (hint, label) in [
+        ("at capacity", "模型当前容量不足"),
         ("proxy authentication required", "代理需要认证"),
         ("proxy connect", "代理连接失败"),
         ("tunnel connection failed", "代理隧道连接失败"),
@@ -794,6 +1012,57 @@ fn diagnostic_message(message: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separates_model_capacity_from_account_quota_and_transport_errors() {
+        assert_eq!(
+            classify_message("Selected model is at capacity. Please try a different model."),
+            SummaryError::Capacity
+        );
+        assert_eq!(
+            classify_message("You've hit your usage limit. Selected model is at capacity."),
+            SummaryError::Quota
+        );
+        assert_eq!(
+            classify_message("stream disconnected"),
+            SummaryError::Execution
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kills_silent_json_and_plain_invocations_before_the_group_deadline() {
+        for (json, script, expected) in [
+            (
+                true,
+                r#"printf '%s\n' '{"type":"thread.started"}' '{"type":"turn.started"}'; exec sleep 60"#,
+                "turn.started 后无新事件",
+            ),
+            (
+                false,
+                "echo 'OpenAI Codex v0.173.0' >&2; exec sleep 60",
+                "普通输出无新活动",
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut command = Command::new("/bin/sh");
+            command.current_dir(directory.path()).args(["-c", script]);
+            let launch = LaunchDiagnostics::capture(&mut command, "short fixture", 0, false);
+            let start = Instant::now();
+            let result = Invocation::run_inner(
+                &mut command,
+                None,
+                SUMMARY_STAGE,
+                Duration::from_secs(5),
+                &RunControl::default(),
+                Some((&launch, json, Duration::from_millis(150))),
+            );
+            let error = result.err().expect("the silent subprocess is killed");
+            assert_eq!(error.kind, SummaryError::Timeout);
+            assert!(error.detail.contains(expected), "{}", error.detail);
+            assert!(start.elapsed() < Duration::from_secs(3));
+        }
+    }
 
     #[test]
     fn recognizes_jp_es_login_errors_without_matching_bare_numbers() {

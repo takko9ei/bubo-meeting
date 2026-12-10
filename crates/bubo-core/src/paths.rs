@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     asr::{AsrModel, DEFAULT_GLOSSARY, TranscribeOptions},
-    codex::{BRIDGE_FILE, DEFAULT_SUMMARY_TIMEOUT_SECS, has_current_runtime},
+    codex::{BRIDGE_FILE, DEFAULT_SUMMARY_TIMEOUT_SECS, has_current_runtime, model_id},
     store::Store,
     summary::Codex,
 };
@@ -16,6 +16,7 @@ use crate::{
 #[serde(default)]
 pub struct Preferences {
     pub codex_path: String,
+    pub codex_model: String,
     pub summary_timeout_secs: u32,
     pub chinese_prompt: bool,
     pub restore_punctuation: bool,
@@ -26,6 +27,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             codex_path: String::new(),
+            codex_model: String::new(),
             summary_timeout_secs: DEFAULT_SUMMARY_TIMEOUT_SECS,
             chinese_prompt: true,
             restore_punctuation: true,
@@ -55,7 +57,12 @@ impl AppPaths {
         } else {
             Codex::new(&preferences.codex_path)
         };
-        codex.timeout = Duration::from_secs(u64::from(preferences.summary_timeout_secs));
+        codex.timeout = Duration::from_secs(u64::from(
+            preferences
+                .summary_timeout_secs
+                .min(DEFAULT_SUMMARY_TIMEOUT_SECS),
+        ));
+        codex.selected_model = model_id(&preferences.codex_model).map(str::to_owned);
         Ok(codex.with_storage(self.root.clone()))
     }
 
@@ -96,6 +103,12 @@ impl AppPaths {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "纪要生成超时至少为 1 秒",
+            ));
+        }
+        if !preferences.codex_model.is_empty() && model_id(&preferences.codex_model).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Codex 模型名格式无效",
             ));
         }
         let mut file = tempfile::NamedTempFile::new_in(&self.root)?;

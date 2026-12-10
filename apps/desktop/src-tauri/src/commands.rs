@@ -287,6 +287,7 @@ pub fn set_preferences(
 ) -> Result<Preferences> {
     let _activity = state.activity()?;
     preferences.codex_path = preferences.codex_path.trim().into();
+    preferences.codex_model = preferences.codex_model.trim().into();
     preferences.glossary = preferences
         .glossary
         .iter()

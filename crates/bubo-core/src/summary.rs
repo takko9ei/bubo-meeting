@@ -1,9 +1,8 @@
+mod connection_check;
+
 use std::{
     collections::HashSet,
-    fs::{self, File},
-    io::{self, Read},
-    path::Path,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -26,7 +25,9 @@ pub use crate::codex::{
     Codex, CodexSource, CodexStatus, SummaryError, SummaryFailure, SummaryProfile,
 };
 
-use crate::codex::{Environment, Invocation, RunControl};
+use crate::codex::{Connection, Prompt, Reply, RunControl};
+
+const FORMAL_GROUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,7 +35,8 @@ pub enum SummaryStage {
     Preflight,
     WaitingForModel,
     CheckingCitations,
-    TryingConnection(usize),
+    CheckingConnection(usize),
+    ConnectionAdjusted,
 }
 
 impl Codex {
@@ -49,7 +51,7 @@ impl Codex {
         report: impl FnMut(SummaryStage),
     ) -> Result<Summary, SummaryFailure> {
         let mut status = CodexStatus::default();
-        self.generate_with_status(data, &mut status, cancel, false, report)
+        self.generate_with_status(data, &mut status, cancel, report)
             .map_err(|mut error| {
                 if let Some(tail) =
                     self.log_failure(error.kind, status.version.as_deref(), &error.log_detail)
@@ -84,16 +86,7 @@ impl Codex {
             summary_error: None,
             exports: vec![],
         };
-        let mut status = CodexStatus::default();
-        if let Err(error) =
-            self.generate_with_status(&sample, &mut status, &Cancellation::default(), true, report)
-        {
-            self.log_failure(error.kind, status.version.as_deref(), &error.log_detail);
-            status.error_code = Some(error.kind.code());
-            status.error = Some(error.to_string());
-            status.error_detail = Some(error.detail);
-        }
-        status
+        self.check_connection(&sample, report)
     }
 
     fn generate_with_status(
@@ -101,120 +94,120 @@ impl Codex {
         data: &MeetingData,
         status: &mut CodexStatus,
         cancel: &Cancellation,
-        reprobe: bool,
         mut report: impl FnMut(SummaryStage),
     ) -> Result<Summary, SummaryFailure> {
         if data.words.is_empty() {
             return Err(SummaryError::NoTranscript.into());
         }
-        let mut control = RunControl::new(self.timeout, cancel);
+        let control = RunControl::new(self.timeout, cancel);
         report(SummaryStage::Preflight);
-        let start = Instant::now();
-        let executable = self.preflight(status, reprobe, &control);
-        self.log_elapsed("预检", start, status.version.as_deref(), &executable);
-        let executable = executable?;
-        let first = if reprobe {
-            SummaryProfile::default()
+        let started = Instant::now();
+        let executable = self.preflight(status, false, &control);
+        self.log_elapsed("预检", started, status.version.as_deref(), &executable);
+        let (executable, config) = executable?;
+        let shell = if status.connection_options.login_shell {
+            self.capture_shell(&executable, &control)
         } else {
-            status.summary_profile.unwrap_or_default()
+            None
         };
-        let mut earlier_failures = Vec::new();
-        let alternatives = first.alternatives();
-        for (index, profile) in std::iter::once(first)
-            .chain(alternatives.iter().copied())
-            .enumerate()
-        {
-            if index == 0 {
-                report(SummaryStage::WaitingForModel);
-            } else {
-                control = RunControl::new(self.timeout, cancel);
-                control.check()?;
-                report(SummaryStage::TryingConnection(index + 1));
+        let connection = self.primary_connection(&executable, status, &config, shell.as_ref());
+        report(SummaryStage::WaitingForModel);
+        let mut trace = AttemptTrace::default();
+        let first = self.generate_for_connection(
+            data,
+            &connection,
+            &control.capped(FORMAL_GROUP_TIMEOUT),
+            &mut report,
+            Some(&mut trace),
+        );
+
+        let mut error = match first {
+            Ok(summary) => return Ok(summary),
+            Err(error)
+                if matches!(
+                    error.kind,
+                    SummaryError::Capacity
+                        | SummaryError::Timeout
+                        | SummaryError::Execution
+                        | SummaryError::InvalidOutput
+                ) =>
+            {
+                error
             }
-            let mut attempt = executable.clone();
-            attempt.summary_profile = Some(profile);
-            self.log(
-                None,
-                status.version.as_deref(),
-                &format!("连接方式：第 {} 组（{profile:?}）", index + 1),
-            );
-            let result = self.generate_for_profile(data, &attempt, &control, &mut report);
-            match result {
-                Ok(summary) => {
-                    if reprobe
-                        && !summary.overview.iter().any(|item| {
-                            !item.text.trim().is_empty()
-                                && item.citations.iter().any(|citation| citation.verified)
-                        })
-                    {
-                        return Err(SummaryError::InvalidOutput.into());
-                    }
-                    control.check()?;
-                    if reprobe || index > 0 {
-                        self.save_summary_profile(&executable, profile, status)?;
-                    }
-                    return Ok(summary);
+            Err(error) => return Err(error),
+        };
+        if let Err(kind) = control.check() {
+            return if kind == SummaryError::Cancelled {
+                Err(kind.into())
+            } else {
+                Err(error)
+            };
+        }
+        match self.diagnose(
+            data,
+            connection,
+            &control,
+            &mut report,
+            Some((&error, &trace)),
+        ) {
+            (Ok(summary), _) => {
+                report(SummaryStage::ConnectionAdjusted);
+                Ok(summary)
+            }
+            (Err(diagnostic_error), report) => {
+                if diagnostic_error.kind != SummaryError::Execution {
+                    error = diagnostic_error;
                 }
-                Err(mut error) => {
-                    let retry = if index == 0 && !reprobe {
-                        error.retry_connection
-                    } else {
-                        matches!(error.kind, SummaryError::Execution | SummaryError::Timeout)
-                    };
-                    if !retry || index == alternatives.len() {
-                        for (group, detail) in earlier_failures {
-                            error
-                                .detail
-                                .push_str(&format!("\n\n第 {group} 组错误\n{detail}"));
-                        }
-                        return Err(error);
-                    }
-                    self.log_failure(error.kind, status.version.as_deref(), &error.log_detail);
-                    earlier_failures.push((index + 1, error.detail));
-                }
+                error.detail.push_str("\n\n");
+                error.detail.push_str(&report);
+                Err(error)
             }
         }
-        unreachable!("the initial profile always runs")
     }
 
-    fn generate_for_profile(
+    fn generate_for_connection(
         &self,
         data: &MeetingData,
-        executable: &Environment,
+        connection: &Connection<'_>,
         control: &RunControl<'_>,
         report: &mut impl FnMut(SummaryStage),
+        mut trace: Option<&mut AttemptTrace>,
     ) -> Result<Summary, SummaryFailure> {
         let start = Instant::now();
-        let drafts = self.generate_drafts(data, executable, control);
-        self.log_elapsed("生成", start, executable.version.as_deref(), &drafts);
+        let drafts = self.generate_drafts(data, connection, control, &mut trace);
+        self.log_elapsed(
+            "生成",
+            start,
+            connection.environment.version.as_deref(),
+            &drafts,
+        );
         let (draft, sources) = drafts?;
 
         report(SummaryStage::CheckingCitations);
         let start = Instant::now();
         let checked = draft.checked(data, &sources, control);
-        self.log_elapsed("校验引用", start, executable.version.as_deref(), &checked);
+        self.log_elapsed(
+            "校验引用",
+            start,
+            connection.environment.version.as_deref(),
+            &checked,
+        );
         checked
     }
 
     fn generate_drafts(
         &self,
         data: &MeetingData,
-        executable: &Environment,
+        connection: &Connection<'_>,
         control: &RunControl<'_>,
+        trace: &mut Option<&mut AttemptTrace>,
     ) -> Result<(Draft, HashSet<Reference>), SummaryFailure> {
         control.check()?;
-        let directory = tempfile::tempdir()?;
-        let path = directory.path();
-        fs::write(path.join("schema.json"), SCHEMA)?;
         let mut parts = Vec::new();
         let mut source_references = HashSet::new();
         for chunk in chunks(data, control)? {
-            let draft = self.request(
-                executable,
-                path,
-                &format!("整理这一批会议资料（每行一个 JSON 记录）：\n{chunk}"),
-                control,
-            )?;
+            let request = Request::for_chunk(chunk);
+            let draft = self.request(connection, request, control, trace)?;
             source_references.extend(draft.references());
             parts.push(draft);
         }
@@ -228,9 +221,14 @@ impl Codex {
                 };
                 let input =
                     serde_json::to_string(&[first, second]).map_err(|_| SummaryError::Execution)?;
-                merged.push(self.request(executable, path, &format!(
-                    "合并以下连续资料的分段纪要，给整场会议拟一个内容标题，归并跨段议题和重复条目，保留不同观点、结论、待办和未决问题。必须原样复制所属条目的时间戳及观点发言人。不要新增引用。\n{input}"
-                ), control)?);
+                let request = Request {
+                    task: format!(
+                        "合并以下连续资料的分段纪要，给整场会议拟一个内容标题，归并跨段议题和重复条目，保留不同观点、结论、待办和未决问题。必须原样复制所属条目的时间戳及观点发言人。不要新增引用。\n{input}"
+                    ),
+                    transcript_chars: 0,
+                    correction: false,
+                };
+                merged.push(self.request(connection, request, control, trace)?);
             }
             parts = merged;
         }
@@ -243,87 +241,160 @@ impl Codex {
 
     fn request(
         &self,
-        executable: &Environment,
-        path: &Path,
-        task: &str,
+        connection: &Connection<'_>,
+        mut request: Request,
         control: &RunControl<'_>,
+        trace: &mut Option<&mut AttemptTrace>,
     ) -> Result<Draft, SummaryFailure> {
-        let output = path.join("answer.json");
-        let input = path.join("input.txt");
-        let mut last_failure = SummaryFailure::from(SummaryError::InvalidOutput);
-        for attempt in 0..2 {
+        loop {
             control.check()?;
-            match fs::remove_file(&output) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-                _ => {}
-            }
-            let correction = if attempt == 0 {
-                ""
-            } else {
-                "\n上一次返回格式有误。请仅返回完整 JSON，严格遵守 schema。\n"
-            };
-            let prompt = format!("{PROMPT}{correction}\n{task}");
-            fs::write(&input, &prompt)?;
-            let mut command = executable.command(path);
-            executable
-                .summary_profile
-                .unwrap_or_default()
-                .apply(&mut command);
-            let response = Invocation::run(
-                &mut command,
-                Some(File::open(&input)?),
-                Invocation::SUMMARY_STAGE,
-                self.timeout,
-                control,
-            )
-            .map_err(|mut error| {
-                if error.retry_connection
-                    && (attempt > 0 || fs::metadata(&output).is_ok_and(|file| file.len() > 0))
-                {
-                    error.retry_connection = false;
+            let result = self.draft_reply(connection, &request, control, trace.as_deref_mut());
+            match result {
+                Ok(draft) => return Ok(draft),
+                Err(error) if error.retry_format && !request.correction => {
+                    request.correction = true
                 }
-                error
-            })?;
-            if !response.status.success() {
-                return Err(response.failure(response.classify(), ""));
-            }
-            let mut payload = Vec::new();
-            let note = match File::open(&output)
-                .and_then(|file| file.take(RESPONSE_BYTES + 1).read_to_end(&mut payload))
-            {
-                Err(error) => format!("未能读取纪要输出（{:?}）。", error.kind()),
-                Ok(_) if payload.len() as u64 > RESPONSE_BYTES => {
-                    return Err(
-                        response.failure(SummaryError::OutputTooLarge, "纪要输出超过 12 KiB。")
-                    );
-                }
-                Ok(_) => match serde_json::from_slice::<Draft>(&payload) {
-                    Ok(draft) if valid_summary_title(&draft.title) => {
-                        self.log(None, executable.version.as_deref(), &response.metadata(""));
-                        return Ok(draft);
-                    }
-                    Ok(_) => "纪要标题须为 1–20 个字，且不能换行。".into(),
-                    Err(error) => format!(
-                        "纪要输出不符合 schema（第 {} 行，第 {} 列）。",
-                        error.line(),
-                        error.column()
-                    ),
-                },
-            };
-            last_failure = response.failure(SummaryError::InvalidOutput, &note);
-            if attempt == 0 {
-                self.log_failure(
-                    last_failure.kind,
-                    executable.version.as_deref(),
-                    &last_failure.log_detail,
-                );
+                Err(error) => return Err(error),
             }
         }
-        Err(last_failure)
+    }
+
+    fn draft_reply(
+        &self,
+        connection: &Connection<'_>,
+        request: &Request,
+        control: &RunControl<'_>,
+        trace: Option<&mut AttemptTrace>,
+    ) -> Result<Draft, SummaryFailure> {
+        let text = request.prompt(connection.options.inline_schema);
+        let result = self.invoke_summary(
+            connection,
+            Prompt {
+                text: &text,
+                schema: (!connection.options.inline_schema).then_some(SCHEMA),
+                transcript_chars: request.transcript_chars,
+            },
+            self.timeout,
+            control,
+        );
+        match result {
+            Ok(reply) => {
+                let parsed = read_draft(&reply);
+                self.record_attempt(connection, &parsed, Some(&reply), trace);
+                parsed
+            }
+            Err(error) => {
+                let parsed = Err(error);
+                self.record_attempt(connection, &parsed, None, trace);
+                parsed
+            }
+        }
     }
 }
 
-fn chunks(data: &MeetingData, control: &RunControl<'_>) -> Result<Vec<String>, SummaryError> {
+#[derive(Default)]
+struct AttemptTrace {
+    details: String,
+    observed_model: Option<String>,
+}
+
+impl Codex {
+    fn record_attempt<T>(
+        &self,
+        connection: &Connection<'_>,
+        result: &Result<T, SummaryFailure>,
+        reply: Option<&Reply>,
+        trace: Option<&mut AttemptTrace>,
+    ) {
+        let version = connection.environment.version.as_deref();
+        match result {
+            Ok(_) => {
+                if let Some(reply) = reply {
+                    self.log(None, version, &reply.response.metadata(""));
+                }
+            }
+            Err(error) => {
+                self.log_failure(error.kind, version, &error.log_detail);
+            }
+        }
+        if let Some(trace) = trace {
+            if let Some(model) = reply.and_then(|reply| reply.response.observed_model.as_ref()) {
+                trace.observed_model = Some(model.clone());
+            }
+            let detail = match result {
+                Ok(_) => reply.map(|reply| reply.response.probe_detail()),
+                Err(error) => Some(error.detail.clone()),
+            };
+            if let Some(detail) = detail {
+                trace.details.push_str("\n");
+                trace.details.push_str(&detail);
+            }
+        }
+    }
+}
+
+fn read_draft(reply: &Reply) -> Result<Draft, SummaryFailure> {
+    let response = &reply.response;
+    if !response.status.success() {
+        return Err(response.failure(response.classify(), ""));
+    }
+    let note = match reply.read(RESPONSE_BYTES) {
+        Err(error) => format!("未能读取纪要输出（{:?}）。", error.kind()),
+        Ok(payload) if payload.len() as u64 > RESPONSE_BYTES => {
+            return Err(response.failure(SummaryError::OutputTooLarge, "纪要输出超过 12 KiB."));
+        }
+        Ok(payload) => match serde_json::from_slice::<Draft>(&payload) {
+            Ok(draft) if valid_summary_title(&draft.title) => return Ok(draft),
+            Ok(_) => "纪要标题须为 1–20 个字，且不能换行。".into(),
+            Err(error) => format!(
+                "纪要输出不符合 schema（第 {} 行，第 {} 列）。",
+                error.line(),
+                error.column()
+            ),
+        },
+    };
+    Err(response.failure(SummaryError::InvalidOutput, &note))
+}
+
+struct Request {
+    task: String,
+    transcript_chars: usize,
+    correction: bool,
+}
+
+impl Request {
+    fn for_chunk(chunk: Chunk) -> Self {
+        Self {
+            task: format!("整理这一批会议资料（每行一个 JSON 记录）：\n{}", chunk.text),
+            transcript_chars: chunk.transcript_chars,
+            correction: false,
+        }
+    }
+
+    fn prompt(&self, include_schema: bool) -> String {
+        let correction = if self.correction {
+            "\n上一次返回格式有误。请仅返回完整 JSON，严格遵守 schema。\n"
+        } else {
+            ""
+        };
+        let mut prompt = format!("{PROMPT}{correction}\n{}", self.task);
+        if include_schema {
+            prompt.push_str(
+                "\n只返回一个严格遵循以下 JSON Schema 的对象，省略 Markdown 和额外文字。\n",
+            );
+            prompt.push_str(SCHEMA);
+        }
+        prompt
+    }
+}
+
+#[derive(Default)]
+struct Chunk {
+    text: String,
+    transcript_chars: usize,
+}
+
+fn chunks(data: &MeetingData, control: &RunControl<'_>) -> Result<Vec<Chunk>, SummaryError> {
     #[derive(Serialize)]
     struct Row<'a> {
         #[serde(rename = "来源")]
@@ -368,7 +439,7 @@ fn chunks(data: &MeetingData, control: &RunControl<'_>) -> Result<Vec<String>, S
         text: &note.text,
     });
     let mut chunks = Vec::new();
-    let mut chunk = String::new();
+    let mut chunk = Chunk::default();
     let mut window = None;
     for row in transcript.chain(notes) {
         // ASCII controls can occupy six JSON bytes per scalar. Split only on UTF-8 boundaries.
@@ -393,19 +464,22 @@ fn chunks(data: &MeetingData, control: &RunControl<'_>) -> Result<Vec<String>, S
                 .start
                 .filter(|_| row.end.is_some())
                 .map(|start| start / CHUNK_MS);
-            if !chunk.is_empty()
-                && (chunk.len() + encoded.len() + 1 > CHUNK_BYTES
+            if !chunk.text.is_empty()
+                && (chunk.text.len() + encoded.len() + 1 > CHUNK_BYTES
                     || (row_window.is_some() && window != row_window))
             {
                 chunks.push(std::mem::take(&mut chunk));
             }
-            chunk.push_str(&encoded);
-            chunk.push('\n');
+            chunk.text.push_str(&encoded);
+            chunk.text.push('\n');
+            if row.end.is_some() {
+                chunk.transcript_chars += row.text[offset..end].chars().count();
+            }
             window = row_window;
             offset = end;
         }
     }
-    if !chunk.is_empty() {
+    if !chunk.text.is_empty() {
         chunks.push(chunk);
     }
     Ok(chunks)
@@ -538,6 +612,7 @@ impl Draft {
         };
         let summary = Summary {
             title: Some(self.title.trim().into()),
+            codex_fallback_model: None,
             overview: vec![item(self.overview.text, self.overview.spans, None)?],
             topics: entries(self.topics)?,
             conclusions: entries(self.conclusions)?,
@@ -655,7 +730,9 @@ pub fn refresh_citations(data: &MeetingData, summary: &mut Summary) {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::{os::unix::fs::PermissionsExt, process::Command, thread, time::Duration};
+    use std::{
+        fs, os::unix::fs::PermissionsExt, path::Path, process::Command, thread, time::Duration,
+    };
 
     use super::*;
     use crate::{model::Word, store::Store};

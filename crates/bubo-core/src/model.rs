@@ -180,6 +180,8 @@ pub struct ActionItem {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_fallback_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub overview: Vec<SummaryItem>,
     pub topics: Vec<SummaryItem>,
