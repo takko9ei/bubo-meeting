@@ -36,6 +36,7 @@ fn main() {
             commands::mark_speaker,
             commands::import_audio,
             commands::start_pipeline,
+            commands::retry_diarization,
             commands::cancel_pipeline,
             commands::add_participant,
             commands::rename_participant,

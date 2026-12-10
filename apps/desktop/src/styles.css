@@ -181,6 +181,8 @@ kbd { display: inline-grid; place-items: center; min-width: 18px; min-height: 18
 .audio-actions { margin: 28px 0 0; border-block: 1px solid var(--line); padding: 17px 0; }
 .audio-time { margin-bottom: 12px; font-size: .91rem; }
 .audio-time time { margin-left: 8px; }
+.speech-status { margin: 10px 0; font-size: .88rem; line-height: 1.65; }
+.speech-status p + p { margin-top: 3px; }
 .process-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
 .process-form > label { display: grid; gap: 4px; color: var(--muted); font-size: .86rem; }
 .process-form input[type=number] { width: 76px; }

@@ -15,8 +15,8 @@ use bubo_core::{
     paths::{AppPaths, Preferences},
     pipeline::{Cancellation, Progress, ProgressTracker, Stage},
     recording::{Level, RecordingState},
-    speech::{self, SpeechError, SpeechOptions},
-    store::{ExportRecord, MeetingData, SPEAKER_COLORS, SegmentRange, Store},
+    speech::{SpeechJob, SpeechOptions, SpeechRun},
+    store::{ExportRecord, MeetingData, SPEAKER_COLORS, SegmentRange, SpeechStatus, Store},
     summary::{CodexStatus, SummaryError, SummaryStage},
 };
 use serde::Serialize;
@@ -127,6 +127,7 @@ pub struct MeetingView {
     data: MeetingData,
     segments: Vec<TranscriptSegment>,
     speaker_undo: Option<SegmentRange>,
+    speech_status: Option<SpeechStatus>,
     automatic_speakers: Vec<AutomaticSpeaker>,
     audio: AudioManifest,
     summary_error_detail: Option<String>,
@@ -494,6 +495,7 @@ pub fn open_meeting(state: State<'_, Desktop>, meeting: MeetingId) -> Result<Mee
         data,
         segments,
         speaker_undo: store.last_segment_correction(meeting),
+        speech_status: store.speech_status(meeting).map_err(display)?,
         automatic_speakers,
         audio,
         summary_error_detail: store.summary_error_detail(meeting).map_err(display)?,
@@ -750,6 +752,24 @@ pub fn start_pipeline(
     mut options: SpeechOptions,
 ) -> Result<()> {
     let state = app.state::<Desktop>();
+    options.model = state.paths.asr_model().map_err(display)?;
+    let preferences = state.paths.preferences().map_err(display)?;
+    preferences.apply_transcription(&mut options.transcription);
+    options.restore_punctuation = preferences.restore_punctuation;
+    start_speech_job(app, meeting, SpeechRun::Full(options))
+}
+
+#[tauri::command]
+pub fn retry_diarization(
+    app: AppHandle,
+    meeting: MeetingId,
+    expected_speakers: Option<u8>,
+) -> Result<()> {
+    start_speech_job(app, meeting, SpeechRun::RetrySeparation(expected_speakers))
+}
+
+fn start_speech_job(app: AppHandle, meeting: MeetingId, run: SpeechRun) -> Result<()> {
+    let state = app.state::<Desktop>();
     let mut activity = state.activity()?;
     activity.require_idle()?;
     activity.require_meeting_idle(meeting)?;
@@ -757,14 +777,14 @@ pub fn start_pipeline(
     if audio_status(&directory)?.chunks.is_empty() {
         return Err("请先录音或导入 WAV".into());
     }
-    options.model = state.paths.asr_model().map_err(display)?;
-    let preferences = state.paths.preferences().map_err(display)?;
-    preferences.apply_transcription(&mut options.transcription);
-    options.restore_punctuation = preferences.restore_punctuation;
+    let (stage, percent) = match &run {
+        SpeechRun::Full(_) => (Stage::Models, 0),
+        SpeechRun::RetrySeparation(_) => (Stage::Diarizing, 72),
+    };
     let cancel = Arc::new(Cancellation::default());
     let initial = Progress {
-        stage: Stage::Models,
-        percent: 0,
+        stage,
+        percent,
         message: None,
     };
     activity.processing = Some(Processing {
@@ -791,24 +811,17 @@ pub fn start_pipeline(
             let _ = app.emit("pipeline-progress", PipelineProgress { meeting, progress });
         };
         let mut tracker = ProgressTracker::default();
-        let outcome = speech::process(
-            &directory,
-            &state.paths.models,
-            &options,
-            &cancel,
-            &mut tracker,
-            report,
-        )
-        .and_then(|result| {
-            let mut store = state
-                .store()
-                .map_err(|error| SpeechError::Io(std::io::Error::other(error)))?;
-            cancel.check()?;
-            result.save(&mut store, meeting)
-        });
+        let outcome = SpeechJob {
+            store: &state.store,
+            meeting,
+            directory: &directory,
+            models: &state.paths.models,
+            cancel: &cancel,
+        }
+        .run(run, &mut tracker, report);
         let (stage, message) = match outcome {
             Ok(()) => (Stage::Completed, None),
-            Err(error) if error.cancelled() || cancel.check().is_err() => (Stage::Cancelled, None),
+            Err(error) if error.cancelled() => (Stage::Cancelled, None),
             Err(error) => (Stage::Failed, Some(error.to_string())),
         };
         if let Ok(mut activity) = state.activity() {

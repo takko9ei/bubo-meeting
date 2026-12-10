@@ -27,11 +27,18 @@ export type Summary = {
   actions: { item: SummaryItem; owner: string | null; due: string | null }[]
   open_questions: SummaryItem[]
 }
+type SpeechStageState = 'pending' | 'completed' | 'failed' | 'cancelled'
+export type SpeechStatus = {
+  asr: SpeechStageState
+  diarization: SpeechStageState | 'protected'
+  has_saved_transcript: boolean
+}
 export type MeetingView = {
   meeting: Meeting
   participants: Participant[]
   segments: Segment[]
   speaker_undo?: Pick<Segment, 'start_ms' | 'end_ms'> | null
+  speech_status?: SpeechStatus | null
   notes: { at_ms: number | null; text: string }[]
   summary: Summary | null
   summary_error?: string
@@ -54,7 +61,7 @@ export type Level = InputLevel & { meeting: number }
 export type AudioError = { message: string; microphone: boolean }
 export type Progress = {
   meeting: number
-  stage: 'models' | 'vad' | 'transcribing' | 'diarizing' | 'saving' | 'completed' | 'cancelled' | 'failed'
+  stage: 'models' | 'vad' | 'transcribing' | 'transcript_saved' | 'diarizing' | 'saving' | 'completed' | 'cancelled' | 'failed'
   percent: number
   message: string | null
 }
@@ -151,6 +158,8 @@ export const api = {
         fresh,
       },
     }),
+  retryDiarization: (meeting: number, expectedSpeakers: number | null) =>
+    invoke('retry_diarization', { meeting, expectedSpeakers }),
   cancel: (meeting: number) => invoke('cancel_pipeline', { meeting }),
   addParticipant: (meeting: number, name: string) => invoke('add_participant', { meeting, name }),
   renameParticipant: (meeting: number, participant: number, name: string) =>

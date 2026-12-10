@@ -8,6 +8,8 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 
 use crate::align::assign_speakers;
+#[cfg(feature = "speech")]
+use crate::audio::AudioManifest;
 use crate::model::*;
 
 const MIGRATIONS: &[&str] = &[
@@ -16,6 +18,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/003_summary_failures.sql"),
     include_str!("../migrations/004_summary_details_and_glossary.sql"),
     include_str!("../migrations/005_meeting_titles_and_speaker_source.sql"),
+    include_str!("../migrations/006_speech_processing.sql"),
 ];
 const DELETED_PREFIX: &str = ".deleted-meeting-";
 const DEFAULT_TITLE_PATTERN: &str =
@@ -66,6 +69,42 @@ pub struct MeetingData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_error: Option<String>,
     pub exports: Vec<ExportRecord>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechStageState {
+    Pending = 0,
+    Completed = 1,
+    Failed = 2,
+    Cancelled = 3,
+    Protected = 4,
+}
+
+impl SpeechStageState {
+    fn read(row: &Row<'_>, column: usize) -> rusqlite::Result<Self> {
+        match row.get::<_, u8>(column)? {
+            0 => Ok(Self::Pending),
+            1 => Ok(Self::Completed),
+            2 => Ok(Self::Failed),
+            3 => Ok(Self::Cancelled),
+            4 => Ok(Self::Protected),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct SpeechStatus {
+    pub asr: SpeechStageState,
+    pub diarization: SpeechStageState,
+    pub has_saved_transcript: bool,
+}
+
+#[cfg(feature = "speech")]
+pub(crate) struct SeparationInput {
+    pub revision: i64,
+    pub has_words: bool,
 }
 
 type SegmentCorrection = (u64, u64, Option<ParticipantId>);
@@ -335,6 +374,7 @@ impl Store {
     /// 替换转录，并使用现有的人工标记与分离区间重新计算归属。
     pub fn replace_transcript(&mut self, id: MeetingId, mut words: Vec<Word>) -> Result<()> {
         self.update_data(id, |tx| {
+            tx.execute("DELETE FROM speech_processing WHERE meeting_id=?1", [id])?;
             tx.execute("UPDATE meetings SET glossary_json='[]' WHERE id=?1", [id])?;
             project_words(tx, id, &mut words)?;
             write_words(tx, id, &words)
@@ -439,6 +479,161 @@ impl Store {
         })
     }
 
+    pub fn speech_status(&self, id: MeetingId) -> Result<Option<SpeechStatus>> {
+        self.connection.query_row(
+            "SELECT asr, diarization, transcript_revision > 0 FROM speech_processing WHERE meeting_id=?1",
+            [id],
+            |row| Ok(SpeechStatus {
+                asr: SpeechStageState::read(row, 0)?,
+                diarization: SpeechStageState::read(row, 1)?,
+                has_saved_transcript: row.get(2)?,
+            }),
+        ).optional().map_err(StoreError::from)
+    }
+
+    #[cfg(feature = "speech")]
+    pub(crate) fn start_asr(&mut self, id: MeetingId) -> Result<()> {
+        self.update_data(id, |tx| {
+            tx.execute(
+                "INSERT INTO speech_processing(meeting_id, asr, diarization) VALUES (?1, 0, 0)
+                 ON CONFLICT(meeting_id) DO UPDATE SET asr=0",
+                [id],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "speech")]
+    pub(crate) fn finish_asr_without_result(
+        &mut self,
+        id: MeetingId,
+        state: SpeechStageState,
+    ) -> Result<()> {
+        self.update_data(id, |tx| {
+            tx.execute(
+                "UPDATE speech_processing SET asr=?2 WHERE meeting_id=?1 AND asr=0",
+                params![id, state as u8],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "speech")]
+    pub(crate) fn save_asr(
+        &mut self,
+        id: MeetingId,
+        manifest: &AudioManifest,
+        mut words: Vec<Word>,
+        glossary: &[String],
+    ) -> Result<SpeechStageState> {
+        self.update_data(id, |tx| {
+            let protected = has_cluster_choices(tx, id)?;
+            let separation = if protected {
+                SpeechStageState::Protected
+            } else {
+                write_diarization(tx, id, &[])?;
+                SpeechStageState::Pending
+            };
+            tx.execute("UPDATE meetings SET glossary_json=?2 WHERE id=?1",
+                params![id, serde_json::to_string(glossary)?])?;
+            append_recording_marks(tx, id, manifest.total_duration_ms)?;
+            project_words(tx, id, &mut words)?;
+            write_words(tx, id, &words)?;
+            let saved = tx.execute(
+                "UPDATE speech_processing
+                 SET transcript_revision=transcript_revision+1, audio_manifest=?2, asr=1, diarization=?3
+                 WHERE meeting_id=?1 AND asr=0",
+                params![id, serde_json::to_string(manifest)?, separation as u8],
+            )?;
+            if saved != 1 {
+                return Err(StoreError::Invalid("转录处理已更新，请重新打开会议"));
+            }
+            Ok(separation)
+        })
+    }
+
+    #[cfg(feature = "speech")]
+    pub(crate) fn start_separation(
+        &mut self,
+        id: MeetingId,
+        manifest: &AudioManifest,
+    ) -> Result<SeparationInput> {
+        self.update_data(id, |tx| {
+            let saved: Option<(i64, String, SpeechStageState, bool)> = tx
+                .query_row(
+                    "SELECT transcript_revision, audio_manifest, diarization,
+                        EXISTS(SELECT 1 FROM words WHERE meeting_id=?1)
+                 FROM speech_processing WHERE meeting_id=?1 AND transcript_revision > 0",
+                    [id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            SpeechStageState::read(row, 2)?,
+                            row.get(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((revision, saved_audio, state, has_words)) = saved else {
+                return Err(StoreError::Invalid(
+                    "此会议没有可用于单独分离的已保存转录，请先转录",
+                ));
+            };
+            if serde_json::from_str::<AudioManifest>(&saved_audio)? != *manifest {
+                return Err(StoreError::Invalid("音频与已保存的转录不一致，请重新转录"));
+            }
+            if state == SpeechStageState::Protected || has_cluster_choices(tx, id)? {
+                return Err(StoreError::Invalid(
+                    "为保留已命名、指派或合并的分组，不能自动替换现有分组",
+                ));
+            }
+            if state == SpeechStageState::Completed {
+                return Err(StoreError::Invalid("此版转录的发言人分离已完成"));
+            }
+            tx.execute(
+                "UPDATE speech_processing SET diarization=0 WHERE meeting_id=?1",
+                [id],
+            )?;
+            Ok(SeparationInput {
+                revision,
+                has_words,
+            })
+        })
+    }
+
+    #[cfg(feature = "speech")]
+    pub(crate) fn finish_separation(
+        &mut self,
+        id: MeetingId,
+        revision: i64,
+        result: std::result::Result<&[DiarizationInterval], SpeechStageState>,
+    ) -> Result<()> {
+        self.update_data(id, |tx| {
+            let state = result
+                .as_ref()
+                .map_or_else(|state| *state, |_| SpeechStageState::Completed);
+            let saved = tx.execute(
+                "UPDATE speech_processing SET diarization=?3
+                 WHERE meeting_id=?1 AND transcript_revision=?2 AND diarization=0",
+                params![id, revision, state as u8],
+            )?;
+            if saved != 1 {
+                return Err(StoreError::Invalid(
+                    "分离结果对应的转录已经更新，请重新打开会议",
+                ));
+            }
+            if let Ok(intervals) = result {
+                if has_cluster_choices(tx, id)? {
+                    return Err(StoreError::Invalid("发言人分组已手动修改，已保留现有分组"));
+                }
+                write_diarization(tx, id, intervals)?;
+                realign_words(tx, id)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn apply_pipeline(
         &mut self,
         id: MeetingId,
@@ -460,6 +655,7 @@ impl Store {
         glossary: &[String],
     ) -> Result<()> {
         self.update_data(id, |tx| {
+            tx.execute("DELETE FROM speech_processing WHERE meeting_id=?1", [id])?;
             let previous: Option<String> = tx
                 .query_row(
                     "SELECT generation FROM pipeline_results WHERE meeting_id=?1",
@@ -1030,6 +1226,16 @@ fn assign_cluster(
         params![id, label, participant],
     )?;
     Ok(())
+}
+
+#[cfg(feature = "speech")]
+fn has_cluster_choices(connection: &Connection, id: MeetingId) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM speaker_mappings WHERE meeting_id=?1)
+             OR EXISTS(SELECT 1 FROM speaker_merges WHERE meeting_id=?1)",
+        [id],
+        |row| row.get(0),
+    )?)
 }
 
 fn project_words(connection: &Connection, id: MeetingId, words: &mut [Word]) -> Result<()> {
