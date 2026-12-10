@@ -52,6 +52,7 @@ fn main() {
             commands::codex_status,
             commands::reprobe_codex,
             commands::generate_summary,
+            commands::ask_meeting_question,
             commands::cancel_summary,
             commands::export_meeting,
         ])

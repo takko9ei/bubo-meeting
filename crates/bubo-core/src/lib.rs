@@ -12,6 +12,7 @@ pub mod model;
 mod models;
 pub mod paths;
 pub mod pipeline;
+pub mod question;
 pub mod recording;
 #[cfg(feature = "speech")]
 pub mod speech;

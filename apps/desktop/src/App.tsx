@@ -2,12 +2,13 @@ import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode, typ
 import { listen } from '@tauri-apps/api/event'
 import {
   api, ASR_MODELS, timestamp, type AsrModel, type AudioError, type Bootstrap, type InputDevice, type Level, type LiveSwitch,
-  type Meeting, type MeetingView, type Progress, type Recording, type SaveFormat, type SummaryStage,
+  type Meeting, type MeetingView, type QuestionRequest, type Progress, type Recording, type SaveFormat, type SummaryStage,
 } from './api'
 import { Notes, Participants, Transcript } from './MeetingDetails'
 import { RecordingPanel } from './RecordingPanel'
 import { Settings } from './Settings'
 import { MeetingSummary } from './MeetingSummary'
+import { MeetingQuestions } from './MeetingQuestions'
 import { DeleteMeetingDialog, MeetingMenu, NameEditor } from './MeetingControls'
 
 type SummaryJob = { meeting: number; started: number; stage: SummaryStage | null; cancelling: boolean }
@@ -32,6 +33,8 @@ export function App() {
   const [progress, setProgress] = useState<Progress | null>(null)
   const [importing, setImporting] = useState<number | null>(null)
   const [summaryJob, setSummaryJob] = useState<SummaryJob | null>(null)
+  const [questionMeeting, setQuestionMeeting] = useState<number | null>(null)
+  const questionPending = useRef(false)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const [microphoneError, setMicrophoneError] = useState('')
@@ -158,6 +161,19 @@ export function App() {
         setSummaryJob(null)
       }
     }, true)
+  }
+
+  async function askQuestion(meeting: number, request: QuestionRequest) {
+    if (questionPending.current) throw 'Codex 正在回答另一条问题，请稍后重试。'
+    questionPending.current = true
+    setQuestionMeeting(meeting)
+    try {
+      await api.askMeetingQuestion(meeting, request)
+      refresh()
+    } finally {
+      questionPending.current = false
+      setQuestionMeeting(null)
+    }
   }
 
   async function cancelSummary(job: SummaryJob) {
@@ -355,7 +371,7 @@ export function App() {
       <div hidden={showSettings}>
         {open ? <MeetingPane key={open.meeting.id} view={open} recording={currentRecording}
           level={level?.meeting === selected ? level : null} progress={progress?.meeting === selected ? progress : null}
-          importing={importing === selected} devices={devices} run={run} runAudio={runAudio} refreshDevices={refreshDevices}
+          importing={importing === selected} asking={questionMeeting === selected} devices={devices} run={run} runAudio={runAudio} refreshDevices={refreshDevices}
           onMark={markSpeaker} switches={switches} busy={busy} pending={pending} asrModel={bootstrap.asr_model}
           shortcutsEnabled={!showSettings && !deleting && !menu}
           renameButton={detailRename}
@@ -371,7 +387,7 @@ export function App() {
             }, true)
           }}
           summary={<MeetingSummary view={open} enabled={bootstrap.summary_enabled}
-            pending={pending} blocked={currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected}
+            pending={pending} blocked={currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected || questionMeeting !== null}
             job={summaryJob?.meeting === selected ? summaryJob : null}
             onGenerate={() => generateSummary(open.meeting.id)}
             onCancel={() => summaryJob && void cancelSummary(summaryJob)}
@@ -379,6 +395,10 @@ export function App() {
               await api.setSummaryEnabled(enabled)
               setBootstrap(current => current && { ...current, summary_enabled: enabled })
             })} />}
+          questions={<MeetingQuestions view={open} asking={questionMeeting === selected}
+            blocked={currentRecording !== null || (activeProcessing && progress.meeting === selected) ||
+              importing === selected || summaryJob !== null || questionMeeting !== null}
+            onAsk={request => askQuestion(open.meeting.id, request)} />}
           onDelete={trigger => requestDelete(open.meeting, trigger)} />
         : <section className="empty-meetings">
           <h1>{selected === null ? '会议记录' : '正在打开会议…'}</h1>
@@ -393,21 +413,22 @@ export function App() {
     <aside id="meeting-side-notes" className="notes-pane" aria-label="笔记与发言人" tabIndex={-1} hidden={showSettings}>
       {open && <div className="meeting-aside" key={open.meeting.id}>
         <Notes view={open} pending={pending} run={run} />
-        <Participants view={open} pending={pending} correctionsDisabled={pending || currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected} run={run} />
+        <Participants view={open} pending={pending} correctionsDisabled={pending || questionMeeting === selected || currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected} run={run} />
       </div>}
     </aside>
   </div>
 }
 
 function MeetingPane({
-  view, recording, level, progress, importing, devices, run, runAudio, refreshDevices, busy, pending, switches, onMark, onImport, onDelete,
-  asrModel, shortcutsEnabled, renameButton, renaming, onRename, onSaveTitle, onCancelRename, summary,
+  view, recording, level, progress, importing, asking, devices, run, runAudio, refreshDevices, busy, pending, switches, onMark, onImport, onDelete,
+  asrModel, shortcutsEnabled, renameButton, renaming, onRename, onSaveTitle, onCancelRename, summary, questions,
 }: {
   view: MeetingView
   recording: Recording | null
   level: Level | null
   progress: Progress | null
   importing: boolean
+  asking: boolean
   devices: InputDevice[]
   run: (task: () => Promise<unknown>, refresh?: boolean) => Promise<boolean>
   runAudio: (task: () => Promise<unknown>) => Promise<boolean>
@@ -426,6 +447,7 @@ function MeetingPane({
   onSaveTitle: (name: string) => void
   onCancelRename: () => void
   summary: ReactNode
+  questions: ReactNode
 }) {
   const [language, setLanguage] = useState('auto')
   const [speakers, setSpeakers] = useState('')
@@ -467,7 +489,7 @@ function MeetingPane({
         }}>
           <option value="">导出</option><option value="markdown">Markdown</option><option value="txt">TXT</option><option value="json">JSON</option>
         </select>
-        <button type="button" className="quiet" disabled={pending || protectedMeeting} onClick={event => onDelete(event.currentTarget)}>删除会议</button>
+        <button type="button" className="quiet" disabled={pending || protectedMeeting || asking} onClick={event => onDelete(event.currentTarget)}>删除会议</button>
         <a href="#meeting-side-notes" className="meeting-notes-link">笔记与发言人</a>
       </div>
   </header>
@@ -547,6 +569,7 @@ function MeetingPane({
     {view.summary && !protectedMeeting
       ? [<Fragment key="summary">{summary}</Fragment>, <Fragment key="audio">{audioControls}</Fragment>]
       : [<Fragment key="audio">{audioControls}</Fragment>, <Fragment key="summary">{summary}</Fragment>]}
-    <Transcript view={view} disabled={pending || protectedMeeting} run={run} />
+    {questions}
+    <Transcript view={view} disabled={pending || protectedMeeting || asking} run={run} />
   </div>
 }
