@@ -168,22 +168,23 @@ describe('Bubo Meeting', () => {
     })
     render(<App />)
     const transcript = await screen.findByRole('region', { name: '转录稿' })
-    const speakers = screen.getByRole('region', { name: '发言人' })
-    expect(within(transcript).getAllByText('点击指派')).toHaveLength(2)
+    const speakers = screen.getByRole('region', { name: '本次会议的发言人' })
+    fireEvent.click(within(speakers).getByText('自动分组'))
+    expect(within(transcript).getAllByText('说话人 A')).toHaveLength(2)
     expect(within(transcript).getAllByText('不确定')).toHaveLength(1)
     const anonymous = within(speakers).getByRole('button', { name: '说话人 A' })
     const row = anonymous.closest('li')!
-    expect(within(row).getByText('自动')).toBeTruthy()
     expect(within(row).getByText('2 段')).toBeTruthy()
     fireEvent.click(anonymous)
-    fireEvent.click(within(row).getByRole('button', { name: '指派给已有参会者' }))
-    fireEvent.change(within(row).getByRole('combobox', { name: '指派给已有参会者' }), { target: { value: '42' } })
+    fireEvent.click(within(row).getByRole('button', { name: '将此分组指派给…' }))
+    fireEvent.change(within(row).getByRole('combobox', { name: '指派此分组' }), { target: { value: '42' } })
+    expect(invoke).not.toHaveBeenCalledWith('map_speaker', expect.anything())
+    fireEvent.click(within(row).getByRole('button', { name: '保存指派' }))
 
     expect(await within(speakers).findByText('3 段')).toBeTruthy()
-    expect(within(speakers).queryByRole('button', { name: '说话人 A' })).toBeNull()
-    expect(within(transcript).queryByText('点击指派')).toBeNull()
-    expect(within(transcript).getAllByRole('button', { name: '小林' }).map(button => button.style.getPropertyValue('--speaker-color')))
-      .toEqual(['#536a48', '#536a48'])
+    expect(within(speakers).getByRole('button', { name: '说话人 A · 小林' })).toBeTruthy()
+    expect(within(transcript).getAllByText('小林').map(label => label.style.getPropertyValue('--speaker-color')))
+      .toEqual(['#536a48', '#536a48', '#536a48'])
     expect(within(transcript).getAllByText('小林')).toHaveLength(3)
     expect(within(transcript).getAllByText('不确定')).toHaveLength(1)
     expect(invoke).toHaveBeenCalledWith('map_speaker', { meeting: 17, label: 'speaker_00', participant: 42 })
@@ -343,6 +344,65 @@ describe('Bubo Meeting', () => {
     fireEvent.click(within(reading).getByRole('button', { name: '查看转录来源 00:00:20.000–00:00:22.300' }))
     expect(within(reading).getByText('当前转录稿中找不到对应片段。')).toBeTruthy()
     expect(within(reading).queryByRole('button', { name: '跳到转录' })).toBeNull()
+  })
+
+  it('shows both turns at an ambiguous point and keeps the old opinion separate through correction and undo', async () => {
+    view.participants = [{ ...participant, name: '甲' }, { ...secondParticipant, name: '乙' }]
+    view.audio = { chunks: [{}], total_duration_ms: 15000 }
+    const first = { ...segment, start_ms: 4000, end_ms: 8000, speaker: 42, speaker_name: '甲', text: '周五只是候选。', uncertain: false }
+    const second = { ...first, start_ms: 7000, end_ms: 10000, speaker: 43, speaker_name: '乙', text: '下周才决定。' }
+    const last = { ...first, start_ms: 12000, end_ms: 15000, text: '日期未定。' }
+    view.segments = [first, second, last]
+    view.summary = {
+      overview: [{ text: '排期尚未确定。', citations: [{ start_ms: 7500, end_ms: 7500, verified: true }] }],
+      topics: [], conclusions: [],
+      viewpoints: [{ text: '日期待定。', speaker: '甲', citations: [{ start_ms: 12000, end_ms: 15000, verified: true }] }],
+      actions: [], open_questions: [],
+    }
+    const saved = view.summary
+    const fallback = vi.mocked(invoke).getMockImplementation()!
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'correct_segment') {
+        view = { ...view, segments: [first, second, { ...last, speaker: 43, speaker_name: '乙' }],
+          speaker_undo: last, summary: { ...saved, viewpoints: [{ ...saved.viewpoints[0],
+            citations: [{ ...saved.viewpoints[0].citations[0], verified: false }],
+          }] } }
+        return
+      }
+      if (command === 'undo_segment_correction') {
+        view = { ...view, segments: [first, second, last], speaker_undo: null, summary: saved }
+        return
+      }
+      return fallback(command, args)
+    })
+    render(<App />)
+    const reading = await screen.findByRole('region', { name: '纪要正文' })
+    fireEvent.click(within(reading).getByRole('button', { name: /查看转录来源 .*07\.500/ }))
+    expect(within(reading).getByText(/单凭时间无法确定/)).toBeTruthy()
+    expect(within(reading).getByText('当前转录 · 甲')).toBeTruthy()
+    expect(within(reading).getByText('当前转录 · 乙')).toBeTruthy()
+    const transcript = screen.getByRole('region', { name: '转录稿' })
+    expect(within(transcript).getAllByText(/时间与邻段重叠/)).toHaveLength(2)
+    expect(within(transcript).getAllByRole('button', { name: /只改这一段的发言人/ })).toHaveLength(1)
+    const correct = within(transcript).getByRole('button', { name: '只改这一段的发言人 00:00:12' })
+    fireEvent.click(correct)
+    fireEvent.keyDown(within(transcript).getByLabelText('这一段的发言人'), { key: 'Escape' })
+    expect(document.activeElement).toBe(correct)
+    fireEvent.click(correct)
+    fireEvent.change(within(transcript).getByLabelText('这一段的发言人'), { target: { value: '43' } })
+    fireEvent.click(within(transcript).getByRole('button', { name: '保存这一段' }))
+    expect(invoke).toHaveBeenCalledWith('correct_segment', { meeting: 17, startMs: 12000, endMs: 15000, participant: 43 })
+    const undo = await within(transcript).findByRole('button', { name: '撤销最近一次逐段修正' })
+    expect(within(transcript).getByRole('article', { name: /00:00:12，乙/ })).toBeTruthy()
+    fireEvent.click(within(reading).getByRole('button', { name: /查看未核实的引用 .*12\.000/ }))
+    expect(within(reading).getByText('纪要保存时记录的发言人：甲')).toBeTruthy()
+    expect(within(reading).getByText(/仅显示同一时间的当前转录/)).toBeTruthy()
+    expect(within(reading).getAllByText('当前转录 · 乙')).toHaveLength(2)
+    fireEvent.click(undo)
+    expect(await within(transcript).findByRole('article', { name: /00:00:12，甲/ })).toBeTruthy()
+    expect(invoke).toHaveBeenCalledWith('undo_segment_correction', { meeting: 17 })
+    expect(invoke).not.toHaveBeenCalledWith('generate_summary', expect.anything())
+    expect(invoke).not.toHaveBeenCalledWith('map_speaker', expect.anything())
   })
 
   it('leaves a saved empty summary, retry, and the error visible together', async () => {
@@ -581,7 +641,10 @@ describe('Bubo Meeting', () => {
     await waitFor(() => expect(setting.value).toBe('base'))
     expect(invoke).toHaveBeenCalledWith('set_asr_model', { model: 'base' })
     fireEvent.click(screen.getByRole('button', { name: '返回会议' }))
-    expect(screen.getByText('ASR 模型 · Whisper base')).toBeTruthy()
+    const model = screen.getByText('ASR 模型 · Whisper base')
+    expect(model.closest('details')?.open).toBe(false)
+    fireEvent.click(screen.getByText('处理详情'))
+    expect(model.closest('details')?.open).toBe(true)
     fireEvent.click(screen.getByRole('button', { name: '重新处理' }))
     const progress: Progress = { meeting: 17, stage: 'models', percent: 9, message: '下载 ggml-base.bin · 52% · 第 2/3 次' }
     act(() => events.get('pipeline-progress')?.({ payload: progress }))
@@ -611,8 +674,9 @@ describe('Bubo Meeting', () => {
     const transcript = await screen.findByRole('region', { name: '转录稿' })
     expect(await within(transcript).findByText('确认设计方案。')).toBeTruthy()
     expect(within(transcript).getByText('不确定')).toBeTruthy()
-    fireEvent.click(within(transcript).getByRole('button', { name: '改派 00:00:01 的发言人' }))
-    fireEvent.change(within(transcript).getByLabelText('改派发言人'), { target: { value: '42' } })
+    fireEvent.click(within(transcript).getByRole('button', { name: '只改这一段的发言人 00:00:01' }))
+    fireEvent.change(within(transcript).getByLabelText('这一段的发言人'), { target: { value: '42' } })
+    fireEvent.click(within(transcript).getByRole('button', { name: '保存这一段' }))
     expect(invoke).toHaveBeenCalledWith('correct_segment', { meeting: 17, startMs: 1250, endMs: 3000, participant: 42 })
     const exportMenu = screen.getByLabelText('导出会议') as HTMLSelectElement
     await waitFor(() => expect(exportMenu.disabled).toBe(false))

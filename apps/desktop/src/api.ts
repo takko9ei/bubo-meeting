@@ -31,6 +31,7 @@ export type MeetingView = {
   meeting: Meeting
   participants: Participant[]
   segments: Segment[]
+  speaker_undo?: Pick<Segment, 'start_ms' | 'end_ms'> | null
   notes: { at_ms: number | null; text: string }[]
   summary: Summary | null
   summary_error?: string
@@ -156,6 +157,7 @@ export const api = {
     invoke('rename_participant', { meeting, participant, name }),
   correctSegment: (meeting: number, segment: Segment, participant: number | null) =>
     invoke('correct_segment', { meeting, startMs: segment.start_ms, endMs: segment.end_ms, participant }),
+  undoSegmentCorrection: (meeting: number) => invoke('undo_segment_correction', { meeting }),
   renameSpeaker: (meeting: number, label: string, name: string) => invoke('rename_speaker', { meeting, label, name }),
   assignSpeaker: (meeting: number, label: string, participant: number | null) =>
     invoke('map_speaker', { meeting, label, participant }),
