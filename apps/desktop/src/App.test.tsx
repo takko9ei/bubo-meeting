@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { App } from './App'
-import type { Bootstrap, InputLevel, Meeting, MeetingView, Participant, Progress, Recording, SummaryStage } from './api'
+import type { Bootstrap, InputLevel, Meeting, MeetingView, Participant, Progress, Recording, SummaryItem, SummaryStage } from './api'
 
 const events = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>())
 HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
@@ -24,6 +24,7 @@ const meeting: Meeting = { id: 17, title: '设计周会', created_at_ms: 1796781
 const participant: Participant = { id: 42, name: '小林', shortcut: 1, color: '#536a48', source: 'manual' }
 const secondParticipant: Participant = { id: 43, name: '发言人 2', shortcut: 2, color: '#997246', source: 'manual' }
 const segment = { start_ms: 1250, end_ms: 3000, speaker: null, speaker_name: '未标记', text: '确认设计方案。', uncertain: true }
+const verifiedSource = { start_ms: 1250, end_ms: 3000, verified: true }
 let view: MeetingView
 let initial: Bootstrap
 
@@ -270,7 +271,7 @@ describe('Bubo Meeting', () => {
     await waitFor(() => expect((screen.getByRole('button', { name: '重试纪要' }) as HTMLButtonElement).disabled).toBe(false))
     fireEvent.click(screen.getByRole('button', { name: '重试纪要' }))
     fireEvent.click(screen.getByRole('button', { name: '确认并生成' }))
-    expect(await screen.findByText(/引用未核实/)).toBeTruthy()
+    expect(await screen.findByRole('button', { name: /查看未核实的引用/ })).toBeTruthy()
     expect(screen.getByText('gpt-6-luna')).toBeTruthy()
     expect(screen.getByRole('heading', { name: '设计方案确认' })).toBeTruthy()
     expect(within(screen.getByRole('navigation', { name: '选择会议' })).getByRole('button', { name: /设计方案确认/ })).toBeTruthy()
@@ -279,6 +280,98 @@ describe('Bubo Meeting', () => {
     fireEvent.click(screen.getByLabelText('启用 Codex 纪要'))
     expect(await screen.findByText('纪要功能已关闭')).toBeTruthy()
     expect(invoke).toHaveBeenCalledWith('set_summary_enabled', { enabled: false })
+  })
+
+  it('leads with a readable overview and keeps the complete breakdown intact', async () => {
+    const overview: SummaryItem = {
+      text: '先在图书馆试行新路线，确认标牌和回收点的人流后再安排其他地点。',
+      citations: [verifiedSource],
+    }
+    view.summary = {
+      overview: [overview], topics: [{ ...overview }], conclusions: [{ ...overview }],
+      viewpoints: [{ ...overview, speaker: '小林' }], open_questions: [],
+      actions: [{ item: { ...overview, text: '更新入口指示牌。' }, owner: '小林', due: '周五' }],
+    }
+    view.segments = [segment]
+    render(<App />)
+    const reading = await screen.findByRole('region', { name: '纪要正文' })
+    expect(reading.querySelector('.summary-lead')?.textContent).toContain(overview.text)
+    // The attributed viewpoint must survive even when the wording and citation match.
+    expect(within(reading).getAllByText(overview.text)).toHaveLength(2)
+    expect(within(reading).getByText('小林 ·')).toBeTruthy()
+    expect(within(reading).getByRole('heading', { name: '后续行动' })).toBeTruthy()
+    expect(within(reading).getByText('负责人 小林')).toBeTruthy()
+    expect(within(reading).getByText('截止 周五')).toBeTruthy()
+    expect(within(reading).queryByRole('heading', { name: '待确认' })).toBeNull()
+    const details = screen.getByText('查看完整纪要').closest('details')!
+    expect(details.open).toBe(false)
+    details.open = true
+    expect(within(details).getByRole('heading', { name: '议题' })).toBeTruthy()
+    expect(within(details).getByRole('heading', { name: '结论' })).toBeTruthy()
+    expect(within(details).getAllByText(overview.text)).toHaveLength(4)
+    expect(within(details).getAllByText('00:00:01.250–00:00:03.000')).toHaveLength(5)
+  })
+
+  it('reveals the exact range, focuses a verified transcript turn, and leaves legacy references unlinked', async () => {
+    view.segments = [segment, { ...segment, start_ms: 4000, end_ms: 5000, text: '这个片段不属于第一条引用。' }]
+    view.summary = {
+      overview: [{ text: '已确认设计。', citations: [verifiedSource, { ...verifiedSource, start_ms: -300, verified: false },
+        { start_ms: 20_000, end_ms: 22_300, verified: true }] }],
+      topics: [], conclusions: [], viewpoints: [], actions: [], open_questions: [],
+    }
+    render(<App />)
+    const reading = await screen.findByRole('region', { name: '纪要正文' })
+    const source = within(reading).getByRole('button', { name: '查看转录来源 00:00:01.250–00:00:03.000' })
+    expect(source.textContent).toBe('00:01')
+    expect(source.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(source)
+    expect(source.getAttribute('aria-expanded')).toBe('true')
+    expect(within(reading).getByText('00:00:01.250–00:00:03.000')).toBeTruthy()
+    expect(within(reading).getByText(/确认设计方案/)).toBeTruthy()
+    const transcript = screen.getByRole('region', { name: '转录稿' })
+    const turn = within(transcript).getByText(segment.text).closest('article')!
+    const scroll = vi.fn()
+    turn.scrollIntoView = scroll
+    fireEvent.click(within(reading).getByRole('button', { name: '跳到转录' }))
+    expect(document.activeElement).toBe(turn)
+    expect(scroll).toHaveBeenCalledWith({ block: 'center' })
+
+    fireEvent.click(within(reading).getByRole('button', { name: /查看未核实的引用/ }))
+    expect(within(reading).getByText('−00:00:00.300–00:00:03.000')).toBeTruthy()
+    expect(within(reading).getByText('引用未核实')).toBeTruthy()
+    expect(within(reading).queryByRole('button', { name: '跳到转录' })).toBeNull()
+    fireEvent.click(within(reading).getByRole('button', { name: '查看转录来源 00:00:20.000–00:00:22.300' }))
+    expect(within(reading).getByText('当前转录稿中找不到对应片段。')).toBeTruthy()
+    expect(within(reading).queryByRole('button', { name: '跳到转录' })).toBeNull()
+  })
+
+  it('leaves a saved empty summary, retry, and the error visible together', async () => {
+    view.segments = [segment]
+    view.summary = { overview: [], topics: [], conclusions: [], viewpoints: [], actions: [], open_questions: [] }
+    view.summary_error = 'Codex 额度已用完，请稍后重试'
+    render(<App />)
+    expect(await screen.findByText('上次生成的纪要')).toBeTruthy()
+    expect(screen.getByText('这份纪要没有正文。')).toBeTruthy()
+    expect(screen.getByText(/待生成 · Codex 额度已用完/)).toBeTruthy()
+    expect(screen.getByRole('button', { name: '重试纪要' })).toBeTruthy()
+    expect(screen.queryByText('查看完整纪要')).toBeNull()
+  })
+
+  it('keeps active processing controls before an existing summary until processing ends', async () => {
+    const processing: Progress = { meeting: meeting.id, stage: 'transcribing', percent: 60, message: null }
+    initial.processing = processing
+    view.audio = { chunks: [{}], total_duration_ms: 3000 }
+    view.segments = [segment]
+    view.summary = { overview: [{ text: '已确认设计。', citations: [verifiedSource] }],
+      topics: [], conclusions: [], viewpoints: [], actions: [], open_questions: [] }
+    render(<App />)
+    const reading = await screen.findByRole('region', { name: '纪要正文' })
+    const cancel = screen.getByRole('button', { name: '取消处理' })
+    expect(cancel.compareDocumentPosition(reading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    act(() => events.get('pipeline-progress')?.({ payload: { ...processing, stage: 'completed', percent: 100 } }))
+    const reprocess = await screen.findByRole('button', { name: '重新处理' })
+    expect(reading.compareDocumentPosition(reprocess) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
   it('shows summary stages across meeting navigation and waits for cancellation before allowing retry', async () => {
