@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import {
   api, ASR_MODELS, timestamp, type AsrModel, type AudioError, type Bootstrap, type InputDevice, type Level, type LiveSwitch,
@@ -367,6 +367,15 @@ export function App() {
               try { await api.importAudio(id) } finally { setImporting(null) }
             }, true)
           }}
+          summary={<MeetingSummary view={open} enabled={bootstrap.summary_enabled}
+            pending={pending} blocked={currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected}
+            job={summaryJob?.meeting === selected ? summaryJob : null}
+            onGenerate={() => generateSummary(open.meeting.id)}
+            onCancel={() => summaryJob && void cancelSummary(summaryJob)}
+            onToggle={enabled => run(async () => {
+              await api.setSummaryEnabled(enabled)
+              setBootstrap(current => current && { ...current, summary_enabled: enabled })
+            })} />}
           onDelete={trigger => requestDelete(open.meeting, trigger)} />
         : <section className="empty-meetings">
           <h1>{selected === null ? '会议记录' : '正在打开会议…'}</h1>
@@ -375,18 +384,9 @@ export function App() {
         </section>}
       </div>
     </main>
-    <aside className="notes-pane" aria-label="笔记与发言人">
-      {open && <div className="meeting-aside" hidden={showSettings} key={open.meeting.id}>
+    <aside id="meeting-side-notes" className="notes-pane" aria-label="笔记与发言人" tabIndex={-1} hidden={showSettings}>
+      {open && <div className="meeting-aside" key={open.meeting.id}>
         <Notes view={open} pending={pending} run={run} />
-        <MeetingSummary view={open} enabled={bootstrap.summary_enabled}
-          pending={pending} blocked={currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected}
-          job={summaryJob?.meeting === selected ? summaryJob : null}
-          onGenerate={() => generateSummary(open.meeting.id)}
-          onCancel={() => summaryJob && void cancelSummary(summaryJob)}
-          onToggle={enabled => run(async () => {
-            await api.setSummaryEnabled(enabled)
-            setBootstrap(current => current && { ...current, summary_enabled: enabled })
-          })} />
         <Participants view={open} pending={pending} correctionsDisabled={pending || currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected} run={run} />
       </div>}
     </aside>
@@ -395,7 +395,7 @@ export function App() {
 
 function MeetingPane({
   view, recording, level, progress, importing, devices, run, runAudio, refreshDevices, busy, pending, switches, onMark, onImport, onDelete,
-  asrModel, shortcutsEnabled, renameButton, renaming, onRename, onSaveTitle, onCancelRename,
+  asrModel, shortcutsEnabled, renameButton, renaming, onRename, onSaveTitle, onCancelRename, summary,
 }: {
   view: MeetingView
   recording: Recording | null
@@ -419,6 +419,7 @@ function MeetingPane({
   onRename: () => void
   onSaveTitle: (name: string) => void
   onCancelRename: () => void
+  summary: ReactNode
 }) {
   const [language, setLanguage] = useState('auto')
   const [speakers, setSpeakers] = useState('')
@@ -428,8 +429,7 @@ function MeetingPane({
   const audio = view.audio.chunks.length > 0
   const working = progress !== null && !terminal(progress)
   const protectedMeeting = working || recording !== null || importing
-  return <div className="meeting-content">
-    <header className="meeting-header">
+  const header = <header className="meeting-header">
       <time dateTime={new Date(view.meeting.created_at_ms).toISOString()}>{date.format(view.meeting.created_at_ms)}</time>
       {renaming ?
         <NameEditor label="会议标题" name={view.meeting.title} maxLength={160} pending={pending}
@@ -445,9 +445,11 @@ function MeetingPane({
           <option value="">导出</option><option value="markdown">Markdown</option><option value="txt">TXT</option><option value="json">JSON</option>
         </select>
         <button type="button" className="quiet" disabled={pending || protectedMeeting} onClick={event => onDelete(event.currentTarget)}>删除会议</button>
+        <a href="#meeting-side-notes" className="meeting-notes-link">笔记与发言人</a>
       </div>
-    </header>
-    {recording || (!audio && !importing) ? <RecordingPanel recording={recording} level={level} devices={devices}
+  </header>
+
+  const audioControls = recording || (!audio && !importing) ? <RecordingPanel recording={recording} level={level} devices={devices}
       participants={view.participants} switches={recording ? switches : []} blocked={busy && !recording} pending={pending}
       shortcutsEnabled={shortcutsEnabled}
       onRecord={async device => { await runAudio(() => api.record(meeting, device)) }}
@@ -488,7 +490,12 @@ function MeetingPane({
               <label className="checkbox"><input type="checkbox" checked={fresh} onChange={event => setFresh(event.target.checked)} />从头处理</label>}
           </form>
         </>}
-    </section>}
+    </section>
+  return <div className="meeting-content">
+    {header}
+    {view.summary && !protectedMeeting
+      ? [<Fragment key="summary">{summary}</Fragment>, <Fragment key="audio">{audioControls}</Fragment>]
+      : [<Fragment key="audio">{audioControls}</Fragment>, <Fragment key="summary">{summary}</Fragment>]}
     <Transcript view={view} disabled={pending || protectedMeeting} run={run} />
   </div>
 }

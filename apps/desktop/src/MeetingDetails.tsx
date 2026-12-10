@@ -113,6 +113,8 @@ function resolvedSpeaker(view: MeetingView, speaker: Segment['speaker']) {
   return typeof speaker === 'string' ? view.speaker_mappings[speaker] ?? speaker : speaker
 }
 
+export const transcriptTurnId = (meeting: number, index: number) => `transcript-${meeting}-turn-${index}`
+
 export function Transcript({ view, disabled, run }: { view: MeetingView; disabled: boolean; run: Run }) {
   const [editing, setEditing] = useState<number | null>(null)
   const people = new Map(view.participants.map(person => [person.id, person]))
@@ -127,7 +129,9 @@ export function Transcript({ view, disabled, run }: { view: MeetingView; disable
       const person = typeof speaker === 'number' ? people.get(speaker) : undefined
       const cluster = typeof segment.speaker === 'string' ? clusters.get(segment.speaker) : undefined
       const toggleCorrection = () => setEditing(editing === index ? null : index)
-      return <article className="turn" key={`${segment.start_ms}-${segment.end_ms}-${index}`}>
+      return <article id={transcriptTurnId(view.meeting.id, index)} className="turn" tabIndex={-1}
+        aria-label={`转录片段 ${timestamp(segment.start_ms)}，${segment.speaker_name}`}
+        key={`${segment.start_ms}-${segment.end_ms}-${index}`}>
         <div className="turn-heading">
           <time>{timestamp(segment.start_ms)}</time>
           {cluster ?

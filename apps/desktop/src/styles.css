@@ -98,6 +98,7 @@ time, .timer { font-variant-numeric: tabular-nums; }
 }
 .meeting-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 18px; }
 .meeting-actions select { font-size: .88rem; }
+.meeting-notes-link { display: none; }
 .delete-dialog h2 { margin-bottom: 12px; }
 .delete-dialog p { margin: 6px 0; overflow-wrap: anywhere; }
 .delete-dialog .summary-dialog-actions { margin-top: 16px; }
@@ -260,10 +261,83 @@ kbd { display: inline-grid; place-items: center; min-width: 18px; min-height: 18
 .welcome p:not(.wordmark) { line-height: 1.8; margin-top: 11px; color: var(--muted); }
 .welcome button { margin-top: 20px; }
 
-.summary-content ul { padding-inline-start: 1.25rem; }
-.summary-name { margin: 10px 0; overflow-wrap: anywhere; }
-.summary-content li { margin-block: .65rem; overflow-wrap: anywhere; }
-.summary-citations { display: flex; flex-wrap: wrap; gap: .35rem .6rem; font-size: .82rem; }
+.summary { margin-top: 32px; }
+.summary-header {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px;
+}
+.summary-header h2, .transcript h2 {
+  font-family: Georgia, "Songti SC", "Noto Serif CJK SC", serif;
+  font-size: 1.55rem;
+  font-weight: 600;
+}
+.summary-tools, .summary-action-meta, .summary-source-meta {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px;
+}
+.summary-tools { color: var(--muted); font-size: .88rem; }
+.summary-tools .checkbox { display: flex; align-items: center; gap: 4px; }
+.summary-tools input { accent-color: var(--green); }
+.summary-header + p { margin-top: 8px; }
+.summary-content { margin-top: 19px; }
+.summary-name { margin-bottom: 10px; overflow-wrap: anywhere; }
+.summary-reading { border-top: 1px solid var(--line); padding-top: 15px; }
+.summary-lead {
+  font-family: Georgia, "Songti SC", "Noto Serif CJK SC", serif;
+  color: var(--ink);
+  font-size: 1.23rem;
+  line-height: 1.85;
+}
+.summary-lead .summary-line + .summary-line { margin-top: .6rem; }
+.summary-line { overflow-wrap: anywhere; }
+.summary-section { margin-top: 18px; }
+.summary-section h3 { color: var(--green); font-size: .98rem; font-weight: 650; }
+.summary-section ul { margin: 4px 0 0; padding-inline-start: 1.25rem; }
+.summary-section li { margin-block: .3rem; line-height: 1.75; }
+.summary-section li::marker { color: #77766b; font-size: .75em; }
+.summary-action-meta, .summary-source-meta, .summary-exact-sources { color: var(--muted); font-size: .85rem; }
+.summary-source {
+  display: inline-block;
+  margin-inline-start: .42em;
+  padding: 0 5px;
+  min-width: 24px;
+  min-height: 24px;
+  vertical-align: baseline;
+  border-color: transparent;
+  border-radius: 4px;
+  background: transparent;
+  font: 600 .82rem/1.3 -apple-system, BlinkMacSystemFont, sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: var(--green);
+  text-decoration: underline;
+  text-decoration-color: #a2a68d;
+  text-underline-offset: 3px;
+}
+.summary-source.uncertain { color: #805522; text-decoration-color: #b78f59; }
+.summary-source[aria-expanded="true"] { background: #efede2; }
+.summary-no-source { margin-inline-start: .5em; font: .85rem/1.5 -apple-system, BlinkMacSystemFont, sans-serif; }
+.summary-source-detail {
+  border-inline-start: 2px solid #aaa98f;
+  margin: 7px 0 10px;
+  padding: 2px 10px;
+  font: .92rem/1.7 -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+}
+.summary-source-detail blockquote { margin: 4px 0; }
+.summary-source-detail p { margin: 4px 0; }
+.summary-jump { color: var(--green); min-height: 24px; padding: 0 3px; text-decoration: underline; }
+.summary-breakdown {
+  margin-top: 24px;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+}
+.summary-breakdown > summary { cursor: pointer; width: fit-content; min-height: 24px; }
+.summary-breakdown .summary-line { color: var(--ink); }
+.summary-exact-sources { display: flex; flex-wrap: wrap; gap: 0 12px; }
+.turn:focus {
+  outline: 2px solid #637a4b;
+  outline-offset: 5px;
+  border-radius: 3px;
+  background: #f1f0e5;
+}
 .summary-dialog {
   color: inherit;
   background: #fffdf7;
@@ -274,3 +348,40 @@ kbd { display: inline-grid; place-items: center; min-width: 18px; min-height: 18
 }
 .summary-dialog::backdrop { background: rgb(27 33 24 / .45); }
 .summary-dialog-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: .5rem; }
+
+
+@media (max-width: 1000px) {
+  .workspace {
+    grid-template-columns: clamp(118px, 22vw, 190px) minmax(0, 1fr);
+    align-content: start;
+    min-height: 100vh;
+    height: auto;
+  }
+  .sidebar {
+    grid-row: 1 / span 2;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    padding: 22px 9px;
+  }
+  .sidebar .wordmark { margin: 0 6px 22px; font-size: 1.12rem; overflow-wrap: anywhere; }
+  .sidebar-heading { padding-inline: 4px; }
+  .sidebar-heading h2, .new-button { white-space: nowrap; }
+  .new-button { padding-inline: 3px; }
+  .main-pane, .notes-pane { overflow-y: visible; }
+  .notes-pane {
+    grid-column: 2;
+    border-left: 0;
+    border-top: 1px solid var(--line);
+    padding: 24px clamp(23px, 5vw, 72px);
+  }
+  .meeting-content { padding-top: 27px; padding-bottom: 40px; }
+  .meeting-notes-link { display: inline-flex; align-items: center; min-height: 24px; padding: 0 4px; color: var(--green); }
+}
+
+@media (max-width: 480px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { position: static; grid-row: auto; height: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+  .sidebar nav { display: flex; flex-wrap: wrap; }
+  .notes-pane { grid-column: 1; }
+}
