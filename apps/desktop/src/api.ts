@@ -43,7 +43,12 @@ export type QuestionRequest = {
 export type MeetingQuestion = {
   id: number
   question: string
-  answer: { status: 'answered' | 'insufficient'; sources: Segment[] }
+  answer: {
+    status: 'answered' | 'insufficient'
+    sources: Segment[]
+    conflicting?: boolean
+    points?: { text: string; source_index: number }[]
+  }
 }
 export type MeetingView = {
   meeting: Meeting

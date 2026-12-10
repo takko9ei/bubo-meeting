@@ -60,8 +60,15 @@ if (questions) {
     { start_ms: 12000, end_ms: 15000, speaker: 1, speaker_name: '小林', uncertain: false, text: '今天没有决定日期。' },
   ]
   fixture.questions = [{
-    id: 1, question: '最终日期到底是哪天？',
-    answer: { status: 'insufficient', sources: fixture.segments },
+    id: 1, question: '会上关于周五是怎么讲的？',
+    answer: {
+      status: 'answered', sources: fixture.segments,
+      points: [
+        { text: '周五是候选方案。', source_index: 0 },
+        { text: '今天尚未敲定日期。', source_index: 2 },
+        { text: '要到下周才作决定。', source_index: 1 },
+      ],
+    },
   }]
 }
 const initial = {
@@ -103,9 +110,10 @@ try {
     await page.goto(url.href)
     if (questions) {
       const panel = page.getByRole('region', { name: '问这场会议' })
-      await panel.getByText('所选转录里没有足够依据回答这个问题。').waitFor()
+      const answer = panel.getByRole('list', { name: '整理结果' })
+      await answer.getByText('周五是候选方案。').waitFor()
       await page.evaluate(() => document.fonts.ready)
-      assert.equal(await panel.getByText('发言人归属不确定').count(), 2)
+      assert.equal(await answer.getByText('发言人归属不确定').count(), 2)
       const input = panel.getByRole('textbox', { name: '问题' })
       const send = panel.getByRole('button', { name: '发送问题' })
       await input.fill('下次什么时候决定？')
@@ -122,7 +130,7 @@ try {
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth &&
         [...document.querySelectorAll('.workspace, .meeting-content, .meeting-questions')]
           .every(element => element.scrollWidth <= element.clientWidth)))
-      const jump = panel.getByRole('button', { name: '跳到转录 00:00:07' })
+      const jump = answer.getByRole('button', { name: '跳到转录 00:00:07' })
       await panel.getByText('问这场会议', { exact: true }).evaluate(element => element.scrollIntoView({ block: 'start' }))
       await page.screenshot({ path: join(destination, `Bubo-questions-${width}.png`) })
       await jump.press('Enter')

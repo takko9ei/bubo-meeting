@@ -483,6 +483,32 @@ describe('Bubo Meeting', () => {
     expect(invoke).not.toHaveBeenCalledWith('generate_summary', expect.anything())
   })
 
+  it('shows an organized answer above the complete quotes and links each point to its source', async () => {
+    const first = { ...segment, start_ms: 4000, end_ms: 8000, speaker: 42, speaker_name: '小林', text: '周五只是候选。', uncertain: false }
+    const second = { ...segment, start_ms: 7000, end_ms: 10000, speaker: 43, speaker_name: '小周', text: '下周才决定。', uncertain: false }
+    view.segments = [first, second]
+    view.questions = [{
+      id: 1, question: '会上关于周五是怎么讲的？',
+      answer: { status: 'answered', sources: [first, second],
+        points: [{ text: '周五是候选方案。', source_index: 0 }, { text: '要到下周才作决定。', source_index: 1 }] },
+    }]
+    render(<App />)
+    const panel = await screen.findByRole('region', { name: '问这场会议' })
+    const answer = within(panel).getByRole('list', { name: '整理结果' })
+    expect(within(answer).getByText('周五是候选方案。')).toBeTruthy()
+    expect(within(answer).getAllByText('发言人归属不确定')).toHaveLength(2)
+    const transcript = screen.getByRole('region', { name: '转录稿' })
+    const cite = within(transcript).getByText(second.text).closest('article')!
+    cite.scrollIntoView = vi.fn()
+    fireEvent.click(within(answer).getByRole('button', { name: '跳到转录 00:00:07' }))
+    expect(document.activeElement).toBe(cite)
+    const disclosure = within(panel).getByText('查看完整引用', { exact: true })
+    expect(disclosure.closest('details')?.open).toBe(false)
+    fireEvent.click(disclosure)
+    expect(disclosure.closest('details')?.open).toBe(true)
+    expect(within(panel).getByText(second.text, { selector: 'blockquote' })).toBeTruthy()
+  })
+
   it('keeps a pending answer in its original meeting and distinguishes changed and stale sources after reopening', async () => {
     view.segments = [{ ...segment, speaker: 42, speaker_name: '小林', uncertain: false }, {
       ...segment, start_ms: 6000, end_ms: 7000, speaker: 42, speaker_name: '小林', text: '需要查阅初稿。', uncertain: false,

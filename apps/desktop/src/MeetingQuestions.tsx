@@ -1,5 +1,5 @@
 import { useRef, useState, type FormEvent } from 'react'
-import { timestamp, type MeetingQuestion, type MeetingView, type QuestionRequest, type SelectedPassage } from './api'
+import { timestamp, type MeetingQuestion, type MeetingView, type QuestionRequest, type Segment, type SelectedPassage } from './api'
 import { focusTranscriptTurn, resolveQuestionSource, samePassage } from './transcriptSources'
 
 const MAX_PASSAGES = 12
@@ -10,26 +10,50 @@ function newRequestId() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
+function Citation({ source, view }: { source: Segment; view: MeetingView }) {
+  const current = resolveQuestionSource(view.segments, source)
+  return <div className="question-source-meta">
+    {current.status === 'stale' ? <span className="muted">转录已更新 · 历史引用</span> :
+      <button className="quiet summary-jump" type="button" onClick={() => focusTranscriptTurn(view.meeting.id, current.index)}
+        aria-label={`跳到转录 ${timestamp(source.start_ms)}`}>跳到转录 · {timestamp(source.start_ms)}</button>}
+    {current.status === 'verified' && <span className="muted">{current.speaker}</span>}
+    {current.status === 'ambiguous' && <span className="muted">发言人归属不确定</span>}
+    {current.status === 'changed' && <span className="muted">发言人归属已更新</span>}
+  </div>
+}
+
 function SavedAnswer({ entry, view }: { entry: MeetingQuestion; view: MeetingView }) {
+  const { status, sources, conflicting } = entry.answer
+  const points = status === 'answered' ? (entry.answer.points ?? []).flatMap(point => {
+    const source = sources[point.source_index]
+    return source ? [{ text: point.text, source }] : []
+  }) : []
+  const fallback = conflicting ? '所选转录对日期有不同说法，无法确认最终日期。' :
+    status === 'insufficient' ? '所选转录里没有足够依据回答这个问题。' : '相关转录原文'
+  const quotes = sources.length > 0 && <ol className="question-evidence">
+    {sources.map((source, index) => <li key={index}>
+      <blockquote>{source.text}</blockquote>
+      <Citation source={source} view={view} />
+    </li>)}
+  </ol>
+
   return <li className="question-entry">
     <h3>{entry.question}</h3>
-    <p>{entry.answer.status === 'insufficient' ? '所选转录里没有足够依据回答这个问题。' : '相关转录原文'}</p>
-    <ol className="question-evidence">
-      {entry.answer.sources.map((source, index) => {
-        const current = resolveQuestionSource(view.segments, source)
-        return <li key={index}>
-          <blockquote>{source.text}</blockquote>
-          <div className="question-source-meta">
-            {current.status === 'stale' ? <span className="muted">转录已更新 · 历史引用</span> :
-              <button className="quiet summary-jump" type="button" onClick={() => focusTranscriptTurn(view.meeting.id, current.index)}
-                aria-label={`跳到转录 ${timestamp(source.start_ms)}`}>跳到转录 · {timestamp(source.start_ms)}</button>}
-            {current.status === 'verified' && <span className="muted">{current.speaker}</span>}
-            {current.status === 'ambiguous' && <span className="muted">发言人归属不确定</span>}
-            {current.status === 'changed' && <span className="muted">发言人归属已更新</span>}
-          </div>
-        </li>
-      })}
-    </ol>
+    {points.length > 0 ? <>
+      <ul className="question-points" aria-label="整理结果">
+        {points.map(({ text, source }, index) => <li key={index}>
+          <p>{text}</p>
+          <Citation source={source} view={view} />
+        </li>)}
+      </ul>
+      <details className="question-full-quotes">
+        <summary>查看完整引用</summary>
+        {quotes}
+      </details>
+    </> : <>
+      <p>{fallback}</p>
+      {quotes}
+    </>}
   </li>
 }
 
