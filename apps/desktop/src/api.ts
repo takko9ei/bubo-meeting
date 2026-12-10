@@ -33,12 +33,25 @@ export type SpeechStatus = {
   diarization: SpeechStageState | 'protected'
   has_saved_transcript: boolean
 }
+export type SelectedPassage = Pick<Segment, 'start_ms' | 'end_ms' | 'text'> & { index: number }
+export type QuestionRequest = {
+  request_id: string
+  question: string
+  passages: SelectedPassage[]
+  consent: boolean
+}
+export type MeetingQuestion = {
+  id: number
+  question: string
+  answer: { status: 'answered' | 'insufficient'; sources: Segment[] }
+}
 export type MeetingView = {
   meeting: Meeting
   participants: Participant[]
   segments: Segment[]
   speaker_undo?: Pick<Segment, 'start_ms' | 'end_ms'> | null
   speech_status?: SpeechStatus | null
+  questions?: MeetingQuestion[]
   notes: { at_ms: number | null; text: string }[]
   summary: Summary | null
   summary_error?: string
@@ -130,6 +143,7 @@ export const api = {
   setAsrModel: (model: AsrModel) => invoke('set_asr_model', { model }),
   generateSummary: (meeting: number, onProgress: (stage: SummaryStage) => void) =>
     invoke('generate_summary', { meeting, consent: true, progress: new Channel(onProgress) }),
+  askMeetingQuestion: (meeting: number, request: QuestionRequest) => invoke<void>('ask_meeting_question', { meeting, request }),
   cancelSummary: (meeting: number) => invoke('cancel_summary', { meeting }),
   acceptPrivacy: () => invoke('accept_privacy'),
   listMeetings: () => invoke<Meeting[]>('list_meetings'),

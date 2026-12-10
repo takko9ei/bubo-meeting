@@ -17,6 +17,14 @@ static SUMMARY_ARGS: LazyLock<Vec<String>> = LazyLock::new(|| {
         .expect("valid bundled Codex summary arguments")
 });
 
+// The local catalog constrains the CLI tool registry while retaining the same model slug.
+const QUESTION_MODEL: &str = include_str!("qa-model.json");
+const QUESTION_MODEL_ID: &str = "gpt-6.2-sol";
+static QUESTION_CONFIG: LazyLock<Vec<String>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("qa-config.json"))
+        .expect("valid bundled Codex question config")
+});
+
 pub(super) fn default_model() -> &'static str {
     SUMMARY_ARGS
         .windows(2)
@@ -65,23 +73,62 @@ impl Codex {
         timeout: Duration,
         control: &RunControl<'_>,
     ) -> Result<Reply, SummaryFailure> {
+        self.invoke_local_json(connection, prompt, timeout, control, false)
+    }
+
+    pub(crate) fn invoke_question(
+        &self,
+        environment: &Environment,
+        prompt: Prompt<'_>,
+        control: &RunControl<'_>,
+    ) -> Result<Reply, SummaryFailure> {
+        let connection = Connection {
+            environment,
+            model: QUESTION_MODEL_ID,
+        };
+        self.invoke_local_json(&connection, prompt, self.timeout, control, true)
+    }
+
+    fn invoke_local_json(
+        &self,
+        connection: &Connection<'_>,
+        prompt: Prompt<'_>,
+        timeout: Duration,
+        control: &RunControl<'_>,
+        question: bool,
+    ) -> Result<Reply, SummaryFailure> {
         let directory = tempfile::tempdir()?;
         let path = directory.path();
         if has_external_instructions(path)? {
             return Err(SummaryFailure::new(
                 SummaryError::Execution,
-                "检测到 Codex 用户或工作目录说明文件。为避免将其中的内容发往云端，纪要请求未发送。",
+                "检测到 Codex 用户或工作目录说明文件。为避免将其中的内容发往云端，请求未发送。",
             ));
         }
 
         let mut command = connection.environment.command(path);
         let mut args = SUMMARY_ARGS.iter();
         while let Some(arg) = args.next() {
+            if question && arg == "-" {
+                break;
+            }
             command.arg(arg);
             if arg == "-m" {
                 args.next();
                 command.arg(connection.model);
             }
+        }
+        if question {
+            let catalog = path.join("question-model.json");
+            fs::write(&catalog, QUESTION_MODEL)?;
+            let catalog = serde_json::to_string(&catalog).map_err(|_| SummaryError::Execution)?;
+            command.args(["-c", &format!("model_catalog_json={catalog}")]);
+            for config in QUESTION_CONFIG.iter() {
+                command.args(["-c", config]);
+            }
+        }
+        if question {
+            command.arg("-");
         }
         let input = path.join("input.txt");
         fs::write(&input, prompt.text)?;
@@ -104,7 +151,7 @@ impl Codex {
         {
             return Err(response.failure(
                 SummaryError::Execution,
-                "CLI 报告使用了不同模型，纪要未保存。",
+                "CLI 报告使用了不同模型，结果未保存。",
             ));
         }
         Ok(Reply {

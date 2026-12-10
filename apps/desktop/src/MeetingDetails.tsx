@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react'
 import { api, timestamp, type AutomaticSpeaker, type MeetingView, type Participant, type Segment } from './api'
 import { NameEditor } from './MeetingControls'
+import { transcriptTurnId } from './transcriptSources'
 
 type Run = (task: () => Promise<unknown>, refresh?: boolean) => Promise<boolean>
 
@@ -114,8 +115,6 @@ function ClusterChip({ cluster, person, view, disabled, run }: {
 function resolvedSpeaker(view: MeetingView, speaker: Segment['speaker']) {
   return typeof speaker === 'string' ? view.speaker_mappings[speaker] ?? speaker : speaker
 }
-
-export const transcriptTurnId = (meeting: number, index: number) => `transcript-${meeting}-turn-${index}`
 
 export function Transcript({ view, disabled, run }: { view: MeetingView; disabled: boolean; run: Run }) {
   const [editing, setEditing] = useState<number | null>(null)

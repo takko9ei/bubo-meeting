@@ -11,6 +11,7 @@ use crate::align::assign_speakers;
 #[cfg(feature = "speech")]
 use crate::audio::AudioManifest;
 use crate::model::*;
+use crate::question::{MeetingQuestion, PreparedQuestion, QuestionAnswer, QuestionError};
 
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_initial.sql"),
@@ -19,6 +20,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/004_summary_details_and_glossary.sql"),
     include_str!("../migrations/005_meeting_titles_and_speaker_source.sql"),
     include_str!("../migrations/006_speech_processing.sql"),
+    include_str!("../migrations/007_meeting_questions.sql"),
 ];
 const DELETED_PREFIX: &str = ".deleted-meeting-";
 const DEFAULT_TITLE_PATTERN: &str =
@@ -42,6 +44,8 @@ pub enum StoreError {
     MeetingNotFound(MeetingId),
     #[error("{0}")]
     Invalid(&'static str),
+    #[error(transparent)]
+    Question(#[from] QuestionError),
     #[error("找不到参会者 {0}")]
     ParticipantNotFound(ParticipantId),
 }
@@ -860,6 +864,51 @@ impl Store {
             for (position, note) in notes.iter().enumerate() {
                 insert.execute(params![id, position, note.at_ms, note.text])?;
             }
+            Ok(())
+        })
+    }
+
+    pub fn meeting_questions(&self, id: MeetingId) -> Result<Vec<MeetingQuestion>> {
+        let rows = select(
+            &self.connection,
+            "SELECT id, question, answer_json FROM meeting_questions WHERE meeting_id=?1 ORDER BY id",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
+        )?;
+        rows.into_iter()
+            .map(|(id, question, body)| {
+                Ok(MeetingQuestion {
+                    id,
+                    question,
+                    answer: serde_json::from_str(&body)?,
+                })
+            })
+            .collect()
+    }
+
+    pub fn question_saved(&self, meeting: MeetingId, request_id: &str) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meeting_questions WHERE meeting_id=?1 AND request_id=?2)",
+            params![meeting, request_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn save_meeting_question(
+        &mut self,
+        id: MeetingId,
+        question: &PreparedQuestion,
+        answer: &QuestionAnswer,
+    ) -> Result<()> {
+        // Desktop owns the database through one Store mutex and the app data lock.
+        let current = self.meeting_data(id)?;
+        question.verify_selection(&crate::export::transcript(&current))?;
+        self.update_data(id, |tx| {
+            tx.execute(
+                "INSERT INTO meeting_questions(meeting_id, request_id, question, answer_json) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(meeting_id, request_id) DO NOTHING",
+                params![id, question.request_id, question.question, serde_json::to_string(answer)?],
+            )?;
             Ok(())
         })
     }
