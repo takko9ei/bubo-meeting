@@ -32,7 +32,6 @@ export function App() {
   const [progress, setProgress] = useState<Progress | null>(null)
   const [importing, setImporting] = useState<number | null>(null)
   const [summaryJob, setSummaryJob] = useState<SummaryJob | null>(null)
-  const [adjustedMeeting, setAdjustedMeeting] = useState<number | null>(null)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const [microphoneError, setMicrophoneError] = useState('')
@@ -149,11 +148,9 @@ export function App() {
 
   function generateSummary(meeting: number) {
     return run(async () => {
-      setAdjustedMeeting(null)
       setSummaryJob({ meeting, started: performance.now(), stage: null, cancelling: false })
       try {
         await api.generateSummary(meeting, stage => {
-          if (stage === 'connection_adjusted') setAdjustedMeeting(meeting)
           setSummaryJob(job => job?.meeting === meeting ? { ...job, stage } : job)
         })
         setMeetings(await api.listMeetings())
@@ -384,7 +381,6 @@ export function App() {
         <MeetingSummary view={open} enabled={bootstrap.summary_enabled}
           pending={pending} blocked={currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected}
           job={summaryJob?.meeting === selected ? summaryJob : null}
-          connectionAdjusted={adjustedMeeting === selected}
           onGenerate={() => generateSummary(open.meeting.id)}
           onCancel={() => summaryJob && void cancelSummary(summaryJob)}
           onToggle={enabled => run(async () => {

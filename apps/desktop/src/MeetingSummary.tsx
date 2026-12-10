@@ -39,12 +39,11 @@ function SummarySection({ title, items }: { title: string; items: SummaryItem[] 
   </>
 }
 
-export function MeetingSummary({ view, enabled, pending, blocked, job, connectionAdjusted, onGenerate, onCancel, onToggle }: {
+export function MeetingSummary({ view, enabled, pending, blocked, job, onGenerate, onCancel, onToggle }: {
   view: MeetingView
   enabled: boolean
   pending: boolean
   job: { started: number; stage: SummaryStage | null; cancelling: boolean } | null
-  connectionAdjusted: boolean
   onGenerate: () => Promise<boolean>
   onCancel: () => void
   blocked: boolean
@@ -70,7 +69,6 @@ export function MeetingSummary({ view, enabled, pending, blocked, job, connectio
       </span>
       {job && <Elapsed started={job.started} />}
     </p>
-    {enabled && !job && connectionAdjusted && <p role="status">{summaryStageLabel('connection_adjusted')}</p>}
     {enabled && !job && error && detail && <DiagnosticDetails label="查看错误详情" text={detail} />}
     {enabled && <button type="button" disabled={pending || blocked || job !== null || !view.segments.length}
       onClick={() => dialog.current?.showModal()}>
@@ -79,7 +77,7 @@ export function MeetingSummary({ view, enabled, pending, blocked, job, connectio
     {job && <button type="button" disabled={job.stage === null || job.cancelling} onClick={onCancel}>取消生成</button>}
     <dialog ref={dialog} className="summary-dialog" aria-labelledby="summary-consent-title">
       <h3 id="summary-consent-title">确认生成纪要</h3>
-      <p>转录文本（含发言人和时间戳）及已保存的手动笔记将通过 Codex 发送至云端推理。连接异常时，自检可能重发转录文本及笔记。音频不出本机。</p>
+      <p>转录文本（含发言人和时间戳）及已保存的手动笔记将通过 Codex 发送至云端推理。如仅使用订阅额度，请先确认额度可用、没有可用的付费 credits，且自动充值已关闭。音频不出本机。</p>
       <div className="summary-dialog-actions">
         <button type="button" className="quiet" onClick={() => dialog.current?.close()}>取消</button>
         <button type="button" className="primary" disabled={!enabled || pending || blocked}

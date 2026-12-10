@@ -38,18 +38,17 @@ check_timeout() {
 }
 
 source_dir=$(cd -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd)
-if [[ -r "$source_dir/summary.schema.json" ]]; then
+if [[ -r "$source_dir/summary-args.json" ]]; then
   templates="$source_dir"
   command_templates="$source_dir"
 else
   templates="$source_dir/../../crates/bubo-core/src"
   command_templates="$templates/codex"
 fi
-schema="$templates/summary.schema.json"
 prompt="$templates/summary-prompt.txt"
 args_template="$command_templates/summary-args.json"
 login_probe="$command_templates/login-env.sh"
-[[ -r "$schema" && -r "$prompt" && -r "$args_template" && -r "$login_probe" ]] \
+[[ -r "$prompt" && -r "$args_template" && -r "$login_probe" ]] \
   || fail '找不到纪要模板。请从完整仓库或 Bubo Meeting 应用包内运行此脚本。'
 
 work_dir=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/bubo-codex.XXXXXXXX") \
@@ -99,7 +98,7 @@ for bin in "${captured_bins[@]}"; do
 done
 [[ -n "$execution_path" ]] || fail '没有可用的绝对 PATH 条目。请检查终端 PATH。'
 export PATH="$execution_path"
-unset OPENAI_API_KEY CODEX_API_KEY OPENAI_BASE_URL
+unset OPENAI_API_KEY CODEX_API_KEY OPENAI_BASE_URL CHATGPT_BASE_URL
 
 proxy_injected=否
 for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
@@ -140,13 +139,7 @@ function run(args) {
       proxy_env, summary_profile: args[4] || null }, null, 2);
   }
   if (args[0] === 'args') {
-    const template = readJSON(args[1]);
-    const result = [];
-    for (const arg of template) {
-      if (typeof arg === 'string') result.push(arg);
-      else if (arg.profiles.includes(args[2])) result.push(...arg.args);
-    }
-    return result.join('\n');
+    return readJSON(args[1]).join('\n');
   }
   const summary = readJSON(args[1]);
   const arrays = ['议题', '观点', '结论', '待办', '未决问题'];
@@ -180,8 +173,6 @@ if ! /usr/bin/grep -iqE '^Logged in using ChatGPT[[:space:]]*$' status.txt; then
   fail '已写入桥接配置，登录检查未通过。请运行 codex login，使用 ChatGPT 登录后再次运行脚本。'
 fi
 
-printf '已找到 Codex（%s）。正在发送公开英文样本，验证 Codex 纪要…\n' "$version"
-/bin/cp -- "$schema" schema.json
 /bin/cat "$prompt" > input.txt
 /bin/cat >> input.txt <<'SAMPLE'
 
@@ -189,34 +180,49 @@ printf '已找到 Codex（%s）。正在发送公开英文样本，验证 Codex 
 {"来源":"转录","开始毫秒":0,"结束毫秒":8000,"发言人":"Alex","内容":"We agreed to publish the documentation on Friday. Alex will check the examples before publication."}
 SAMPLE
 
-for profile in respect_user_config respect_user_rules minimal; do
-  case "$profile" in
-    respect_user_config) label='默认参数（允许用户配置）' ;;
-    respect_user_rules) label='去掉 --ignore-rules' ;;
-    minimal) label='最小参数' ;;
-  esac
-  printf '测试参数组 %s（每组最多 300 秒）…\n' "$label"
-  args_text=$(/usr/bin/osascript -l JavaScript setup.js args "$args_template" "$profile" 2>/dev/null) \
-    || fail '无法读取候选参数。'
-  args=()
-  while IFS= read -r arg; do args+=("$arg"); done <<< "$args_text"
-  /bin/rm -f -- answer.json
-  if run_bounded 300 "$codex_path" "${args[@]}" < input.txt > stdout.txt 2> stderr.txt; then
-    if [[ -s answer.json && $(/usr/bin/wc -c < answer.json) -le 12288 ]] &&
-      /usr/bin/osascript -l JavaScript setup.js validate "$work_dir/answer.json" >/dev/null 2>&1; then
-      save_bridge "$profile"
-      printf '参数组 %s 验证通过，已保存桥接配置。请回到 Bubo Meeting 的设置页重新检查。\n' "$label"
-      exit 0
-    fi
-    printf '参数组 %s 失败，纪要未通过格式和引用检查。\n' "$label"
-  else
-    smoke_exit=$?
-    if [[ "$smoke_exit" = 124 ]]; then
-      printf '参数组 %s 超时（TIMEOUT，300 秒）。\n' "$label"
-    else
-      printf '参数组 %s 失败，Codex 退出码 %s。\n' "$label" "$smoke_exit"
-    fi
-  fi
+# Match the application's environment allowlist for the model invocation.
+exec_env=(NO_COLOR=1)
+for name in PATH HOME USER LOGNAME TMPDIR SHELL XPC_SERVICE_NAME __CF_USER_TEXT_ENCODING \
+  CODEX_HOME LANG LC_ALL SSL_CERT_FILE SSL_CERT_DIR NODE_EXTRA_CA_CERTS CURL_CA_BUNDLE \
+  REQUESTS_CA_BUNDLE HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
+  if [[ ${!name+x} ]]; then exec_env+=("$name=${!name}"); fi
 done
-save_bridge ''
-fail '所有参数组均未通过。已保存 PATH 和代理环境，可在应用内重试并查看错误详情。'
+
+codex_home=${CODEX_HOME:-"$HOME/.codex"}
+[[ "$codex_home" = /* ]] || fail 'CODEX_HOME 须使用绝对路径。'
+check_instructions() {
+  local directory="$1" name
+  for name in AGENTS.md AGENTS.override.md; do
+    if [[ -e "$directory/$name" || -L "$directory/$name" ]]; then
+      fail '检测到 Codex 用户或工作目录说明文件，未发送纪要样本。'
+    fi
+  done
+}
+check_instructions "$codex_home"
+directory=$(pwd -P)
+while [[ "$directory" != / ]]; do
+  check_instructions "$directory"
+  directory=$(/usr/bin/dirname "$directory")
+done
+check_instructions /
+
+args_text=$(/usr/bin/osascript -l JavaScript setup.js args "$args_template" 2>/dev/null) \
+  || fail '无法读取调用参数。'
+args=()
+while IFS= read -r arg; do args+=("$arg"); done <<< "$args_text"
+printf '已找到 Codex（%s）。正在用合成样本验证 Codex 纪要…\n' "$version"
+if run_bounded 300 /usr/bin/env -i "${exec_env[@]}" "$codex_path" "${args[@]}" < input.txt > stdout.txt 2> stderr.txt; then
+  if [[ -s answer.json && $(/usr/bin/wc -c < answer.json) -le 12288 ]] &&
+    /usr/bin/osascript -l JavaScript setup.js validate "$work_dir/answer.json" >/dev/null 2>&1; then
+    save_bridge local_json
+    printf '验证通过，已保存桥接配置。请回到 Bubo Meeting 的设置页重新检查。\n'
+    exit 0
+  fi
+  save_bridge ''
+  fail '纪要未通过格式和引用检查。已保存 PATH 和代理环境。'
+else
+  smoke_exit=$?
+  save_bridge ''
+  check_timeout "$smoke_exit" 'Codex 纪要样本' 300
+  fail "Codex 退出码 $smoke_exit。已保存 PATH 和代理环境。"
+fi

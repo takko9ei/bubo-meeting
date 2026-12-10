@@ -24,9 +24,8 @@ pub use discovery::CodexSource;
 pub(super) use discovery::Environment;
 use discovery::resolve;
 pub(crate) use discovery::{BRIDGE_FILE, has_current_runtime};
-pub(crate) use model::{FALLBACK_MODELS, ModelConfig, model_id};
-use profile::DetectedProfile;
-pub use profile::{ConnectionOptions, SummaryProfile};
+pub(crate) use model::model_id;
+pub use profile::SummaryProfile;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,7 +35,6 @@ const STREAM_LIMIT: u64 = 4 * 1024 * 1024;
 const STDOUT_DETAIL_LINES: usize = 5;
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
 const SUMMARY_STAGE: &str = "生成纪要";
-const DETECTED_PROFILE_FILE: &str = "codex-summary-profile.json";
 const CONNECTION_REPORT_FILE: &str = "codex-connection-report.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -97,14 +95,6 @@ impl<'a> RunControl<'a> {
         }
     }
 
-    pub(super) fn capped(&self, timeout: Duration) -> Self {
-        let cap = Instant::now() + timeout;
-        Self {
-            deadline: Some(self.deadline.map_or(cap, |deadline| deadline.min(cap))),
-            cancel: self.cancel,
-        }
-    }
-
     pub(super) fn check(&self) -> Result<(), SummaryError> {
         if self.cancel.is_some_and(|cancel| cancel.check().is_err()) {
             Err(SummaryError::Cancelled)
@@ -122,7 +112,6 @@ pub struct SummaryFailure {
     pub kind: SummaryError,
     pub detail: String,
     pub(super) log_detail: String,
-    pub(super) disconnects: usize,
     pub(super) retry_format: bool,
 }
 
@@ -133,7 +122,6 @@ impl SummaryFailure {
             kind,
             log_detail: detail.clone(),
             detail,
-            disconnects: 0,
             retry_format: false,
         }
     }
@@ -159,13 +147,9 @@ pub struct CodexStatus {
     pub path: Option<PathBuf>,
     pub version: Option<String>,
     pub source: Option<CodexSource>,
-    pub summary_profile: Option<SummaryProfile>,
-    pub summary_profile_source: Option<CodexSource>,
-    pub connection_options: ConnectionOptions,
     pub connection_report: Option<String>,
     pub effective_model: Option<String>,
     pub model_provider: Option<String>,
-    pub fallback_model: Option<String>,
     pub error_code: Option<&'static str>,
     pub error: Option<String>,
     pub error_detail: Option<String>,
@@ -222,14 +206,17 @@ impl Codex {
             .filter(|saved| {
                 &saved.path == path
                     && &saved.version == version
-                    && saved.requested_model == self.selected_model
+                    && saved.model == self.effective_model()
             })
-            .map(|saved| {
-                status.fallback_model = saved.fallback_model;
-                saved.text
-            });
+            .map(|saved| saved.text);
         }
         status
+    }
+
+    pub(super) fn effective_model(&self) -> &str {
+        self.selected_model
+            .as_deref()
+            .unwrap_or_else(|| connection::default_model())
     }
 
     pub(super) fn preflight(
@@ -237,7 +224,7 @@ impl Codex {
         status: &mut CodexStatus,
         refresh: bool,
         control: &RunControl<'_>,
-    ) -> Result<(Environment, ModelConfig), SummaryFailure> {
+    ) -> Result<Environment, SummaryFailure> {
         let root = self.storage.as_deref();
         if let Some(program) = &self.program {
             status.source = Some(CodexSource::Manual);
@@ -304,13 +291,8 @@ impl Codex {
                 environment.path
             ),
         );
-        let config = ModelConfig::read();
-        self.read_summary_profile(&environment, &config, status);
-        let (model, provider) = self
-            .primary_connection(&environment, status, &config, None)
-            .effective_model();
-        status.effective_model = model.map(str::to_owned);
-        status.model_provider = Some(provider.to_owned());
+        status.effective_model = Some(self.effective_model().to_owned());
+        status.model_provider = Some("openai".to_owned());
         if let Some(root) = root {
             resolved.save(root)?;
         }
@@ -332,78 +314,13 @@ impl Codex {
             return Err(response.failure(kind, ""));
         }
         self.log(None, status.version.as_deref(), &response.metadata(""));
-        Ok((environment, config))
-    }
-
-    pub(super) fn read_summary_profile(
-        &self,
-        environment: &Environment,
-        config: &ModelConfig,
-        status: &mut CodexStatus,
-    ) {
-        status.connection_options = ConnectionOptions::default();
-        if let Some(saved) = self
-            .storage
-            .as_ref()
-            .and_then(|root| {
-                discovery::read_json::<DetectedProfile>(&root.join(DETECTED_PROFILE_FILE))
-            })
-            .filter(|saved| {
-                saved.path == environment.path
-                    && saved.bridge_profile == environment.summary_profile
-                    && (saved.version.is_none() || saved.version == status.version)
-                    && saved.requested_model == self.selected_model
-                    && saved.provider.as_deref().is_none_or(|expected| {
-                        let (model, provider) = config.effective(
-                            saved.profile,
-                            saved.options,
-                            self.selected_model.as_deref(),
-                        );
-                        model == saved.model.as_deref()
-                            && provider == expected
-                            && (!saved.options.force_https || config.can_force_https(provider))
-                    })
-            })
-        {
-            status.summary_profile = Some(saved.profile);
-            status.connection_options = saved.options;
-            status.summary_profile_source = Some(CodexSource::Auto);
-        } else {
-            status.summary_profile = environment.summary_profile;
-            status.summary_profile_source =
-                environment.summary_profile.map(|_| CodexSource::Bridge);
-        }
-    }
-
-    pub(super) fn save_summary_profile(
-        &self,
-        connection: &Connection<'_>,
-    ) -> Result<(), SummaryFailure> {
-        let environment = connection.environment;
-        let (model, provider) = connection.effective_model();
-        if let Some(root) = &self.storage {
-            discovery::write_json(
-                &root.join(DETECTED_PROFILE_FILE),
-                &DetectedProfile {
-                    path: environment.path.clone(),
-                    bridge_profile: environment.summary_profile,
-                    profile: connection.profile,
-                    options: connection.options,
-                    version: environment.version.clone(),
-                    model: model.map(str::to_owned),
-                    provider: Some(provider.to_owned()),
-                    requested_model: self.selected_model.clone(),
-                },
-            )?;
-        }
-        Ok(())
+        Ok(environment)
     }
 
     pub(super) fn save_connection_report(
         &self,
         environment: &Environment,
         text: &str,
-        fallback_model: Option<&str>,
     ) -> Result<(), SummaryFailure> {
         if let (Some(root), Some(version)) = (&self.storage, &environment.version) {
             discovery::write_json(
@@ -412,8 +329,7 @@ impl Codex {
                     path: environment.path.clone(),
                     version: version.clone(),
                     text: text.to_owned(),
-                    requested_model: self.selected_model.clone(),
-                    fallback_model: fallback_model.map(str::to_owned),
+                    model: self.effective_model().to_owned(),
                 },
             )?;
         }
@@ -482,7 +398,6 @@ pub(super) struct Invocation {
     diagnostics: String,
     errors: String,
     classified_error: Option<SummaryError>,
-    disconnects: usize,
     pub(super) observed_model: Option<String>,
 }
 
@@ -615,7 +530,6 @@ impl Invocation {
                         proxy_injected,
                         diagnostics: diagnostics(&events),
                         classified_error: events.classified_error,
-                        disconnects: events.disconnects,
                         observed_model: events.model,
                     };
                     if oversized(&stdout) || oversized(&stderr) {
@@ -703,7 +617,6 @@ impl Invocation {
                 .detail
                 .push_str(&diagnostic_errors(&stdout, &stderr, launch, json));
         }
-        error.disconnects = events.disconnects;
         Err(error)
     }
 
@@ -723,7 +636,6 @@ impl Invocation {
         let mut error = SummaryFailure::new(kind, &self.metadata(note));
         error.detail.push_str(&self.errors);
         error.retry_format = kind == SummaryError::InvalidOutput && self.status.success();
-        error.disconnects = self.disconnects;
         error
     }
 
@@ -780,13 +692,6 @@ fn error_event(event: &serde_json::Value) -> Option<(&str, &str)> {
         _ => return None,
     };
     Some((kind, message.as_str()?))
-}
-
-fn stream_disconnected(message: &str) -> bool {
-    static DISCONNECT: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\bstream[-_\s]+(?:was\s+)?disconnect(?:ed|ion)?\b|\bstream (?:closed|ended) before completion\b|\bdisconnect(?:ed|ion)? (?:from|in) (?:the )?(?:response )?stream\b|响应流断开").unwrap()
-    });
-    DISCONNECT.is_match(message)
 }
 
 fn redact_error_event(message: &str) -> String {

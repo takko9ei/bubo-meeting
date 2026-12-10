@@ -3,25 +3,6 @@ import { DiagnosticDetails } from './DiagnosticDetails'
 import { api, ASR_MODELS, summaryStageLabel, type AsrModel, type CodexStatus, type Preferences, type SummaryStage } from './api'
 
 const codexSources = { auto: '自动探测', bridge: '桥接脚本', manual: '手动指定' }
-const summaryProfiles = {
-  default: '旧版默认参数',
-  user_config: '允许用户配置',
-  default_sandbox: '允许用户配置，使用默认沙箱',
-  default_provider: '允许用户配置，使用默认沙箱和提供方',
-  respect_user_config: '默认参数',
-  respect_user_rules: '允许用户规则',
-  minimal: '最小参数',
-}
-const connectionOptionLabels = {
-  plain_output: '普通输出',
-  prompt_argument: '提示词走参数',
-  inline_schema: '本地校验 JSON',
-  app_work_directory: '应用工作目录',
-  login_shell: '登录 shell 环境',
-  no_model_overrides: '使用用户配置中的提供方',
-  force_https: '强制 HTTPS',
-}
-const profileSources = { auto: '自动探测', bridge: '桥接脚本验证' }
 const codexStates: Record<string, string> = {
   CODEX_UNAVAILABLE: '未找到 Codex', NOT_LOGGED_IN: '未登录', TIMEOUT: '检查超时', MODEL_AT_CAPACITY: '模型容量不足',
 }
@@ -55,13 +36,11 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
       if (current) setStatus(result)
     }).catch(reason => {
       if (current) setStatus({ error: String(reason), path: null, version: null, source: null,
-        summary_profile: null, summary_profile_source: null, error_code: null, error_detail: null })
+        error_code: null, error_detail: null })
     })
     return () => { current = false }
   }, [check])
 
-  const connectionOptions = Object.entries(connectionOptionLabels).flatMap(([key, label]) =>
-    status?.connection_options?.[key as keyof typeof connectionOptionLabels] ? [label] : [])
   const terms = glossary.split('\n').map(term => term.trim()).filter(Boolean)
   const selectedModel = automaticModel ? '' : codexModel.trim()
   const changed = path.trim() !== preferences.codex_path || selectedModel !== preferences.codex_model ||
@@ -108,7 +87,7 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
       <label htmlFor="codex-model-mode">Codex 模型</label>
       <select id="codex-model-mode" value={automaticModel ? 'auto' : 'fixed'} disabled={pending}
         onChange={event => { setAutomaticModel(event.target.value === 'auto'); setSaved(false) }}>
-        <option value="auto">自动（按需尝试备选模型）</option>
+        <option value="auto">默认（gpt-6.2-sol）</option>
         <option value="fixed">指定模型</option>
       </select>
       {!automaticModel && <>
@@ -123,10 +102,7 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
           {status.source && <div>来源 {codexSources[status.source]}</div>}
           {status.path && <div>实际路径 <code>{status.path}</code></div>}
           {status.model_provider && <div>首选模型 <code>{status.effective_model ?? '由 CLI 选择'}</code> · {status.model_provider}</div>}
-          {status.fallback_model && <div>上次自检使用的备选模型 <code>{status.fallback_model}</code></div>}
-          <div>纪要参数组 {summaryProfiles[status.summary_profile ?? 'respect_user_config']}
-            {' · '}{status.summary_profile_source ? profileSources[status.summary_profile_source] : '应用默认'}</div>
-          {connectionOptions.length > 0 && <div>{connectionOptions.join(' · ')}</div>}
+          <div>纪要输出 · 本地校验 JSON</div>
           {status.error && <div>{status.error}</div>}
         </> : '正在检查 Codex…'}
       </div>
@@ -135,9 +111,9 @@ export function Settings({ preferences, model, pending, onClose, onSave, onSetMo
       {!probeStage && status?.connection_report && <DiagnosticDetails label="查看连接自检报告" text={status.connection_report} />}
       <div className="settings-actions">
         <button type="button" disabled={pending || !!probeStage} onClick={() => setCheck(value => value + 1)}>重新检查</button>
-        <button type="button" disabled={pending || !!probeStage || !status} onClick={() => void reprobe()}>重新探测连接方式</button>
+        <button type="button" disabled={pending || !!probeStage || !status} onClick={() => void reprobe()}>运行连接自检</button>
       </div>
-      <p className="muted">连接自检只使用公开样本，完成后可复制报告。</p>
+      <p className="muted">连接自检只使用合成样本，完成后可复制报告。</p>
       <label htmlFor="summary-timeout">纪要生成总时限（秒）</label>
       <input id="summary-timeout" type="number" min={1} max={300} step={1} required
         value={timeout} disabled={pending} onChange={event => { setTimeoutSeconds(event.target.value); setSaved(false) }} />
