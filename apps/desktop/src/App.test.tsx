@@ -314,8 +314,8 @@ describe('Bubo Meeting', () => {
     expect(screen.getByText(/已用时 00:00:00/)).toBeTruthy()
     act(() => report('waiting_for_model'))
     expect(screen.getByText('等待模型')).toBeTruthy()
-    act(() => report({ checking_connection: 2 }))
-    expect(screen.getByText('正在自检 Codex 连接（第 2 组）')).toBeTruthy()
+    act(() => report({ checking_connection: 1 }))
+    expect(screen.getByText('正在用合成样本自检 Codex 连接')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /另一场会议/ }))
     await screen.findByRole('heading', { name: '另一场会议' })
     act(() => report('checking_citations'))
@@ -338,8 +338,8 @@ describe('Bubo Meeting', () => {
       if (command === 'list_inputs') return []
       if (command === 'codex_status') {
         return saved.codex_path
-          ? { path: saved.codex_path, version: 'codex-cli 0.173.0', source: 'manual', summary_profile: 'user_config', summary_profile_source: 'bridge', error_code: null, error: null }
-          : { path: null, version: null, source: null, summary_profile: null, error_code: 'CODEX_UNAVAILABLE', error: '找不到 Codex CLI，请安装后重试' }
+          ? { path: saved.codex_path, version: 'codex-cli 0.173.0', source: 'manual', error_code: null, error: null }
+          : { path: null, version: null, source: null, error_code: 'CODEX_UNAVAILABLE', error: '找不到 Codex CLI，请安装后重试' }
       }
       if (command === 'set_preferences') {
         saved = (args as { preferences: Bootstrap['preferences'] }).preferences
@@ -349,7 +349,7 @@ describe('Bubo Meeting', () => {
     render(<App />)
     fireEvent.click(await screen.findByRole('button', { name: '设置' }))
     expect(await screen.findByText('未找到 Codex')).toBeTruthy()
-    expect(screen.getByText('纪要参数组 默认参数 · 应用默认')).toBeTruthy()
+    expect(screen.getByText('纪要输出 · 本地校验 JSON')).toBeTruthy()
     expect((screen.getByLabelText('术语表') as HTMLTextAreaElement).value).toBe('SSQ\nROS')
     expect((screen.getByLabelText('纪要生成总时限（秒）') as HTMLInputElement).value).toBe('300')
     fireEvent.change(screen.getByLabelText('Codex CLI 路径'), { target: { value: '/opt/test/bin/codex' } })
@@ -365,7 +365,7 @@ describe('Bubo Meeting', () => {
     expect(screen.getByText('/opt/test/bin/codex')).toBeTruthy()
     expect(screen.getByText('已连接')).toBeTruthy()
     expect(screen.getByText('来源 手动指定')).toBeTruthy()
-    expect(screen.getByText('纪要参数组 允许用户配置 · 桥接脚本验证')).toBeTruthy()
+    expect(screen.getByText('纪要输出 · 本地校验 JSON')).toBeTruthy()
     expect(saved).toEqual({
       codex_path: '/opt/test/bin/codex', codex_model: 'gpt-6.2-sol', summary_timeout_secs: 90,
       chinese_prompt: false, restore_punctuation: false, glossary: ['HRV', 'SRT'],
@@ -374,8 +374,8 @@ describe('Bubo Meeting', () => {
 
   it('reprobes the Codex connection and shows its progress and copies the report', async () => {
     const status = { path: '/opt/test/bin/codex', version: 'codex-cli 0.173.0', source: 'auto',
-      summary_profile: null, summary_profile_source: null, error_code: null, error: null }
-    const text = 'Codex 连接自检\n短 prompt · 成功\nargv：exec --json -'
+      error_code: null, error: null }
+    const text = 'Codex 连接自检\n完整纪要及引用检查通过\nargv：exec --json -'
     const clipboard = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } })
     let report: (stage: SummaryStage) => void
@@ -386,8 +386,7 @@ describe('Bubo Meeting', () => {
       if (command === 'reprobe_codex') {
         report = (args as { progress: { onmessage: (stage: SummaryStage) => void } }).progress.onmessage
         return new Promise(resolve => {
-          finish = () => resolve({ ...status, summary_profile: 'respect_user_rules', summary_profile_source: 'auto',
-            connection_report: text, fallback_model: 'gpt-6.1-sol', connection_options: { plain_output: true } })
+          finish = () => resolve({ ...status, connection_report: text })
         })
       }
       return fallback(command, args)
@@ -395,16 +394,14 @@ describe('Bubo Meeting', () => {
     render(<App />)
     fireEvent.click(await screen.findByRole('button', { name: '设置' }))
     await screen.findByText('已连接')
-    const button = screen.getByRole('button', { name: '重新探测连接方式' }) as HTMLButtonElement
+    const button = screen.getByRole('button', { name: '运行连接自检' }) as HTMLButtonElement
     fireEvent.click(button)
     expect(button.disabled).toBe(true)
-    act(() => report({ checking_connection: 2 }))
-    expect(screen.getByText('正在自检 Codex 连接（第 2 组）')).toBeTruthy()
+    act(() => report({ checking_connection: 1 }))
+    expect(screen.getByText('正在用合成样本自检 Codex 连接')).toBeTruthy()
     act(() => finish())
-    expect(await screen.findByText('纪要参数组 允许用户规则 · 自动探测')).toBeTruthy()
+    expect(await screen.findByText('纪要输出 · 本地校验 JSON')).toBeTruthy()
     expect(button.disabled).toBe(false)
-    expect(screen.getByText('普通输出')).toBeTruthy()
-    expect(screen.getByText('gpt-6.1-sol')).toBeTruthy()
     fireEvent.click(screen.getByText('查看连接自检报告'))
     fireEvent.click(screen.getByRole('button', { name: '复制诊断文本' }))
     expect(await screen.findByText('已复制')).toBeTruthy()

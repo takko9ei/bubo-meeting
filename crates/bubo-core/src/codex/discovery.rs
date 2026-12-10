@@ -25,65 +25,6 @@ pub(super) const PROXY_NAMES: [&str; 8] = [
     "no_proxy",
 ];
 
-const TLS_NAMES: [&str; 5] = [
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "NODE_EXTRA_CA_CERTS",
-    "CURL_CA_BUNDLE",
-    "REQUESTS_CA_BUNDLE",
-];
-
-pub(crate) struct ShellRuntime {
-    path: String,
-    tls: BTreeMap<String, String>,
-}
-
-impl ShellRuntime {
-    pub(super) fn capture(
-        environment: &Environment,
-        directory: &Path,
-        control: &RunControl<'_>,
-    ) -> Option<Self> {
-        let shell = env::var_os("SHELL")
-            .map(PathBuf::from)
-            .filter(|shell| {
-                is_executable(shell)
-                    && matches!(
-                        shell.file_name().and_then(|name| name.to_str()),
-                        Some("zsh" | "bash" | "sh" | "ksh")
-                    )
-            })
-            .unwrap_or_else(default_login_shell);
-        let fields = shell_fields(&shell, "-lic", directory, control)?;
-        let mut bins = path_entries(fields.get("PATH")?.as_ref());
-        if bins.is_empty() {
-            return None;
-        }
-        for bin in path_entries(environment.path_env.as_ref()) {
-            if !bins.contains(&bin) {
-                bins.push(bin);
-            }
-        }
-        let path = join_path(&bins).ok()?;
-        let tls: BTreeMap<_, _> = TLS_NAMES
-            .into_iter()
-            .filter_map(|key| fields.get(key).map(|value| (key.to_owned(), value.clone())))
-            .collect();
-        if path == environment.path_env
-            && tls
-                .iter()
-                .all(|(key, value)| env::var(key).as_ref() == Ok(value))
-        {
-            return None;
-        }
-        Some(Self { path, tls })
-    }
-
-    pub(super) fn apply(&self, command: &mut Command) {
-        command.env("PATH", &self.path).envs(&self.tls);
-    }
-}
-
 #[derive(Clone, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(transparent)]
 struct ProxyEnvironment(BTreeMap<String, String>);

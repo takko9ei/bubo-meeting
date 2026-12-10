@@ -78,34 +78,29 @@ export type Preferences = {
   glossary: string[]
 }
 
-export type SummaryStage = 'preflight' | 'waiting_for_model' | 'checking_citations' | 'connection_adjusted' |
+export type SummaryStage = 'preflight' | 'waiting_for_model' | 'checking_citations' |
   { checking_connection: number }
 
 const summaryStageLabels = {
-  preflight: '预检中', waiting_for_model: '等待模型', checking_citations: '校验引用', connection_adjusted: 'Codex 连接自检通过，已生成纪要',
+  preflight: '预检中', waiting_for_model: '等待模型', checking_citations: '校验引用',
 }
 
 export function summaryStageLabel(stage: SummaryStage) {
   if (typeof stage === 'string') return summaryStageLabels[stage]
-  return `正在自检 Codex 连接（第 ${stage.checking_connection} 组）`
+  return '正在用合成样本自检 Codex 连接'
 }
 
 export type CodexStatus = {
   path: string | null
   version: string | null
   source: 'auto' | 'bridge' | 'manual' | null
-  summary_profile: 'default' | 'user_config' | 'default_sandbox' | 'default_provider' |
-    'respect_user_config' | 'respect_user_rules' | 'minimal' | null
-  summary_profile_source: 'auto' | 'bridge' | null
   error_code: string | null
   error: string | null
   error_detail: string | null
   connection_report?: string | null
   effective_model?: string | null
   model_provider?: string | null
-  fallback_model?: string | null
-  connection_options?: Partial<Record<'plain_output' | 'prompt_argument' | 'inline_schema' |
-    'app_work_directory' | 'login_shell' | 'no_model_overrides' | 'force_https', boolean>>
+
 }
 
 export type AsrModel = 'large_v3_turbo' | 'base'

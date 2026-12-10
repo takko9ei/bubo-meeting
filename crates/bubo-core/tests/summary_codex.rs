@@ -12,7 +12,7 @@ use bubo_core::{
     paths::AppPaths,
     pipeline::Cancellation,
     store::{MeetingData, Store},
-    summary::{Codex, CodexSource, SummaryError, SummaryProfile, SummaryStage},
+    summary::{Codex, CodexSource, SummaryError, SummaryStage},
 };
 use serde_json::{Value, json};
 
@@ -68,13 +68,12 @@ if [ "$1" = login ]; then
 fi
 [ "$1" = exec ]
 printf '%s\n' "$@" > "$fixtures/args"
-found_schema=false
 found_sandbox=false
 found_approval=false
 found_json=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --output-schema) shift; test -s "$1"; grep -q '"未决问题"' "$1"; grep -q '"maxLength": 20' "$1"; found_schema=true ;;
+    --output-schema) exit 64 ;;
     --sandbox) shift; [ "$1" = read-only ]; found_sandbox=true ;;
     'approval_policy="never"') found_approval=true ;;
     --json) found_json=true ;;
@@ -82,7 +81,8 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-[ "$found_schema$found_sandbox$found_approval$found_json" = truetruetruetrue ]
+[ "$found_sandbox$found_approval$found_json" = truetruetrue ]
+[ ! -e schema.json ]
 cat > "$fixtures/prompt"
 if grep -q '上一次返回格式有误' "$fixtures/prompt"; then
   cp "$fixtures/prompt" "$fixtures/correction"
@@ -131,35 +131,25 @@ case "$1" in
 esac
 test "$1" = exec
 shift
-json=no
-schema=no
-input=file
-model=auto
-: > "$fixture/prompt"
+model=none
+printf '%s\n' "$@" > "$fixture/actual-args"
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --json) json=yes ;;
-        --output-schema) shift; test -s "$1"; schema=yes ;;
+        --output-schema|--) exit 64 ;;
         --output-last-message) shift; output=$1 ;;
-        --) shift; input=argument; printf '%s' "$1" > "$fixture/prompt" ;;
         -) cat > "$fixture/prompt" ;;
-        -m|--model) shift; model=$1 ;;
-        model_provider=*) exit 64 ;;
+        -m) shift; model=$1 ;;
     esac
     shift
 done
-case "$(pwd -P)" in
-    "$fixture"/app-data/codex-work/*) cwd=app ;;
-    *) cwd=temp ;;
-esac
-if grep -qx 'Reply with OK only.' "$fixture/prompt"; then
-    prompt=model-probe
-elif grep -q '^连接自检。' "$fixture/prompt"; then
-    prompt=short
-else
-    prompt=full
-fi
-printf '%s %s %s %s %s %s\n' "$json" "$schema" "$input" "$cwd" "$model" "$prompt" >> "$fixture/groups"
+[ ! -e schema.json ]
+grep -qx -- --json "$fixture/actual-args"
+grep -qx -- --ignore-user-config "$fixture/actual-args"
+grep -qx -- --ignore-rules "$fixture/actual-args"
+grep -qx -- 'forced_login_method="chatgpt"' "$fixture/actual-args"
+grep -qx -- 'model_provider="openai"' "$fixture/actual-args"
+grep -qx -- 'model_reasoning_effort="medium"' "$fixture/actual-args"
+printf '%s\n' "$model" >> "$fixture/models"
 {script}
 "#
         ),
@@ -178,194 +168,114 @@ printf '%s %s %s %s %s %s\n' "$json" "$schema" "$input" "$cwd" "$model" "$prompt
 }
 
 #[test]
-fn formal_failure_enters_self_check_with_same_argv_then_inline_schema() {
+fn public_self_check_uses_the_same_request_and_requires_a_grounded_overview() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
-    let (_, data) = database(path, &[3000]);
-    write_fixture(path, "valid", &draft(3000, 3500, "小林"));
-    let paths = flexible_codex(
-        path,
-        r#"
-if [ "$schema" = yes ]; then
-    echo '{"type":"turn.failed","error":{"message":"invalid JSON schema"}}'
-    exit 1
-fi
-grep -q 'JSON Schema' "$fixture/prompt"
-cp "$fixture/valid" "$output"
-"#,
-    );
+    write_fixture(path, "response", &draft(50_000, 51_000, "小林"));
+    let paths = flexible_codex(path, r#"cp "$fixture/response" "$output""#);
     let mut stages = Vec::new();
-    let summary = paths
+    let status = paths
         .codex()
         .unwrap()
-        .generate_controlled(&data, &Cancellation::default(), |stage| stages.push(stage))
-        .unwrap();
-    assert!(summary.overview[0].citations[0].verified);
+        .reprobe_connection(|stage| stages.push(stage));
+    assert_eq!(status.error_code, Some("SCHEMA_INVALID"));
     assert_eq!(
         stages,
         [
             SummaryStage::Preflight,
-            SummaryStage::WaitingForModel,
             SummaryStage::CheckingConnection(1),
-            SummaryStage::CheckingConnection(2),
             SummaryStage::CheckingCitations,
-            SummaryStage::ConnectionAdjusted,
         ]
     );
-    assert_eq!(
-        fs::read_to_string(path.join("groups")).unwrap(),
-        "yes yes file temp auto full\nyes yes file temp auto short\nyes no file temp auto short\nyes no file temp auto full\n"
-    );
-    let status = paths.codex().unwrap().inspect();
-    assert!(status.connection_options.inline_schema);
-    assert_eq!(status.summary_profile_source, Some(CodexSource::Auto));
     let report = status.connection_report.unwrap();
-    assert!(report.contains("which codex"));
-    assert!(report.contains("正式生成首组失败"));
-    assert!(report.contains("完整纪要及引用检查通过"));
-    paths.codex().unwrap().generate(&data).unwrap();
-    assert!(
-        fs::read_to_string(path.join("groups"))
-            .unwrap()
-            .ends_with("yes no file temp auto full\n")
-    );
-}
-
-#[test]
-fn public_self_check_uses_order_and_saves_only_after_reference_validation() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path();
-    write_fixture(path, "bad", &draft(50_000, 51_000, "小林"));
-    write_fixture(path, "valid", &draft(0, 8000, "小林"));
-    let paths = flexible_codex(
-        path,
-        r#"
-case "$prompt:$input:$cwd" in
-    full:argument:temp) cp "$fixture/bad" "$output" ;;
-    *:*:app|short:argument:temp) cp "$fixture/valid" "$output" ;;
-    *) echo 'ERROR: connection refused' >&2; exit 2 ;;
-esac
-"#,
-    );
-    let status = paths.codex().unwrap().reprobe_connection(|_| {});
-    let report = status.connection_report.unwrap();
-    assert!(status.error.is_none(), "{report}");
-    assert_eq!(
-        fs::read_to_string(path.join("groups")).unwrap(),
-        concat!(
-            "yes yes file temp auto short\n",
-            "yes no file temp auto short\n",
-            "no yes file temp auto short\n",
-            "yes yes argument temp auto short\n",
-            "yes yes argument temp auto full\n",
-            "yes yes file app auto short\n",
-            "yes yes file app auto full\n",
-        )
-    );
     assert!(report.contains("概要没有可核实的引用"));
-    assert!(report.contains("未观察到容量不足或连续断流"));
-    assert!(report.contains("WebSocket → HTTPS fallback：未观察到"));
-    assert!(report.contains("毫秒"));
     assert!(!report.contains("We agreed to publish"));
-    assert!(status.connection_options.app_work_directory);
-    assert!(!status.connection_options.inline_schema);
-    assert!(!status.connection_options.prompt_argument);
+    assert_eq!(
+        fs::read_to_string(path.join("models")).unwrap(),
+        "gpt-6.2-sol\n"
+    );
+
+    write_fixture(path, "response", &draft(0, 8000, "小林"));
+    let status = paths.codex().unwrap().reprobe_connection(|_| {});
+    assert!(status.error.is_none());
+    assert!(
+        paths
+            .codex()
+            .unwrap()
+            .inspect()
+            .connection_report
+            .unwrap()
+            .contains("完整纪要及引用检查通过")
+    );
 }
 
 #[test]
-fn capacity_and_repeated_disconnects_each_trigger_probed_model_fallback() {
-    for fault in ["capacity", "disconnect"] {
+fn production_stops_on_capacity_quota_or_disconnect_without_another_model() {
+    for (fault, kind) in [
+        ("Selected model is at capacity.", SummaryError::Capacity),
+        ("You hit your usage limit.", SummaryError::Quota),
+        (
+            "stream disconnected before completion",
+            SummaryError::Execution,
+        ),
+    ] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
-        let (mut store, data) = database(path, &[3000]);
-        write_fixture(path, "valid", &draft(3000, 3500, "小林"));
+        let (_, data) = database(path, &[3000]);
         fs::write(path.join("fault"), fault).unwrap();
         let paths = flexible_codex(
             path,
             r#"
-if [ "$model" = auto ]; then
-    if [ "$(cat "$fixture/fault")" = capacity ]; then
-        if [ "$json" = yes ]; then
-            echo '{"type":"turn.started"}'
-            echo '{"type":"item.completed","item":{"type":"error","message":"Falling back from WebSockets to HTTPS transport. Connection reset."}}'
-            echo '{"type":"error","message":"Selected model is at capacity. Please try a different model."}'
-        else
-            echo 'ERROR: Selected model is at capacity. Please try a different model.' >&2
-        fi
-        exec sleep 600
-    fi
-    if [ "$json" = yes ]; then
-        echo '{"type":"turn.failed","error":{"message":"stream disconnected before completion: request ID 46dcb555-409b-4058-90f1-5717ac239fd1"}}'
-    else
-        echo 'ERROR: stream disconnected before completion' >&2
-    fi
-    exit 7
-fi
-if [ "$model" != "$(cat "$fixture/available")" ]; then
-    test "$prompt" = model-probe
-    echo 'ERROR: model is not supported' >&2
-    exit 9
-fi
-if [ "$prompt" = model-probe ]; then
-    printf OK > "$output"
-else
-    cp "$fixture/valid" "$output"
-fi
+printf '{"type":"turn.failed","error":{"message":"%s"}}\n' "$(cat "$fixture/fault")"
+exit 1
 "#,
         );
         let codex = paths.codex().unwrap();
-        let primary = codex.inspect().effective_model;
-        let candidates: Vec<_> = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"]
-            .into_iter()
-            .filter(|name| Some(*name) != primary.as_deref())
-            .collect();
-        let chosen = candidates[1];
-        fs::write(path.join("available"), chosen).unwrap();
-
-        let summary = codex.generate(&data).unwrap();
-        assert_eq!(summary.codex_fallback_model.as_deref(), Some(chosen));
-        assert!(summary.overview[0].citations[0].verified);
-        let groups = fs::read_to_string(path.join("groups")).unwrap();
         assert_eq!(
-            groups,
-            format!(
-                "yes yes file temp auto full\nyes yes file temp auto short\nyes no file temp auto short\nno yes file temp auto short\nyes no file temp {} model-probe\nyes no file temp {chosen} model-probe\nyes yes file temp {chosen} full\n",
-                candidates[0],
-            )
+            codex.inspect().effective_model.as_deref(),
+            Some("gpt-6.2-sol")
         );
-        let status = codex.inspect();
-        assert_eq!(status.fallback_model.as_deref(), Some(chosen));
-        assert_eq!(status.effective_model, primary);
-        let report = status.connection_report.unwrap();
-        assert!(report.contains("备选模型探针失败，跳过完整输入"));
-        if fault == "capacity" {
-            assert!(report.contains("MODEL_AT_CAPACITY"));
-            assert!(report.contains("WebSocket → HTTPS fallback：有"));
-        } else {
-            assert!(report.contains("46dcb555-409b-4058-90f1-5717ac239fd1"));
-        }
-        store.set_summary(data.meeting.id, Some(&summary)).unwrap();
-        let saved = store
-            .meeting_data(data.meeting.id)
-            .unwrap()
-            .summary
-            .unwrap();
-        assert_eq!(saved.codex_fallback_model.as_deref(), Some(chosen));
+        assert_eq!(codex.generate(&data).unwrap_err().kind, kind);
+        assert_eq!(
+            fs::read_to_string(path.join("models")).unwrap(),
+            "gpt-6.2-sol\n"
+        );
     }
 }
 
 #[test]
-fn specified_model_is_used_in_every_self_check_group_without_fallback() {
+fn rejects_an_ungrounded_overview_and_a_reported_model_switch() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     let (_, data) = database(path, &[3000]);
+    write_fixture(path, "response", &draft(50_000, 51_000, "小林"));
     let paths = flexible_codex(
         path,
         r#"
-echo 'ERROR: Selected model is at capacity. Please try a different model.' >&2
-exit 1
+if [ -f "$fixture/reroute" ]; then
+    echo '{"type":"error","message":"model rerouted: gpt-6.2-sol -> gpt-6-luna"}'
+fi
+cp "$fixture/response" "$output"
 "#,
     );
+    let failure = paths.codex().unwrap().generate(&data).unwrap_err();
+    assert_eq!(failure.kind, SummaryError::InvalidOutput);
+    assert!(failure.detail.contains("概要没有可核实的引用"));
+    write_fixture(path, "response", &draft(3000, 3500, "小林"));
+    fs::write(path.join("reroute"), "").unwrap();
+    assert_eq!(
+        paths.codex().unwrap().generate(&data).unwrap_err().kind,
+        SummaryError::Execution
+    );
+}
+
+#[test]
+fn app_adapter_honors_an_explicit_model_without_changing_the_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (_, data) = database(path, &[3000]);
+    write_fixture(path, "valid", &draft(3000, 3500, "小林"));
+    let paths = flexible_codex(path, r#"cp "$fixture/valid" "$output""#);
     let mut preferences = paths.preferences().unwrap();
     preferences.codex_model = "fixture-model".into();
     paths.set_preferences(&preferences).unwrap();
@@ -374,17 +284,17 @@ exit 1
         codex.inspect().effective_model.as_deref(),
         Some("fixture-model")
     );
-    let failure = codex.generate(&data).unwrap_err();
-    assert_eq!(failure.kind, SummaryError::Capacity);
-    assert!(failure.detail.contains("已指定模型"));
-    let groups = fs::read_to_string(path.join("groups")).unwrap();
     assert!(
-        groups
-            .lines()
-            .all(|group| group.contains(" fixture-model "))
+        codex
+            .generate(&data)
+            .unwrap()
+            .codex_fallback_model
+            .is_none()
     );
-    assert!(!groups.contains("model-probe"));
-    assert!(!paths.root.join("codex-summary-profile.json").exists());
+    assert_eq!(
+        fs::read_to_string(path.join("models")).unwrap(),
+        "fixture-model\n"
+    );
 }
 
 #[test]
@@ -430,7 +340,7 @@ cp "$fixture/valid" "$output"
     assert!(log.contains("转写文本：7 字符"));
     assert!(log.contains("env 键名："));
     assert!(log.contains("HOME："));
-    assert!(log.contains("-m：无"));
+    assert!(log.contains("-m：[\"gpt-6.2-sol\"]"));
     assert!(!log.contains("私人输出"));
     assert!(!log.contains("发言 3000"));
 }
@@ -446,8 +356,33 @@ fn generates_strict_json_with_notes_and_persists_checks_in_sqlite() {
     let mut preferences = paths.preferences().unwrap();
     preferences.codex_path = path.join("codex").to_str().unwrap().to_owned();
     paths.set_preferences(&preferences).unwrap();
+    write_fixture(
+        &paths.root,
+        "codex-summary-profile.json",
+        &json!({
+            "profile": "minimal",
+            "options": { "plain_output": true, "prompt_argument": true },
+        }),
+    );
 
-    let summary = paths.codex().unwrap().generate(&data).unwrap();
+    let mut stages = Vec::new();
+    let summary = paths
+        .codex()
+        .unwrap()
+        .generate_controlled(&data, &Cancellation::default(), |stage| stages.push(stage))
+        .unwrap();
+    assert_eq!(
+        stages,
+        [
+            SummaryStage::Preflight,
+            SummaryStage::WaitingForModel,
+            SummaryStage::CheckingCitations
+        ]
+    );
+    let args = fs::read_to_string(path.join("args")).unwrap();
+    assert!(args.contains("--json\n--output-last-message\nanswer.json\n-\n"));
+    assert!(!args.contains("--output-schema"));
+    assert!(summary.codex_fallback_model.is_none());
     let log = fs::read_to_string(paths.root.join("bubo-codex.log")).unwrap();
     for stage in ["预检", "生成", "校验引用"] {
         assert!(log.contains(&format!("阶段：{stage}\n耗时：")));
@@ -505,7 +440,7 @@ fi
 }
 
 #[test]
-fn verified_bridge_injects_proxies_for_every_codex_call_and_selects_its_profile() {
+fn verified_bridge_injects_proxies_without_changing_production_arguments() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     let (_, data) = database(path, &[3000]);
@@ -558,9 +493,9 @@ esac
     assert_eq!(failure.kind, SummaryError::Timeout);
     assert!(failure.detail.contains("代理变量已注入：否"));
     let default_args = fs::read_to_string(path.join("last-args")).unwrap();
-    assert!(!default_args.contains("--ignore-user-config\n"));
+    assert!(default_args.contains("--ignore-user-config\n"));
     assert!(default_args.contains("--sandbox\nread-only\n"));
-    assert!(!default_args.contains("-c\nmodel_provider=\"openai\"\n"));
+    assert!(default_args.contains("-c\nmodel_provider=\"openai\"\n"));
 
     let mut bridge = environment;
     bridge["summary_profile"] = json!("default_provider");
@@ -575,17 +510,10 @@ esac
 
     let status = codex.inspect();
     assert_eq!(status.source, Some(CodexSource::Bridge));
-    assert_eq!(
-        status.summary_profile,
-        Some(SummaryProfile::DefaultProvider)
-    );
     assert!(status.error.is_none());
     assert!(codex.generate(&data).unwrap().overview[0].citations[0].verified);
     let active_args = fs::read_to_string(path.join("last-args")).unwrap();
-    assert_eq!(
-        active_args,
-        default_args.replace("--sandbox\nread-only\n", "")
-    );
+    assert_eq!(active_args, default_args);
     let log = fs::read_to_string(paths.root.join("bubo-codex.log")).unwrap();
     assert!(log.contains("代理变量已注入：否"));
     assert!(log.contains("代理变量已注入：是"));
@@ -648,7 +576,7 @@ fi
     let failure = codex.generate(&data).unwrap_err();
     assert_eq!(failure.kind, SummaryError::InvalidOutput);
     assert!(failure.to_string().contains("格式校验"));
-    assert!(failure.detail.contains("纪要输出不符合 schema"));
+    assert!(failure.detail.contains("纪要输出不符合 JSON 结构"));
     assert!(failure.detail.contains("退出码：0"));
 }
 
@@ -724,7 +652,7 @@ fn splits_by_time_and_payload_size_and_keeps_original_merged_citations() {
     write_fixture(
         path,
         "empty",
-        &json!({"title":"会议讨论","概要":{"内容":"","时间戳":[]},"议题":[],"观点":[],"结论":[],"待办":[],"未决问题":[]}),
+        &json!({"title":"会议讨论","概要":{"内容":"补充笔记","时间戳":[]},"议题":[],"观点":[],"结论":[],"待办":[],"未决问题":[]}),
     );
     let codex = fake(
         path,

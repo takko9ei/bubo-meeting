@@ -1,39 +1,37 @@
 use std::{
+    env,
     fs::{self, File},
     io::{self, Read},
-    path::PathBuf,
-    process::Command,
+    path::{Path, PathBuf},
+    sync::LazyLock,
     time::Duration,
 };
 
 use super::{
-    Codex, CodexStatus, ConnectionOptions, Environment, Invocation, LaunchDiagnostics, RunControl,
-    SummaryFailure, SummaryProfile, discovery::ShellRuntime,
+    Codex, Environment, Invocation, LaunchDiagnostics, RunControl, SummaryError, SummaryFailure,
 };
 
-pub(super) const ANSWER_FILE: &str = "answer.json";
-const SCHEMA_FILE: &str = "schema.json";
+const ANSWER_FILE: &str = "answer.json";
+static SUMMARY_ARGS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("summary-args.json"))
+        .expect("valid bundled Codex summary arguments")
+});
 
-#[derive(Clone, Copy)]
-pub(crate) struct Connection<'a> {
-    pub(crate) environment: &'a Environment,
-    pub(crate) profile: SummaryProfile,
-    pub(crate) options: ConnectionOptions,
-    pub(crate) config: &'a super::ModelConfig,
-    pub(crate) model: Option<&'a str>,
-    pub(crate) shell: Option<&'a ShellRuntime>,
+pub(super) fn default_model() -> &'static str {
+    SUMMARY_ARGS
+        .windows(2)
+        .find(|pair| pair[0] == "-m")
+        .map(|pair| pair[1].as_str())
+        .expect("bundled Codex arguments specify a model")
 }
 
-impl<'a> Connection<'a> {
-    pub(crate) fn effective_model(&self) -> (Option<&'a str>, &'a str) {
-        self.config
-            .effective(self.profile, self.options, self.model)
-    }
+pub(crate) struct Connection<'a> {
+    pub(crate) environment: &'a Environment,
+    pub(crate) model: &'a str,
 }
 
 pub(crate) struct Prompt<'a> {
     pub(crate) text: &'a str,
-    pub(crate) schema: Option<&'a str>,
     pub(crate) transcript_chars: usize,
 }
 
@@ -53,40 +51,11 @@ impl Reply {
 }
 
 impl Codex {
-    pub(crate) fn primary_connection<'a>(
-        &'a self,
-        environment: &'a Environment,
-        status: &CodexStatus,
-        config: &'a super::ModelConfig,
-        shell: Option<&'a ShellRuntime>,
-    ) -> Connection<'a> {
-        let mut profile = status.summary_profile.unwrap_or_default();
-        if profile == SummaryProfile::Default {
-            profile = SummaryProfile::UserConfig;
-        }
-        let mut options = status.connection_options;
-        options.no_model_overrides |= profile.overrides_provider();
+    pub(crate) fn primary_connection<'a>(&'a self, environment: &'a Environment) -> Connection<'a> {
         Connection {
             environment,
-            profile,
-            options,
-            config,
-            model: self.selected_model.as_deref(),
-            shell,
+            model: self.effective_model(),
         }
-    }
-
-    pub(crate) fn capture_shell(
-        &self,
-        environment: &Environment,
-        control: &RunControl<'_>,
-    ) -> Option<ShellRuntime> {
-        let directory = tempfile::tempdir().ok()?;
-        ShellRuntime::capture(environment, directory.path(), control)
-    }
-
-    pub(crate) fn has_app_work_directory(&self) -> bool {
-        self.storage.is_some()
     }
 
     pub(crate) fn invoke_summary(
@@ -98,92 +67,77 @@ impl Codex {
     ) -> Result<Reply, SummaryFailure> {
         let directory = tempfile::tempdir()?;
         let path = directory.path();
-        let work = if let Some(root) = self
-            .storage
-            .as_ref()
-            .filter(|_| connection.options.app_work_directory)
-        {
-            let root = root.join("codex-work");
-            fs::create_dir_all(&root)?;
-            Some(tempfile::tempdir_in(root)?)
-        } else {
-            None
-        };
-        let file_arg = |name: &str| {
-            if work.is_some() {
-                path.join(name)
-            } else {
-                PathBuf::from(name)
+        if has_external_instructions(path)? {
+            return Err(SummaryFailure::new(
+                SummaryError::Execution,
+                "检测到 Codex 用户或工作目录说明文件。为避免将其中的内容发往云端，纪要请求未发送。",
+            ));
+        }
+
+        let mut command = connection.environment.command(path);
+        let mut args = SUMMARY_ARGS.iter();
+        while let Some(arg) = args.next() {
+            command.arg(arg);
+            if arg == "-m" {
+                args.next();
+                command.arg(connection.model);
             }
-        };
-        let mut command = connection
-            .environment
-            .command(work.as_ref().map_or(path, |work| work.path()));
-        if let Some(shell) = connection.shell.filter(|_| connection.options.login_shell) {
-            shell.apply(&mut command);
         }
-        let options = connection.options;
-        options.apply_profile(connection.profile, &mut command);
-        let (model, provider) = connection.effective_model();
-        if let Some(model) = connection.model {
-            command.args(["-m", model]);
-        }
-        let https = options.force_https && connection.config.can_force_https(provider);
-        if https {
-            command.args([
-                "-c",
-                &format!("model_providers.{provider}.supports_websockets=false"),
-            ]);
-        }
-        if !options.plain_output {
-            command.arg("--json");
-        }
-        if let Some(schema) = prompt.schema {
-            fs::write(path.join(SCHEMA_FILE), schema)?;
-            command.arg("--output-schema").arg(file_arg(SCHEMA_FILE));
-        }
-        // The CLI writes the final message independently of its stdout mode.
-        command
-            .arg("--output-last-message")
-            .arg(file_arg(ANSWER_FILE));
-        let input = setup_input(&mut command, path, options.prompt_argument, prompt.text)?;
-        let mut launch = LaunchDiagnostics::capture(
-            &mut command,
-            prompt.text,
-            prompt.transcript_chars,
-            input.is_none(),
-        );
-        launch.record_model(model, provider, https);
+        let input = path.join("input.txt");
+        fs::write(&input, prompt.text)?;
+        let mut launch =
+            LaunchDiagnostics::capture(&mut command, prompt.text, prompt.transcript_chars, false);
+        launch.record_model(Some(connection.model), "openai", false);
         let response = Invocation::run_inner(
             &mut command,
-            input,
+            Some(File::open(input)?),
             Invocation::SUMMARY_STAGE,
             timeout,
             control,
-            Some((&launch, !options.plain_output, super::SILENCE_TIMEOUT)),
-        );
+            Some((&launch, true, super::SILENCE_TIMEOUT)),
+        )?;
+        if response.status.success()
+            && response
+                .observed_model
+                .as_deref()
+                .is_some_and(|model| model != connection.model)
+        {
+            return Err(response.failure(
+                SummaryError::Execution,
+                "CLI 报告使用了不同模型，纪要未保存。",
+            ));
+        }
         Ok(Reply {
-            response: response?,
+            response,
             directory,
         })
     }
 }
 
-fn setup_input(
-    command: &mut Command,
-    directory: &std::path::Path,
-    argument: bool,
-    text: &str,
-) -> io::Result<Option<File>> {
-    // A positional argument cannot represent NUL and Linux limits each argument to 128 KiB.
-    // Production chunks stay below that limit. Preserve byte-for-byte input for other callers.
-    if argument && !text.contains('\0') && text.len() < 96 * 1024 && text != "-" {
-        command.arg("--").arg(text);
-        Ok(None)
-    } else {
-        command.arg("-");
-        let input = directory.join("input.txt");
-        fs::write(&input, text)?;
-        File::open(input).map(Some)
+fn has_external_instructions(directory: &Path) -> io::Result<bool> {
+    let codex_home = env::var_os("CODEX_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".codex")));
+    if codex_home.as_ref().is_some_and(|path| !path.is_absolute()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CODEX_HOME must be absolute",
+        ));
     }
+    let directory = directory.canonicalize()?;
+    for parent in codex_home
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(directory.ancestors())
+    {
+        for name in ["AGENTS.md", "AGENTS.override.md"] {
+            match parent.join(name).symlink_metadata() {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(false)
 }

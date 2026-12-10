@@ -1,9 +1,6 @@
 mod connection_check;
 
-use std::{
-    collections::HashSet,
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, time::Instant};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -14,7 +11,6 @@ use crate::{
     store::MeetingData,
 };
 
-const SCHEMA: &str = include_str!("summary.schema.json");
 const PROMPT: &str = include_str!("summary-prompt.txt");
 const CHUNK_BYTES: usize = 16 * 1024;
 const CHUNK_MS: u64 = 4 * 60_000;
@@ -27,8 +23,6 @@ pub use crate::codex::{
 
 use crate::codex::{Connection, Prompt, Reply, RunControl};
 
-const FORMAL_GROUP_TIMEOUT: Duration = Duration::from_secs(120);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryStage {
@@ -36,7 +30,6 @@ pub enum SummaryStage {
     WaitingForModel,
     CheckingCitations,
     CheckingConnection(usize),
-    ConnectionAdjusted,
 }
 
 impl Codex {
@@ -104,65 +97,10 @@ impl Codex {
         let started = Instant::now();
         let executable = self.preflight(status, false, &control);
         self.log_elapsed("预检", started, status.version.as_deref(), &executable);
-        let (executable, config) = executable?;
-        let shell = if status.connection_options.login_shell {
-            self.capture_shell(&executable, &control)
-        } else {
-            None
-        };
-        let connection = self.primary_connection(&executable, status, &config, shell.as_ref());
+        let executable = executable?;
+        let connection = self.primary_connection(&executable);
         report(SummaryStage::WaitingForModel);
-        let mut trace = AttemptTrace::default();
-        let first = self.generate_for_connection(
-            data,
-            &connection,
-            &control.capped(FORMAL_GROUP_TIMEOUT),
-            &mut report,
-            Some(&mut trace),
-        );
-
-        let mut error = match first {
-            Ok(summary) => return Ok(summary),
-            Err(error)
-                if matches!(
-                    error.kind,
-                    SummaryError::Capacity
-                        | SummaryError::Timeout
-                        | SummaryError::Execution
-                        | SummaryError::InvalidOutput
-                ) =>
-            {
-                error
-            }
-            Err(error) => return Err(error),
-        };
-        if let Err(kind) = control.check() {
-            return if kind == SummaryError::Cancelled {
-                Err(kind.into())
-            } else {
-                Err(error)
-            };
-        }
-        match self.diagnose(
-            data,
-            connection,
-            &control,
-            &mut report,
-            Some((&error, &trace)),
-        ) {
-            (Ok(summary), _) => {
-                report(SummaryStage::ConnectionAdjusted);
-                Ok(summary)
-            }
-            (Err(diagnostic_error), report) => {
-                if diagnostic_error.kind != SummaryError::Execution {
-                    error = diagnostic_error;
-                }
-                error.detail.push_str("\n\n");
-                error.detail.push_str(&report);
-                Err(error)
-            }
-        }
+        self.generate_for_connection(data, &connection, &control, &mut report, None)
     }
 
     fn generate_for_connection(
@@ -185,7 +123,20 @@ impl Codex {
 
         report(SummaryStage::CheckingCitations);
         let start = Instant::now();
-        let checked = draft.checked(data, &sources, control);
+        let checked = draft.checked(data, &sources, control).and_then(|summary| {
+            if summary
+                .overview
+                .iter()
+                .any(|item| item.citations.iter().any(|citation| citation.verified))
+            {
+                Ok(summary)
+            } else {
+                Err(SummaryFailure::new(
+                    SummaryError::InvalidOutput,
+                    "纪要概要没有可核实的引用。",
+                ))
+            }
+        });
         self.log_elapsed(
             "校验引用",
             start,
@@ -266,12 +217,11 @@ impl Codex {
         control: &RunControl<'_>,
         trace: Option<&mut AttemptTrace>,
     ) -> Result<Draft, SummaryFailure> {
-        let text = request.prompt(connection.options.inline_schema);
+        let text = request.prompt();
         let result = self.invoke_summary(
             connection,
             Prompt {
                 text: &text,
-                schema: (!connection.options.inline_schema).then_some(SCHEMA),
                 transcript_chars: request.transcript_chars,
             },
             self.timeout,
@@ -295,7 +245,6 @@ impl Codex {
 #[derive(Default)]
 struct AttemptTrace {
     details: String,
-    observed_model: Option<String>,
 }
 
 impl Codex {
@@ -318,9 +267,6 @@ impl Codex {
             }
         }
         if let Some(trace) = trace {
-            if let Some(model) = reply.and_then(|reply| reply.response.observed_model.as_ref()) {
-                trace.observed_model = Some(model.clone());
-            }
             let detail = match result {
                 Ok(_) => reply.map(|reply| reply.response.probe_detail()),
                 Err(error) => Some(error.detail.clone()),
@@ -344,10 +290,13 @@ fn read_draft(reply: &Reply) -> Result<Draft, SummaryFailure> {
             return Err(response.failure(SummaryError::OutputTooLarge, "纪要输出超过 12 KiB."));
         }
         Ok(payload) => match serde_json::from_slice::<Draft>(&payload) {
-            Ok(draft) if valid_summary_title(&draft.title) => return Ok(draft),
-            Ok(_) => "纪要标题须为 1–20 个字，且不能换行。".into(),
+            Ok(draft) if !valid_summary_title(&draft.title) => {
+                "纪要标题须为 1–20 个字，且不能换行。".into()
+            }
+            Ok(draft) if draft.overview.text.trim().is_empty() => "纪要概要不能为空。".into(),
+            Ok(draft) => return Ok(draft),
             Err(error) => format!(
-                "纪要输出不符合 schema（第 {} 行，第 {} 列）。",
+                "纪要输出不符合 JSON 结构（第 {} 行，第 {} 列）。",
                 error.line(),
                 error.column()
             ),
@@ -371,20 +320,13 @@ impl Request {
         }
     }
 
-    fn prompt(&self, include_schema: bool) -> String {
+    fn prompt(&self) -> String {
         let correction = if self.correction {
-            "\n上一次返回格式有误。请仅返回完整 JSON，严格遵守 schema。\n"
+            "\n上一次返回格式有误。请根据上面的字段说明，仅返回一个完整的 JSON 对象。\n"
         } else {
             ""
         };
-        let mut prompt = format!("{PROMPT}{correction}\n{}", self.task);
-        if include_schema {
-            prompt.push_str(
-                "\n只返回一个严格遵循以下 JSON Schema 的对象，省略 Markdown 和额外文字。\n",
-            );
-            prompt.push_str(SCHEMA);
-        }
-        prompt
+        format!("{PROMPT}{correction}\n{}", self.task)
     }
 }
 

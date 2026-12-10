@@ -8,10 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{
-    SummaryError, classify_message, discovery::PROXY_NAMES, error_event, model_id,
-    stream_disconnected,
-};
+use super::{SummaryError, classify_message, discovery::PROXY_NAMES, error_event, model_id};
 
 const EVENT_LIMIT: usize = 50;
 
@@ -58,6 +55,30 @@ impl LaunchDiagnostics {
             .collect();
         sensitive.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
         sensitive.dedup();
+        // Keep only launch context and network settings used by the tested invocation.
+        const CONTEXT: &[&str] = &[
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "SHELL",
+            "XPC_SERVICE_NAME",
+            "__CF_USER_TEXT_ENCODING",
+            "CODEX_HOME",
+            "LANG",
+            "LC_ALL",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "NODE_EXTRA_CA_CERTS",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+        ];
+        environment.retain(|key, _| {
+            key.to_str()
+                .is_some_and(|key| CONTEXT.contains(&key) || PROXY_NAMES.contains(&key))
+        });
+        environment.insert("NO_COLOR".into(), "1".into());
         // CLI errors can echo input lines. Match the original lines without copying them to reports.
         let mut fragments = Vec::new();
         for line in prompt.lines() {
@@ -244,7 +265,6 @@ pub(super) struct Events {
     turn_started: bool,
     fallback: bool,
     pub(super) classified_error: Option<SummaryError>,
-    pub(super) disconnects: usize,
     human_header: bool,
     pub(super) model: Option<String>,
     provider: Option<String>,
@@ -330,6 +350,7 @@ impl Events {
                 });
             }
             self.observe_diagnostic(message);
+            self.observe_reroute(message);
         }
     }
 
@@ -337,7 +358,6 @@ impl Events {
         self.fallback |= message
             .to_ascii_lowercase()
             .contains("falling back from websockets to https transport");
-        self.disconnects += usize::from(stream_disconnected(message));
         let kind = classify_message(message);
         if kind != SummaryError::Execution
             && !matches!(
@@ -471,7 +491,6 @@ mod tests {
             "\"/path with spaces/codex\"",
             "<prompt: 12 bytes>",
             "NODE_EXTRA_CA_CERTS",
-            "SERVICE_TOKEN",
             "HTTPS_PROXY=有",
             "http_proxy=无",
             "cwd：\"/working directory\"",
@@ -485,7 +504,9 @@ mod tests {
         ] {
             assert!(diagnostic.description.contains(visible), "{visible}");
         }
+        assert!(command.get_envs().all(|(key, _)| key != "SERVICE_TOKEN"));
         for hidden in [
+            "SERVICE_TOKEN",
             "秘密会议",
             "certificate.pem",
             "opaque_value_for_fixture",
