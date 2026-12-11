@@ -109,6 +109,20 @@ time, .timer { font-variant-numeric: tabular-nums; }
 .empty-meetings { display: grid; min-height: 75vh; justify-items: center; align-content: center; gap: 21px; padding: 25px; text-align: center; }
 
 .recording-panel { margin-top: 30px; border-block: 1px solid var(--line); padding: 26px 4px 19px; text-align: center; }
+.audio-entry {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 1.4rem 2rem;
+  margin-top: 26px;
+  padding: 20px 0;
+  border-block: 1px solid var(--line);
+}
+.audio-entry h2 { margin: 0 0 .4rem; }
+.audio-entry button { margin-top: .55rem; }
+.audio-entry .record-button { margin-inline: 0; }
+.recording-device { margin-top: .85rem; color: var(--muted); }
+.recording-device .device-row { margin-top: .4rem; justify-content: flex-start; }
+.recording-device .level-meter { margin: .65rem 0 0; justify-content: flex-start; }
 .recording-state { color: var(--muted); font-size: .85rem; }
 .status-dot, .live-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 7px; background: #7d8c71; }
 .live-dot { background: var(--red); }
@@ -181,6 +195,8 @@ kbd { display: inline-grid; place-items: center; min-width: 18px; min-height: 18
 .audio-actions { margin: 28px 0 0; border-block: 1px solid var(--line); padding: 17px 0; }
 .audio-time { margin-bottom: 12px; font-size: .91rem; }
 .audio-time time { margin-left: 8px; }
+.speech-status { margin: 10px 0; font-size: .88rem; line-height: 1.65; }
+.speech-status p + p { margin-top: 3px; }
 .process-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
 .process-form > label { display: grid; gap: 4px; color: var(--muted); font-size: .86rem; }
 .process-form input[type=number] { width: 76px; }
@@ -401,3 +417,43 @@ kbd { display: inline-grid; place-items: center; min-width: 18px; min-height: 18
 .automatic-speaker-groups > summary { font-size: .86rem; color: var(--green); }
 .automatic-speaker-groups .participant-row { grid-template-columns: 9px minmax(0, 1fr) auto; }
 .summary-excerpt + .summary-excerpt { margin-top: 9px; }
+
+.meeting-questions { margin: 30px 0; border-top: 1px solid var(--line); padding-top: 14px; }
+.meeting-questions > details > summary {
+  cursor: pointer;
+  width: fit-content;
+  scroll-margin-top: 14px;
+  font-family: Georgia, "Songti SC", "Noto Serif CJK SC", serif;
+  font-size: 1.28rem;
+  font-weight: 600;
+}
+.meeting-questions :is(form, details > p) { margin-top: 12px; }
+.meeting-questions input[type=checkbox] { accent-color: var(--green); }
+.question-field { display: grid; gap: 5px; font-size: .86rem; min-width: 0; }
+.question-field :is(textarea, input) { display: block; width: 100%; }
+.question-field textarea { resize: vertical; }
+.question-passage-picker { margin: 12px 0; font-size: .9rem; }
+.question-passage-picker > summary { cursor: pointer; margin-bottom: 8px; color: var(--green); }
+.question-passages {
+  max-height: 245px;
+  overflow: auto;
+  margin-top: 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+.question-passages > label, .question-consent { display: flex; align-items: flex-start; gap: 7px; }
+.question-passages > label { padding: 5px 0; line-height: 1.6; overflow-wrap: anywhere; }
+.question-passages time { color: var(--muted); font-size: .8rem; margin-right: 4px; }
+.question-consent { margin: 12px 0; font-size: .85rem; line-height: 1.65; color: var(--muted); }
+.question-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.question-history, .question-evidence { list-style: none; margin: 12px 0 0; padding: 0; }
+.question-entry { padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.question-entry h3 { font-size: 1rem; margin-bottom: 5px; }
+.question-evidence > li { border-left: 2px solid var(--line); padding: 0 0 6px 10px; margin: 0 0 8px; }
+.question-evidence blockquote { margin: 0 0 5px; line-height: 1.65; }
+.question-source-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 9px; font-size: .8rem; }
+.question-points { list-style: disc outside; margin: 8px 0 10px; padding-inline-start: 19px; }
+.question-points > li { margin-bottom: 8px; }
+.question-points > li p { margin: 0 0 2px; line-height: 1.6; }
+.question-full-quotes > summary { cursor: pointer; color: var(--green); font-size: .86rem; }

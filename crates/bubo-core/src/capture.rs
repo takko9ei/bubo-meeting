@@ -503,6 +503,7 @@ fn drive(
             }
         }
     })();
+    let mut complete = result.is_ok();
     if let Err(error) = result {
         emit(CaptureEvent::Error(error));
     }
@@ -510,12 +511,19 @@ fn drive(
     if let Some(active) = input
         && let Err(error) = close_input(active, &mut session)
     {
+        complete = false;
         emit(CaptureEvent::Error(error.into()));
     }
-    if let Err(error) = session
-        .begin_finish()
-        .and_then(|()| session.finish(|writer| writer.finish().map(|_| ())))
-    {
+    if let Err(error) = session.begin_finish().and_then(|()| {
+        session.finish(|writer| {
+            if complete {
+                writer.finish()
+            } else {
+                writer.finish_interrupted()
+            }
+            .map(|_| ())
+        })
+    }) {
         emit(CaptureEvent::Error(
             io::Error::other(format!("无法提交录音尾片：{error}")).into(),
         ));

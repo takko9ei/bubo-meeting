@@ -9,6 +9,8 @@ const { chromium } = await import(
 )
 const destination = resolve(process.argv[2] ?? '/tmp/bubo-notes-preview')
 const speakers = process.argv.includes('--speakers')
+const speechStages = process.argv.includes('--speech-stages')
+const questions = process.argv.includes('--questions')
 await mkdir(destination, { recursive: true })
 
 const meeting = { id: 1, title: '社区展览设计会', created_at_ms: Date.UTC(2026, 11, 10, 2), title_source: 'manual' }
@@ -47,6 +49,28 @@ if (speakers) {
   fixture.segments[1] = { ...fixture.segments[1], speaker: 'speaker_01', speaker_name: '说话人 B', uncertain: true }
   fixture.summary = null
 }
+if (speechStages) {
+  fixture.speech_status = { asr: 'completed', diarization: 'failed', has_saved_transcript: true }
+  fixture.summary = null
+}
+if (questions) {
+  fixture.segments = [
+    { start_ms: 4000, end_ms: 8000, speaker: 1, speaker_name: '小林', uncertain: false, text: '周五只是候选。' },
+    { start_ms: 7000, end_ms: 10000, speaker: 2, speaker_name: '小周', uncertain: false, text: '下周才决定。' },
+    { start_ms: 12000, end_ms: 15000, speaker: 1, speaker_name: '小林', uncertain: false, text: '今天没有决定日期。' },
+  ]
+  fixture.questions = [{
+    id: 1, question: '会上关于周五是怎么讲的？',
+    answer: {
+      status: 'answered', sources: fixture.segments,
+      points: [
+        { text: '周五是候选方案。', source_index: 0 },
+        { text: '今天尚未敲定日期。', source_index: 2 },
+        { text: '要到下周才作决定。', source_index: 1 },
+      ],
+    },
+  }]
+}
 const initial = {
   acknowledged: true, meetings: [meeting], recording: null, recording_switches: [],
   processing: null, importing: null, summary_enabled: true, asr_model: 'large_v3_turbo',
@@ -84,6 +108,52 @@ try {
       }
     }, { fixture, initial })
     await page.goto(url.href)
+    if (questions) {
+      const panel = page.getByRole('region', { name: '问这场会议' })
+      const answer = panel.getByRole('list', { name: '整理结果' })
+      await answer.getByText('周五是候选方案。').waitFor()
+      await page.evaluate(() => document.fonts.ready)
+      assert.equal(await answer.getByText('发言人归属不确定').count(), 2)
+      const input = panel.getByRole('textbox', { name: '问题' })
+      const send = panel.getByRole('button', { name: '发送问题' })
+      await input.fill('下次什么时候决定？')
+      assert.ok(await send.isDisabled())
+      const select = panel.getByText('选择转录片段', { exact: true })
+      await select.press('Enter')
+      const choice = panel.getByRole('checkbox', { name: /下周才决定/ })
+      await choice.press('Space')
+      assert.ok(await choice.isChecked())
+      assert.ok(await send.isDisabled())
+      const consent = panel.getByRole('checkbox', { name: /同意将本次问题/ })
+      await consent.press('Space')
+      assert.ok(await send.isEnabled())
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth &&
+        [...document.querySelectorAll('.workspace, .meeting-content, .meeting-questions')]
+          .every(element => element.scrollWidth <= element.clientWidth)))
+      const jump = answer.getByRole('button', { name: '跳到转录 00:00:07' })
+      await panel.getByText('问这场会议', { exact: true }).evaluate(element => element.scrollIntoView({ block: 'start' }))
+      await page.screenshot({ path: join(destination, `Bubo-questions-${width}.png`) })
+      await jump.press('Enter')
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'transcript-1-turn-1')
+      await page.close()
+      continue
+    }
+    if (speechStages) {
+      const processing = page.getByRole('region', { name: '转录与分离' })
+      await processing.getByText('发言人分离失败。').waitFor()
+      await page.evaluate(() => document.fonts.ready)
+      const retry = processing.getByRole('button', { name: '只重试分离' })
+      await retry.focus()
+      assert.ok(await retry.evaluate(element => document.activeElement === element))
+      assert.ok(await processing.getByRole('button', { name: '重新转录' }).isVisible())
+      assert.ok(await page.getByRole('region', { name: '转录稿' }).getByText(fixture.segments[0].text).isVisible())
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth &&
+        [...document.querySelectorAll('.workspace, .meeting-content, .audio-actions')]
+          .every(element => element.scrollWidth <= element.clientWidth)))
+      await page.screenshot({ path: join(destination, `Bubo-speech-stages-${width}.png`) })
+      await page.close()
+      continue
+    }
     if (speakers) {
       const transcript = page.getByRole('region', { name: '转录稿' })
       const manage = transcript.getByRole('link', { name: '管理整场发言人' })

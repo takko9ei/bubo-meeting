@@ -27,11 +27,36 @@ export type Summary = {
   actions: { item: SummaryItem; owner: string | null; due: string | null }[]
   open_questions: SummaryItem[]
 }
+type SpeechStageState = 'pending' | 'completed' | 'failed' | 'cancelled'
+export type SpeechStatus = {
+  asr: SpeechStageState
+  diarization: SpeechStageState | 'protected'
+  has_saved_transcript: boolean
+}
+export type SelectedPassage = Pick<Segment, 'start_ms' | 'end_ms' | 'text'> & { index: number }
+export type QuestionRequest = {
+  request_id: string
+  question: string
+  passages: SelectedPassage[]
+  consent: boolean
+}
+export type MeetingQuestion = {
+  id: number
+  question: string
+  answer: {
+    status: 'answered' | 'insufficient'
+    sources: Segment[]
+    conflicting?: boolean
+    points?: { text: string; source_index: number }[]
+  }
+}
 export type MeetingView = {
   meeting: Meeting
   participants: Participant[]
   segments: Segment[]
   speaker_undo?: Pick<Segment, 'start_ms' | 'end_ms'> | null
+  speech_status?: SpeechStatus | null
+  questions?: MeetingQuestion[]
   notes: { at_ms: number | null; text: string }[]
   summary: Summary | null
   summary_error?: string
@@ -40,6 +65,7 @@ export type MeetingView = {
   speaker_mappings: Record<string, number>
   automatic_speakers: AutomaticSpeaker[]
   audio: { total_duration_ms: number; chunks: unknown[] }
+  audio_health?: 'empty' | 'saved' | 'recovered' | 'unavailable'
 }
 export type InputDevice = { id: string; name: string; is_default: boolean }
 export type Recording = {
@@ -54,7 +80,7 @@ export type Level = InputLevel & { meeting: number }
 export type AudioError = { message: string; microphone: boolean }
 export type Progress = {
   meeting: number
-  stage: 'models' | 'vad' | 'transcribing' | 'diarizing' | 'saving' | 'completed' | 'cancelled' | 'failed'
+  stage: 'models' | 'vad' | 'transcribing' | 'transcript_saved' | 'diarizing' | 'saving' | 'completed' | 'cancelled' | 'failed'
   percent: number
   message: string | null
 }
@@ -123,6 +149,7 @@ export const api = {
   setAsrModel: (model: AsrModel) => invoke('set_asr_model', { model }),
   generateSummary: (meeting: number, onProgress: (stage: SummaryStage) => void) =>
     invoke('generate_summary', { meeting, consent: true, progress: new Channel(onProgress) }),
+  askMeetingQuestion: (meeting: number, request: QuestionRequest) => invoke<void>('ask_meeting_question', { meeting, request }),
   cancelSummary: (meeting: number) => invoke('cancel_summary', { meeting }),
   acceptPrivacy: () => invoke('accept_privacy'),
   listMeetings: () => invoke<Meeting[]>('list_meetings'),
@@ -151,6 +178,8 @@ export const api = {
         fresh,
       },
     }),
+  retryDiarization: (meeting: number, expectedSpeakers: number | null) =>
+    invoke('retry_diarization', { meeting, expectedSpeakers }),
   cancel: (meeting: number) => invoke('cancel_pipeline', { meeting }),
   addParticipant: (meeting: number, name: string) => invoke('add_participant', { meeting, name }),
   renameParticipant: (meeting: number, participant: number, name: string) =>

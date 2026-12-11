@@ -3,6 +3,7 @@ use std::{
     env,
     error::Error,
     path::PathBuf,
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -12,7 +13,7 @@ use bubo_core::{
     export::ExportFormat,
     paths::AppPaths,
     pipeline::{Cancellation, ProgressTracker},
-    speech::{self, SpeechOptions},
+    speech::{SpeechJob, SpeechOptions, SpeechRun},
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -37,7 +38,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Some(count) = args.get(4).and_then(|value| value.to_str()) {
         options.expected_speakers = Some(count.parse()?);
     }
-    let (paths, mut store) = AppPaths::open(&root)?;
+    let (paths, store) = AppPaths::open(&root)?;
     options.model = paths.asr_model()?;
     let preferences = paths.preferences()?;
     preferences.apply_transcription(&mut options.transcription);
@@ -52,11 +53,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         manifest.chunks.len(),
         manifest.total_duration_ms
     );
-    let result = speech::process(
-        &directory,
-        &paths.models,
-        &options,
-        &Cancellation::default(),
+    let store = Mutex::new(store);
+    SpeechJob {
+        store: &store,
+        meeting: meeting.id,
+        directory: &directory,
+        models: &paths.models,
+        cancel: &Cancellation::default(),
+    }
+    .run(
+        SpeechRun::Full(options),
         &mut ProgressTracker::default(),
         |progress| {
             eprintln!(
@@ -67,7 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             )
         },
     )?;
-    result.save(&mut store, meeting.id)?;
+    let mut store = store.into_inner().map_err(|_| "会议数据库暂不可用")?;
     let data = store.meeting_data(meeting.id)?;
     let labels: std::collections::HashSet<_> = data
         .diarization_intervals
