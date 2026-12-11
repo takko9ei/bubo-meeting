@@ -500,6 +500,12 @@ function MeetingPane({
     : importing ? <p className="job-status" role="status">正在导入 WAV…</p>
     : <section className="audio-actions" aria-label="转录与分离">
         <p className="audio-time"><span className="status-dot" />音频已保存 <time>{timestamp(view.audio.total_duration_ms)}</time></p>
+        {!working && view.segments.length > 0 && view.automatic_speakers.length === 1 &&
+          <p className="job-status">
+            分离得到 1 个发言人组。若现场有多人，可先在转录稿中修正归属。
+            {(!speech || speech.diarization === 'completed') && Object.keys(view.speaker_mappings).length === 0 &&
+              '已知实际人数时，可填写「预计人数」后重新处理。'}
+          </p>}
         {working ? <div className="progress">
           <div role="status">{STAGES[progress.stage]} · {progress.percent}%{progress.message && ` · ${progress.message}`}</div>
           <progress value={progress.percent} max={100} aria-label="处理进度" />

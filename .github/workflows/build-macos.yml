@@ -46,6 +46,9 @@ jobs:
         working-directory: apps/desktop
         run: npm test && npm run build
 
+      - name: Check speaker benchmark scoring and fixture rules
+        run: python3 -B -m unittest discover -s tools/verify/speaker-benchmark
+
       - name: Check ASR comparison and environment probe scripts
         run: |
           shellcheck tools/verify/asr-compare/bubo-asr-compare.command tools/verify/bubo-env-probe.command \
