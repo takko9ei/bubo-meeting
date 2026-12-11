@@ -1743,6 +1743,25 @@ mod tests {
             )
             .unwrap();
         store.correct_segment(meeting, 5_500, 7_500, None).unwrap();
+        let notes = vec![Note {
+            at_ms: None,
+            text: "原始会议笔记".into(),
+        }];
+        store.replace_notes(meeting, &notes).unwrap();
+        let summary = Summary {
+            overview: vec![SummaryItem {
+                text: "日期待定。".into(),
+                speaker: None,
+                citations: vec![Citation {
+                    start_ms: 6_000,
+                    end_ms: 7_000,
+                    speaker: None,
+                    verified: true,
+                }],
+            }],
+            ..Summary::default()
+        };
+        store.set_summary(meeting, Some(&summary)).unwrap();
         let baseline = store.meeting_data(meeting).unwrap().words;
         assert_eq!(baseline[0].attribution, Attribution::Auto);
         assert_eq!(baseline[2].speaker, None);
@@ -1789,10 +1808,22 @@ mod tests {
         drop(store);
         let mut reopened =
             Store::open(dir.path().join("bubo.sqlite"), dir.path().join("audio")).unwrap();
+        let reopened_data = reopened.meeting_data(meeting).unwrap();
         assert_eq!(
-            reopened.meeting_data(meeting).unwrap().words[2].speaker,
+            reopened_data.words[2].speaker,
             Some(SpeakerId::Participant(person))
         );
+        assert_eq!(reopened_data.words[..2], baseline[..2]);
+        assert_eq!(reopened_data.notes, notes);
+        let saved_summary: String = reopened
+            .connection
+            .query_row(
+                "SELECT body_json FROM summaries WHERE meeting_id=?1",
+                [meeting],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_summary, serde_json::to_string(&summary).unwrap());
         assert!(reopened.last_segment_correction(meeting).is_none());
     }
 

@@ -149,9 +149,12 @@ export function Transcript({ view, disabled, run }: { view: MeetingView; disable
       <h2 id="transcript-title" tabIndex={-1} ref={heading}>转录稿</h2>
       {view.segments.length > 0 && <a href="#people-title">管理整场发言人</a>}
     </header>
+    {view.segments.length > 0 && <p id="speaker-review-scope" className="muted transcript-review-help">
+      逐段修正会保存并在重开后保留。最近一次逐段修正可在本次打开应用期间撤销。
+    </p>}
     {(feedback || undo) && <div className="speaker-edit-status">
       <span role="status">{feedback || (undo && `最近修正 · ${timestamp(undo.start_ms)}`)}</span>
-      {undo && <button type="button" className="quiet" disabled={disabled} onClick={async () => {
+      {undo && <button type="button" className="quiet" disabled={disabled} aria-describedby="speaker-review-scope" onClick={async () => {
         if (await run(() => api.undoSegmentCorrection(view.meeting.id), true)) {
           heading.current?.focus({ preventScroll: true })
           setFeedback('已恢复这一段原来的发言人。')
@@ -184,7 +187,7 @@ export function Transcript({ view, disabled, run }: { view: MeetingView; disable
             }}>只改这一段</button>}
         </div>
         <p>{segment.text}</p>
-        {overlapping && <small className="muted">时间与邻段重叠，暂不能逐段修正。</small>}
+        {overlapping && <small className="muted">时间与邻段重叠。为保护邻段的归属，暂不能逐段修正。可在手动笔记记录疑问。</small>}
         {editing === index && !overlapping && <form className="segment-editor" id={editorId} onKeyDown={event => {
           if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
             event.preventDefault()

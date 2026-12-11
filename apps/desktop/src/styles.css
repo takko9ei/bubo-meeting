@@ -404,6 +404,7 @@ kbd { display: inline-grid; place-items: center; min-width: 18px; min-height: 18
 .asr-details p { margin: 4px 0 0 16px; overflow-wrap: anywhere; }
 .transcript-heading { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 14px; row-gap: 6px; }
 .transcript-heading a { font-size: .84rem; color: var(--green); text-underline-offset: 3px; }
+.transcript-review-help { font-size: .84rem; margin-top: 6px; }
 .turn-speaker { font-weight: 650; overflow-wrap: anywhere; }
 .turn-speaker.named-speaker { color: var(--speaker-color); }
 .segment-trigger { font-size: .8rem; text-decoration: underline; text-underline-offset: 3px; }
