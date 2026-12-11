@@ -5,7 +5,7 @@ use std::{
     io::{self, Write},
     ops::Range,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Mutex, MutexGuard},
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -25,7 +25,7 @@ use crate::{
         Cancellation, ClipMerger, Progress, ProgressTracker, Stage, restore_chinese_punctuation,
         split_speech,
     },
-    store::{Store, StoreError},
+    store::{SpeechStageState, Store, StoreError},
 };
 
 const THREADS: i32 = 2;
@@ -81,30 +81,21 @@ pub enum SpeechError {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Diarization {
-    pub generation: String,
-    pub intervals: Vec<DiarizationInterval>,
+struct Diarization {
+    intervals: Vec<DiarizationInterval>,
 }
 
-pub struct SpeechResult {
-    pub duration_ms: u64,
-    pub words: Vec<Word>,
-    pub diarization: Diarization,
-    pub glossary: Vec<String>,
+pub enum SpeechRun {
+    Full(SpeechOptions),
+    RetrySeparation(Option<u8>),
 }
 
-impl SpeechResult {
-    pub fn save(self, store: &mut Store, meeting: MeetingId) -> Result<(), SpeechError> {
-        store.apply_pipeline_with_glossary(
-            meeting,
-            self.duration_ms,
-            &self.diarization.generation,
-            self.words,
-            &self.diarization.intervals,
-            &self.glossary,
-        )?;
-        Ok(())
-    }
+pub struct SpeechJob<'a> {
+    pub store: &'a Mutex<Store>,
+    pub meeting: MeetingId,
+    pub directory: &'a Path,
+    pub models: &'a Path,
+    pub cancel: &'a Cancellation,
 }
 
 impl SpeechError {
@@ -187,45 +178,172 @@ pub fn whisper_executable() -> PathBuf {
     PathBuf::from("whisper-cli")
 }
 
-pub fn process(
-    directory: &Path,
+impl SpeechJob<'_> {
+    pub fn run(
+        &self,
+        run: SpeechRun,
+        tracker: &mut ProgressTracker,
+        report: impl Fn(Progress),
+    ) -> Result<(), SpeechError> {
+        let mut progress = |stage, fraction, message| {
+            if let Some(value) = tracker.update(stage, fraction, message) {
+                report(value);
+            }
+        };
+        let (speakers, fresh) = match &run {
+            SpeechRun::Full(options) => (options.expected_speakers, options.fresh),
+            SpeechRun::RetrySeparation(speakers) => (*speakers, false),
+        };
+        if speakers == Some(0) {
+            return Err(SpeechError::Engine("预计说话人数需要大于零"));
+        }
+
+        let (manifest, waveform) = match run {
+            SpeechRun::Full(options) => {
+                self.store()?.start_asr(self.meeting)?;
+                let saved = (|| {
+                    let manifest = recover(self.directory)?;
+                    let pcm = self.read_audio(&manifest)?;
+                    let waveform = normalized(&pcm);
+                    let words = transcribe(
+                        &self.checkpoints(&manifest, fresh),
+                        &pcm,
+                        &waveform,
+                        self.models,
+                        &options,
+                        self.cancel,
+                        &mut progress,
+                    )?;
+                    self.check_audio(&manifest)?;
+                    let mut store = self.store()?;
+                    self.cancel.check()?;
+                    let state = store.save_asr(
+                        self.meeting,
+                        &manifest,
+                        words,
+                        &options.transcription.glossary,
+                    )?;
+                    Ok((manifest, waveform, state))
+                })();
+                match saved {
+                    Ok((manifest, waveform, state)) => {
+                        progress(Stage::TranscriptSaved, 0.0, None);
+                        if state == SpeechStageState::Protected {
+                            return Ok(());
+                        }
+                        (manifest, Some(waveform))
+                    }
+                    Err(error) => {
+                        self.store()?
+                            .finish_asr_without_result(self.meeting, failure_state(&error))?;
+                        return Err(error);
+                    }
+                }
+            }
+            SpeechRun::RetrySeparation(_) => (recover(self.directory)?, None),
+        };
+
+        let input = self.store()?.start_separation(self.meeting, &manifest)?;
+        let result = (|| {
+            let waveform = match waveform {
+                Some(waveform) => waveform,
+                None => normalized(&self.read_audio(&manifest)?),
+            };
+            let result = separate(
+                &self.checkpoints(&manifest, fresh),
+                &waveform,
+                input.has_words,
+                self.models,
+                speakers,
+                self.cancel,
+                &mut progress,
+            )?;
+            progress(Stage::Saving, 0.0, None);
+            self.check_audio(&manifest)?;
+            let mut store = self.store()?;
+            self.cancel.check()?;
+            store.finish_separation(self.meeting, input.revision, Ok(&result.intervals))?;
+            Ok(())
+        })();
+        if let Err(error) = &result {
+            self.store()?.finish_separation(
+                self.meeting,
+                input.revision,
+                Err(failure_state(error)),
+            )?;
+        }
+        result
+    }
+
+    fn store(&self) -> Result<MutexGuard<'_, Store>, SpeechError> {
+        self.store
+            .lock()
+            .map_err(|_| SpeechError::Engine("会议数据库暂不可用"))
+    }
+
+    fn checkpoints<'a>(&self, manifest: &'a AudioManifest, fresh: bool) -> Checkpoints<'a> {
+        Checkpoints {
+            directory: self.directory.join("pipeline-v1"),
+            audio: manifest,
+            fresh,
+        }
+    }
+
+    fn read_audio(&self, manifest: &AudioManifest) -> Result<Vec<i16>, SpeechError> {
+        self.cancel.check()?;
+        let count = manifest
+            .chunks
+            .iter()
+            .map(|chunk| chunk.samples as usize)
+            .sum::<usize>();
+        if count == 0 {
+            return Err(SpeechError::Engine("会议没有可处理的音频"));
+        }
+        if count > i32::MAX as usize {
+            return Err(SpeechError::Engine("音频超过 sherpa-onnx 支持的样本数"));
+        }
+        let mut pcm = Vec::with_capacity(count);
+        for chunk in &manifest.chunks {
+            self.cancel.check()?;
+            pcm.extend(read_chunk(&self.directory.join(&chunk.file))?);
+        }
+        Ok(pcm)
+    }
+
+    fn check_audio(&self, manifest: &AudioManifest) -> Result<(), SpeechError> {
+        self.cancel.check()?;
+        if recover(self.directory)? != *manifest {
+            return Err(SpeechError::Engine("处理期间会议音频发生变化，请重新转录"));
+        }
+        Ok(())
+    }
+}
+
+fn failure_state(error: &SpeechError) -> SpeechStageState {
+    if error.cancelled() {
+        SpeechStageState::Cancelled
+    } else {
+        SpeechStageState::Failed
+    }
+}
+
+fn normalized(pcm: &[i16]) -> Vec<f32> {
+    pcm.iter()
+        .map(|&sample| f32::from(sample) / 32768.0)
+        .collect()
+}
+
+type ReportStage<'a> = dyn FnMut(Stage, f32, Option<String>) + 'a;
+
+fn transcribe(
+    checkpoints: &Checkpoints<'_>,
+    pcm: &[i16],
+    waveform: &[f32],
     models: &Path,
     options: &SpeechOptions,
     cancel: &Cancellation,
-    tracker: &mut ProgressTracker,
-    report: impl Fn(Progress),
-) -> Result<SpeechResult, SpeechError> {
-    let mut progress = |stage, fraction, message| {
-        if let Some(value) = tracker.update(stage, fraction, message) {
-            report(value);
-        }
-    };
-    if options.expected_speakers == Some(0) {
-        return Err(SpeechError::Engine("预计说话人数需要大于零"));
-    }
-    cancel.check()?;
-    let manifest = recover(directory)?;
-    let count: usize = manifest
-        .chunks
-        .iter()
-        .map(|chunk| chunk.samples as usize)
-        .sum();
-    if count == 0 {
-        return Err(SpeechError::Engine("会议没有可处理的音频"));
-    }
-    if count > i32::MAX as usize {
-        return Err(SpeechError::Engine("音频超过 sherpa-onnx 支持的样本数"));
-    }
-    let mut pcm = Vec::with_capacity(count);
-    for chunk in &manifest.chunks {
-        cancel.check()?;
-        pcm.extend(read_chunk(&directory.join(&chunk.file))?);
-    }
-    let checkpoints = Checkpoints {
-        directory: directory.join("pipeline-v1"),
-        audio: &manifest,
-        fresh: options.fresh,
-    };
+    progress: &mut ReportStage<'_>,
+) -> Result<Vec<Word>, SpeechError> {
     let cached_clips: Option<Vec<Range<usize>>> = checkpoints.load("vad.json", &());
     let asr_options = AsrCheckpointOptions {
         transcription: options.transcription.clone(),
@@ -264,14 +382,10 @@ pub fn process(
     };
 
     progress(Stage::Vad, 0.0, None);
-    let waveform: Vec<f32> = pcm
-        .iter()
-        .map(|&sample| f32::from(sample) / 32768.0)
-        .collect();
     let clips = match (cached_clips, vad_model) {
         (Some(clips), _) => clips,
         (_, Some(model)) => {
-            let clips = split_speech(speech_regions(&waveform, &model, cancel, |fraction| {
+            let clips = split_speech(speech_regions(waveform, &model, cancel, |fraction| {
                 progress(Stage::Vad, fraction, None);
             })?);
             checkpoints.save("vad.json", &(), &clips)?;
@@ -321,43 +435,6 @@ pub fn process(
         }
         _ => return Err(SpeechError::Engine("缺少转录模型")),
     };
-    drop(pcm);
-
-    cancel.check()?;
-    progress(Stage::Diarizing, 0.0, None);
-    let diarization = match checkpoints.load("diarization.json", &options.expected_speakers) {
-        Some(result) => result,
-        None => {
-            let intervals = if clips.is_empty() {
-                Vec::new()
-            } else {
-                progress(Stage::Diarizing, 0.0, Some("准备说话人分离模型".into()));
-                let segmentation = SEGMENTATION.ensure(models, cancel)?;
-                let embedding = EMBEDDING.ensure(models, cancel)?;
-                progress(Stage::Diarizing, 0.2, None);
-                diarize(
-                    &waveform,
-                    &segmentation,
-                    &embedding,
-                    options.expected_speakers,
-                    cancel,
-                )?
-            };
-            let generation = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-                .to_string();
-            let result = Diarization {
-                generation,
-                intervals,
-            };
-            checkpoints.save("diarization.json", &options.expected_speakers, &result)?;
-            result
-        }
-    };
-    cancel.check()?;
-    progress(Stage::Saving, 0.0, None);
     let (mut words, chinese): (Vec<_>, Vec<_>) = transcription.into_iter().unzip();
     if options.restore_punctuation {
         let mut offset = 0;
@@ -369,17 +446,404 @@ pub fn process(
             offset = end;
         }
     }
-    Ok(SpeechResult {
-        duration_ms: manifest.total_duration_ms,
-        words,
-        diarization,
-        glossary: options.transcription.glossary.clone(),
-    })
+    Ok(words)
+}
+
+fn separate(
+    checkpoints: &Checkpoints<'_>,
+    waveform: &[f32],
+    has_words: bool,
+    models: &Path,
+    speakers: Option<u8>,
+    cancel: &Cancellation,
+    progress: &mut ReportStage<'_>,
+) -> Result<Diarization, SpeechError> {
+    progress(Stage::Diarizing, 0.0, None);
+    cancel.check()?;
+    if has_words && let Some(result) = checkpoints.load("diarization.json", &speakers) {
+        return Ok(result);
+    }
+    let intervals = if has_words {
+        progress(Stage::Diarizing, 0.0, Some("准备说话人分离模型".into()));
+        let segmentation = SEGMENTATION.ensure(models, cancel)?;
+        let embedding = EMBEDDING.ensure(models, cancel)?;
+        progress(Stage::Diarizing, 0.2, None);
+        diarize(waveform, &segmentation, &embedding, speakers, cancel)?
+    } else {
+        Vec::new()
+    };
+    cancel.check()?;
+    let result = Diarization { intervals };
+    checkpoints.save("diarization.json", &speakers, &result)?;
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::{
+        PcmSink,
+        audio::WavChunkWriter,
+        model::{Note, SpeakerId, Summary, SummaryItem},
+        store::SpeechStatus,
+    };
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        directory: PathBuf,
+        manifest: AudioManifest,
+        meeting: MeetingId,
+    }
+
+    impl Fixture {
+        fn new() -> (Self, Mutex<Store>) {
+            let root = tempfile::tempdir().unwrap();
+            let mut store =
+                Store::open(root.path().join("bubo.sqlite"), root.path().join("audio")).unwrap();
+            let meeting = store.create_meeting("合成验收", 0).unwrap().id;
+            let directory = store.meeting_directory(meeting).unwrap();
+            let mut writer = WavChunkWriter::create(&directory).unwrap();
+            writer
+                .write_pcm(&vec![0; 9 * SAMPLE_RATE as usize])
+                .unwrap();
+            writer.finish().unwrap();
+            let manifest = recover(&directory).unwrap();
+            fs::write(root.path().join("invalid-models"), b"file, not a directory").unwrap();
+            let fixture = Self {
+                root,
+                directory,
+                manifest,
+                meeting,
+            };
+            fixture.seed_asr();
+            store
+                .replace_notes(
+                    meeting,
+                    &[Note {
+                        at_ms: Some(5_000),
+                        text: "保留这条笔记".into(),
+                    }],
+                )
+                .unwrap();
+            (fixture, Mutex::new(store))
+        }
+
+        fn checkpoints(&self) -> Checkpoints<'_> {
+            Checkpoints {
+                directory: self.directory.join("pipeline-v1"),
+                audio: &self.manifest,
+                fresh: false,
+            }
+        }
+
+        fn seed_asr(&self) {
+            let cache = self.checkpoints();
+            cache
+                .save("vad.json", &(), &vec![0..SAMPLE_RATE as usize])
+                .unwrap();
+            cache
+                .save(
+                    "asr.json",
+                    &AsrCheckpointOptions {
+                        transcription: TranscribeOptions::default(),
+                        model: AsrModel::default(),
+                    },
+                    &vec![
+                        (Word::new("甲发言", 0, 1_000), false),
+                        (Word::new("人工修正", 2_500, 3_500), false),
+                        (Word::new("自动归属", 5_000, 6_000), false),
+                        (Word::new("明确未知", 7_500, 8_500), false),
+                    ],
+                )
+                .unwrap();
+        }
+
+        fn seed_separation(&self, speakers: Option<u8>) {
+            self.checkpoints()
+                .save(
+                    "diarization.json",
+                    &speakers,
+                    &Diarization {
+                        intervals: vec![DiarizationInterval {
+                            speaker_label: "speaker_00".into(),
+                            start_ms: 0,
+                            end_ms: 9_000,
+                            confidence: None,
+                        }],
+                    },
+                )
+                .unwrap();
+        }
+
+        fn run(
+            &self,
+            store: &Mutex<Store>,
+            run: SpeechRun,
+            cancel: &Cancellation,
+            report: impl Fn(Progress),
+        ) -> Result<(), SpeechError> {
+            SpeechJob {
+                store,
+                meeting: self.meeting,
+                directory: &self.directory,
+                models: &self.root.path().join("invalid-models"),
+                cancel,
+            }
+            .run(run, &mut ProgressTracker::default(), report)
+        }
+    }
+
+    #[test]
+    fn diarization_fault_saves_asr_and_retry_after_reopen_preserves_human_edits() {
+        let (fixture, store) = Fixture::new();
+        let id = fixture.meeting;
+        let original_audio =
+            fs::read(fixture.directory.join(&fixture.manifest.chunks[0].file)).unwrap();
+        let status =
+            |store: &Mutex<Store>| store.lock().unwrap().speech_status(id).unwrap().unwrap();
+        let person = {
+            let store = store.lock().unwrap();
+            let person = store.add_participant(id, "甲", "#536a48", Some(1)).unwrap();
+            store.record_speaker_switch(id, 0, Some(person.id)).unwrap();
+            store.record_speaker_switch(id, 1_100, None).unwrap();
+            person.id
+        };
+        let error = fixture
+            .run(
+                &store,
+                SpeechRun::Full(SpeechOptions::default()),
+                &Cancellation::default(),
+                |value| {
+                    if value.stage == Stage::TranscriptSaved {
+                        assert_eq!(status(&store).asr, SpeechStageState::Completed);
+                        assert_eq!(status(&store).diarization, SpeechStageState::Pending);
+                        assert_eq!(
+                            store.lock().unwrap().meeting_data(id).unwrap().words.len(),
+                            4
+                        );
+                    }
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(error, SpeechError::Io(_)));
+        assert_eq!(status(&store).diarization, SpeechStageState::Failed);
+        drop(store);
+
+        let mut reopened = Store::open(
+            fixture.root.path().join("bubo.sqlite"),
+            fixture.root.path().join("audio"),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.speech_status(id).unwrap().unwrap().diarization,
+            SpeechStageState::Failed
+        );
+        let before = reopened.meeting_data(id).unwrap();
+        assert_eq!(
+            before.words[0].speaker,
+            Some(SpeakerId::Participant(person))
+        );
+        assert!(before.diarization_intervals.is_empty());
+        reopened
+            .correct_transcript_segment(id, 2_500, 3_500, Some(person))
+            .unwrap();
+        reopened
+            .correct_transcript_segment(id, 7_500, 8_500, None)
+            .unwrap();
+        let summary = Summary {
+            overview: vec![SummaryItem {
+                text: "已有纪要".into(),
+                speaker: None,
+                citations: vec![],
+            }],
+            ..Summary::default()
+        };
+        reopened.set_summary(id, Some(&summary)).unwrap();
+        let reopened = Mutex::new(reopened);
+
+        fs::remove_file(fixture.checkpoints().directory.join("asr.json")).unwrap();
+        fs::remove_file(fixture.checkpoints().directory.join("vad.json")).unwrap();
+        fixture.seed_separation(Some(2));
+        let cancel = Cancellation::default();
+        let outcome = fixture.run(
+            &reopened,
+            SpeechRun::RetrySeparation(Some(2)),
+            &cancel,
+            |value| {
+                assert!(!matches!(
+                    value.stage,
+                    Stage::Vad | Stage::Transcribing | Stage::TranscriptSaved
+                ));
+                if value.stage == Stage::Saving {
+                    cancel.cancel();
+                }
+            },
+        );
+        assert!(outcome.unwrap_err().cancelled());
+        assert_eq!(status(&reopened).diarization, SpeechStageState::Cancelled);
+        assert!(
+            reopened
+                .lock()
+                .unwrap()
+                .meeting_data(id)
+                .unwrap()
+                .diarization_intervals
+                .is_empty()
+        );
+
+        fixture
+            .run(
+                &reopened,
+                SpeechRun::RetrySeparation(Some(2)),
+                &Cancellation::default(),
+                |value| {
+                    assert!(!matches!(
+                        value.stage,
+                        Stage::Vad | Stage::Transcribing | Stage::TranscriptSaved
+                    ));
+                },
+            )
+            .unwrap();
+        assert_eq!(status(&reopened).diarization, SpeechStageState::Completed);
+        let after = reopened.lock().unwrap().meeting_data(id).unwrap();
+        assert_eq!(after.notes, before.notes);
+        assert_eq!(after.summary, Some(summary));
+        assert_eq!(after.words[0].speaker, Some(SpeakerId::Participant(person)));
+        assert_eq!(after.words[1].speaker, Some(SpeakerId::Participant(person)));
+        assert_eq!(
+            after.words[2].speaker,
+            Some(SpeakerId::Label("speaker_00".into()))
+        );
+        assert_eq!(after.words[3].speaker, None);
+        assert!(
+            before
+                .words
+                .iter()
+                .zip(after.words.iter())
+                .all(|(old, new)| (&old.text, old.start_ms, old.end_ms)
+                    == (&new.text, new.start_ms, new.end_ms))
+        );
+        assert_eq!(recover(&fixture.directory).unwrap(), fixture.manifest);
+        assert_eq!(
+            fs::read(fixture.directory.join(&fixture.manifest.chunks[0].file)).unwrap(),
+            original_audio
+        );
+        assert!(!fixture.checkpoints().directory.join("asr.json").exists());
+    }
+
+    #[test]
+    fn replacing_the_transcript_while_separating_discards_the_stale_result() {
+        let (fixture, store) = Fixture::new();
+        fixture.seed_separation(None);
+        let outcome = fixture.run(
+            &store,
+            SpeechRun::Full(SpeechOptions::default()),
+            &Cancellation::default(),
+            |value| {
+                if value.stage == Stage::Saving {
+                    store
+                        .lock()
+                        .unwrap()
+                        .replace_transcript(
+                            fixture.meeting,
+                            vec![Word::new("较新的转录", 0, 1_000)],
+                        )
+                        .unwrap();
+                }
+            },
+        );
+        assert!(outcome.unwrap_err().to_string().contains("转录已经更新"));
+        let mut store = store.lock().unwrap();
+        let data = store.meeting_data(fixture.meeting).unwrap();
+        assert_eq!(data.words[0].text, "较新的转录");
+        assert!(data.diarization_intervals.is_empty());
+        assert!(store.speech_status(fixture.meeting).unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_named_groups_are_preserved_and_failed_retranscription_keeps_saved_words() {
+        let (fixture, store) = Fixture::new();
+        let id = fixture.meeting;
+        {
+            let mut store = store.lock().unwrap();
+            store
+                .apply_pipeline(
+                    id,
+                    9_000,
+                    "legacy",
+                    vec![Word::new("旧转录", 0, 500)],
+                    &[DiarizationInterval {
+                        speaker_label: "speaker_00".into(),
+                        start_ms: 0,
+                        end_ms: 9_000,
+                        confidence: None,
+                    }],
+                )
+                .unwrap();
+            store.rename_speaker(id, "speaker_00", "既有分组").unwrap();
+            assert!(store.speech_status(id).unwrap().is_none());
+        }
+        assert!(
+            fixture
+                .run(
+                    &store,
+                    SpeechRun::RetrySeparation(None),
+                    &Cancellation::default(),
+                    |_| {}
+                )
+                .is_err()
+        );
+        fixture
+            .run(
+                &store,
+                SpeechRun::Full(SpeechOptions::default()),
+                &Cancellation::default(),
+                |value| {
+                    assert_ne!(value.stage, Stage::Diarizing);
+                },
+            )
+            .unwrap();
+        let saved = store.lock().unwrap().meeting_data(id).unwrap();
+        assert_eq!(saved.words.len(), 4);
+        assert_eq!(saved.participants[0].name, "既有分组");
+        assert!(saved.speaker_mappings.contains_key("speaker_00"));
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .speech_status(id)
+                .unwrap()
+                .unwrap()
+                .diarization,
+            SpeechStageState::Protected
+        );
+
+        let options = SpeechOptions {
+            fresh: true,
+            ..Default::default()
+        };
+        assert!(
+            fixture
+                .run(
+                    &store,
+                    SpeechRun::Full(options),
+                    &Cancellation::default(),
+                    |_| {}
+                )
+                .is_err()
+        );
+        let mut store = store.lock().unwrap();
+        assert_eq!(
+            store.speech_status(id).unwrap().unwrap(),
+            SpeechStatus {
+                asr: SpeechStageState::Failed,
+                diarization: SpeechStageState::Protected,
+                has_saved_transcript: true,
+            }
+        );
+        assert_eq!(store.meeting_data(id).unwrap().words, saved.words);
+    }
 
     #[test]
     fn changing_models_invalidates_only_the_asr_checkpoint() {

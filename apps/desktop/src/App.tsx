@@ -14,7 +14,7 @@ type SummaryJob = { meeting: number; started: number; stage: SummaryStage | null
 
 const STAGES = {
   models: '准备本地模型', vad: '检测语音片段', transcribing: '正在转录', diarizing: '正在分离说话人',
-  saving: '保存转录稿', completed: '处理完成', cancelled: '已取消处理', failed: '处理失败',
+  transcript_saved: '转录已保存', saving: '保存发言人归属', completed: '处理完成', cancelled: '已取消处理', failed: '处理失败',
 }
 const terminal = (progress: Progress) => ['completed', 'cancelled', 'failed'].includes(progress.stage)
 const date = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium' })
@@ -76,7 +76,7 @@ export function App() {
       listen<Progress>('pipeline-progress', ({ payload }) => {
         if (!live) return
         setProgress(payload)
-        if (terminal(payload)) refresh()
+        if (terminal(payload) || payload.stage === 'transcript_saved') refresh()
       }),
     ]
     void Promise.all(subscriptions).then(() => api.bootstrap()).then(initial => {
@@ -429,6 +429,23 @@ function MeetingPane({
   const audio = view.audio.chunks.length > 0
   const working = progress !== null && !terminal(progress)
   const protectedMeeting = working || recording !== null || importing
+  const speech = view.speech_status
+  const retrySeparation = speech?.has_saved_transcript &&
+    speech.diarization !== 'completed' && speech.diarization !== 'protected'
+  const earlierTranscript = speech?.has_saved_transcript || view.segments.length > 0
+  const asrMessage = {
+    pending: '上次转录未完成',
+    failed: '上次转录失败',
+    cancelled: '上次转录已取消',
+    completed: view.segments.length === 0 ? '转录已保存，但没有识别到可显示的语音' : '转录已保存',
+  }
+  const speakerMessage = {
+    pending: '发言人分离未完成',
+    failed: '发言人分离失败',
+    cancelled: '发言人分离已取消',
+    protected: '已保留你命名、指派或合并的发言人分组',
+    completed: '发言人分离已完成',
+  }
   const header = <header className="meeting-header">
       <time dateTime={new Date(view.meeting.created_at_ms).toISOString()}>{date.format(view.meeting.created_at_ms)}</time>
       {renaming ?
@@ -473,6 +490,13 @@ function MeetingPane({
             <summary>处理详情</summary>
             <p>ASR 模型 · {ASR_MODELS[asrModel]}</p>
           </details>
+          {speech && <div className="speech-status">
+            <p>{asrMessage[speech.asr]}{speech.asr !== 'completed' && earlierTranscript && '，先前保存的转录仍可使用'}。</p>
+            {speech.has_saved_transcript && <p>{speakerMessage[speech.diarization]}。</p>}
+            {retrySeparation && <p className="muted">
+              可以先阅读转录、修正发言人或保存笔记。只重试分离会使用已保存的转录，可能更新自动归属，并保留人工修正、笔记和已保存的纪要。
+            </p>}
+          </div>}
           {progress && <p className={progress.stage === 'failed' ? 'job-error' : 'job-status'}
             role={progress.stage === 'failed' ? 'alert' : 'status'}>
             {STAGES[progress.stage]}{progress.message && ` · ${progress.message}`}
@@ -480,14 +504,20 @@ function MeetingPane({
           <form className="process-form" onSubmit={event => {
             event.preventDefault()
             setCancelling(false)
-            void run(() => api.process(meeting, language, speakers ? Number(speakers) : null, fresh))
+            const count = speakers ? Number(speakers) : null
+            const submitter = (event.nativeEvent as SubmitEvent).submitter
+            void run(() => submitter?.getAttribute('value') === 'separation'
+              ? api.retryDiarization(meeting, count)
+              : api.process(meeting, language, count, fresh))
           }}>
             <label>语言<select value={language} onChange={event => setLanguage(event.target.value)}>
               <option value="auto">自动检测</option><option value="zh">中文</option><option value="ja">日文</option><option value="en">英文</option>
             </select></label>
             <label>预计人数<input type="number" min={1} max={255} placeholder="自动" value={speakers} onChange={event => setSpeakers(event.target.value)} /></label>
-            <button className="primary" disabled={pending || busy}>
-              {progress?.stage === 'failed' || progress?.stage === 'cancelled' ? '重试处理' : view.segments.length ? '重新处理' : '开始转录'}
+            {retrySeparation && <button className="primary" type="submit" value="separation" disabled={pending || busy}>只重试分离</button>}
+            <button className={retrySeparation ? 'quiet' : 'primary'} type="submit" disabled={pending || busy}>
+              {retrySeparation ? '重新转录' : progress?.stage === 'failed' || progress?.stage === 'cancelled' ? '重试处理' :
+                earlierTranscript ? '重新处理' : '开始转录'}
             </button>
             {(view.segments.length > 0 || progress?.stage === 'failed' || progress?.stage === 'cancelled') &&
               <label className="checkbox"><input type="checkbox" checked={fresh} onChange={event => setFresh(event.target.checked)} />从头处理</label>}

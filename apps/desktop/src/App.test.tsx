@@ -684,6 +684,56 @@ describe('Bubo Meeting', () => {
     expect(invoke).toHaveBeenCalledWith('export_meeting', { meeting: 17, format: 'markdown' })
   })
 
+  it('opens saved transcript after separation fails, keeps editing available, and retries only separation', async () => {
+    view.audio = { chunks: [{}], total_duration_ms: 9000 }
+    view.segments = [segment]
+    view.speech_status = { asr: 'completed', diarization: 'failed', has_saved_transcript: true }
+    view.notes = [{ at_ms: null, text: '保留旧笔记' }]
+    render(<App />)
+
+    const processing = await screen.findByRole('region', { name: '转录与分离' })
+    expect(within(processing).getByText('转录已保存。')).toBeTruthy()
+    expect(within(processing).getByText('发言人分离失败。')).toBeTruthy()
+    expect(within(processing).getByText(/保留人工修正、笔记和已保存的纪要/)).toBeTruthy()
+    const transcript = screen.getByRole('region', { name: '转录稿' })
+    expect(within(transcript).getByText(segment.text)).toBeTruthy()
+    expect((within(transcript).getByRole('button', { name: /只改这一段/ }) as HTMLButtonElement).disabled).toBe(false)
+    const note = screen.getByRole('textbox', { name: '手动笔记' })
+    expect((note as HTMLTextAreaElement).value).toBe('保留旧笔记')
+    fireEvent.change(note, { target: { value: '保留后更新笔记' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存笔记' }))
+    expect(invoke).toHaveBeenCalledWith('save_notes', { meeting: 17, text: '保留后更新笔记' })
+
+    const retry = within(processing).getByRole('button', { name: '只重试分离' }) as HTMLButtonElement
+    await waitFor(() => expect(retry.disabled).toBe(false))
+    fireEvent.change(within(processing).getByLabelText('预计人数'), { target: { value: '2' } })
+    fireEvent.click(retry)
+    expect(invoke).toHaveBeenCalledWith('retry_diarization', { meeting: 17, expectedSpeakers: 2 })
+    expect(invoke).not.toHaveBeenCalledWith('start_pipeline', expect.anything())
+
+    view = { ...view, speech_status: { ...view.speech_status, diarization: 'completed' } }
+    act(() => events.get('pipeline-progress')?.({ payload: { meeting: 17, stage: 'completed', percent: 100, message: null } }))
+    expect(await within(processing).findByText('发言人分离已完成。')).toBeTruthy()
+    expect(within(processing).queryByRole('button', { name: '只重试分离' })).toBeNull()
+  })
+
+  it('refreshes the saved transcript while the first separation job is still running', async () => {
+    view.audio = { chunks: [{}], total_duration_ms: 9000 }
+    render(<App />)
+    const transcript = await screen.findByRole('region', { name: '转录稿' })
+    expect(within(transcript).queryByText(segment.text)).toBeNull()
+    view = {
+      ...view, segments: [segment],
+      speech_status: { asr: 'completed', diarization: 'pending', has_saved_transcript: true },
+    }
+    act(() => {
+      events.get('pipeline-progress')?.({ payload: { meeting: 17, stage: 'transcript_saved', percent: 72, message: null } })
+      events.get('pipeline-progress')?.({ payload: { meeting: 17, stage: 'diarizing', percent: 72, message: null } })
+    })
+    expect(await within(transcript).findByText(segment.text)).toBeTruthy()
+    expect(screen.getByRole('button', { name: '取消处理' })).toBeTruthy()
+  })
+
   it('offers system settings when the default microphone fails to open or a running stream stays silent', async () => {
     const fallback = vi.mocked(invoke).getMockImplementation()!
     vi.mocked(invoke).mockImplementation(async (command, args) => {

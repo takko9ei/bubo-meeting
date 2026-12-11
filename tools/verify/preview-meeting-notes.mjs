@@ -9,6 +9,7 @@ const { chromium } = await import(
 )
 const destination = resolve(process.argv[2] ?? '/tmp/bubo-notes-preview')
 const speakers = process.argv.includes('--speakers')
+const speechStages = process.argv.includes('--speech-stages')
 await mkdir(destination, { recursive: true })
 
 const meeting = { id: 1, title: '社区展览设计会', created_at_ms: Date.UTC(2026, 11, 10, 2), title_source: 'manual' }
@@ -45,6 +46,10 @@ if (speakers) {
   ]
   fixture.segments[0] = { ...fixture.segments[0], speaker: 'speaker_00', speaker_name: '说话人 A' }
   fixture.segments[1] = { ...fixture.segments[1], speaker: 'speaker_01', speaker_name: '说话人 B', uncertain: true }
+  fixture.summary = null
+}
+if (speechStages) {
+  fixture.speech_status = { asr: 'completed', diarization: 'failed', has_saved_transcript: true }
   fixture.summary = null
 }
 const initial = {
@@ -84,6 +89,22 @@ try {
       }
     }, { fixture, initial })
     await page.goto(url.href)
+    if (speechStages) {
+      const processing = page.getByRole('region', { name: '转录与分离' })
+      await processing.getByText('发言人分离失败。').waitFor()
+      await page.evaluate(() => document.fonts.ready)
+      const retry = processing.getByRole('button', { name: '只重试分离' })
+      await retry.focus()
+      assert.ok(await retry.evaluate(element => document.activeElement === element))
+      assert.ok(await processing.getByRole('button', { name: '重新转录' }).isVisible())
+      assert.ok(await page.getByRole('region', { name: '转录稿' }).getByText(fixture.segments[0].text).isVisible())
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth &&
+        [...document.querySelectorAll('.workspace, .meeting-content, .audio-actions')]
+          .every(element => element.scrollWidth <= element.clientWidth)))
+      await page.screenshot({ path: join(destination, `Bubo-speech-stages-${width}.png`) })
+      await page.close()
+      continue
+    }
     if (speakers) {
       const transcript = page.getByRole('region', { name: '转录稿' })
       const manage = transcript.getByRole('link', { name: '管理整场发言人' })
