@@ -8,15 +8,16 @@ use std::{
 
 use bubo_core::{
     asr::AsrModel,
-    audio::{self, AudioManifest},
+    audio::{self, AudioManifest, RecordingHealth},
     capture::{self, CaptureControl, CaptureError, CaptureEvent, CaptureHandle, InputDevice},
     export::{self, ExportFormat, TranscriptSegment},
     model::{Meeting, MeetingId, Note, Participant, ParticipantId, RecordingSwitch},
     paths::{AppPaths, Preferences},
     pipeline::{Cancellation, Progress, ProgressTracker, Stage},
+    question::{MeetingQuestion, QuestionRequest},
     recording::{Level, RecordingState},
-    speech::{self, SpeechError, SpeechOptions},
-    store::{ExportRecord, MeetingData, SPEAKER_COLORS, SegmentRange, Store},
+    speech::{SpeechJob, SpeechOptions, SpeechRun},
+    store::{ExportRecord, MeetingData, SPEAKER_COLORS, SegmentRange, SpeechStatus, Store},
     summary::{CodexStatus, SummaryError, SummaryStage},
 };
 use serde::Serialize;
@@ -32,14 +33,21 @@ pub struct Desktop {
 #[derive(Default)]
 pub struct Activity {
     recording: Option<(MeetingId, CaptureHandle)>,
+    starting_recording: Option<MeetingId>,
     testing_microphone: bool,
     processing: Option<Processing>,
     importing: Option<MeetingId>,
     summarizing: Option<Summarizing>,
+    questioning: Option<Questioning>,
     probing_codex: bool,
 }
 
 struct Summarizing {
+    meeting: MeetingId,
+    cancel: Arc<Cancellation>,
+}
+
+struct Questioning {
     meeting: MeetingId,
     cancel: Arc<Cancellation>,
 }
@@ -127,8 +135,11 @@ pub struct MeetingView {
     data: MeetingData,
     segments: Vec<TranscriptSegment>,
     speaker_undo: Option<SegmentRange>,
+    speech_status: Option<SpeechStatus>,
+    questions: Vec<MeetingQuestion>,
     automatic_speakers: Vec<AutomaticSpeaker>,
     audio: AudioManifest,
+    audio_health: RecordingHealth,
     summary_error_detail: Option<String>,
 }
 
@@ -167,6 +178,9 @@ impl Desktop {
             if let Some(job) = &activity.summarizing {
                 job.cancel.cancel();
             }
+            if let Some(job) = &activity.questioning {
+                job.cancel.cancel();
+            }
             let recording = activity.recording.take();
             drop(activity);
             drop(recording);
@@ -190,6 +204,7 @@ impl Activity {
             return Err("请等待麦克风测试结束".into());
         }
         if self.recording_status().is_some()
+            || self.starting_recording.is_some()
             || self.processing.is_some()
             || self.importing.is_some()
         {
@@ -202,6 +217,7 @@ impl Activity {
         if self
             .recording_status()
             .is_some_and(|active| active.meeting == meeting)
+            || self.starting_recording == Some(meeting)
             || self
                 .processing
                 .as_ref()
@@ -209,6 +225,10 @@ impl Activity {
             || self.importing == Some(meeting)
             || self
                 .summarizing
+                .as_ref()
+                .is_some_and(|job| job.meeting == meeting)
+            || self
+                .questioning
                 .as_ref()
                 .is_some_and(|job| job.meeting == meeting)
         {
@@ -321,7 +341,10 @@ pub async fn reprobe_codex(app: AppHandle, progress: Channel<SummaryStage>) -> R
         let state = app.state::<Desktop>();
         let codex = {
             let mut activity = state.activity()?;
-            if activity.summarizing.is_some() || activity.probing_codex {
+            if activity.summarizing.is_some()
+                || activity.questioning.is_some()
+                || activity.probing_codex
+            {
                 return Err("Codex 正在运行，请稍后重新探测".into());
             }
             let codex = state.paths.codex().map_err(display)?;
@@ -392,8 +415,8 @@ pub async fn generate_summary(
         let (snapshot, codex) = {
             let mut activity = state.activity()?;
             activity.require_meeting_idle(meeting)?;
-            if activity.summarizing.is_some() {
-                return Err("另一份纪要正在生成，请稍后重试".into());
+            if activity.summarizing.is_some() || activity.questioning.is_some() {
+                return Err("Codex 正在处理另一条请求，请稍后重试".into());
             }
             if activity.probing_codex {
                 return Err("正在探测 Codex 连接方式，请稍后生成纪要".into());
@@ -443,6 +466,60 @@ pub async fn generate_summary(
 }
 
 #[tauri::command]
+pub async fn ask_meeting_question(
+    app: AppHandle,
+    meeting: MeetingId,
+    request: QuestionRequest,
+) -> Result<()> {
+    if !request.consent {
+        return Err("请先确认本次问题与所选转录可发送给 Codex".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let cancel = Arc::new(Cancellation::default());
+        let (prepared, codex) = {
+            let mut activity = state.activity()?;
+            activity.require_meeting_idle(meeting)?;
+            if activity.questioning.is_some()
+                || activity.summarizing.is_some()
+                || activity.probing_codex
+            {
+                return Err("Codex 正在处理另一条请求，请稍后重试".into());
+            }
+            let mut store = state.store()?;
+            if store
+                .question_saved(meeting, &request.request_id)
+                .map_err(display)?
+            {
+                return Ok(());
+            }
+            let data = store.meeting_data(meeting).map_err(display)?;
+            let prepared = request
+                .authorize(&export::transcript(&data))
+                .map_err(display)?;
+            let codex = state.paths.codex().map_err(display)?;
+            activity.questioning = Some(Questioning {
+                meeting,
+                cancel: Arc::clone(&cancel),
+            });
+            (prepared, codex)
+        };
+
+        let answer = codex.answer_meeting_question(&prepared, &cancel);
+        let mut activity = state.activity()?;
+        activity.questioning = None;
+        let answer = answer.map_err(display)?;
+        cancel.check().map_err(display)?;
+        state
+            .store()?
+            .save_meeting_question(meeting, &prepared, &answer)
+            .map_err(display)
+    })
+    .await
+    .map_err(display)?
+}
+
+#[tauri::command]
 pub fn cancel_summary(state: State<'_, Desktop>, meeting: MeetingId) -> Result<()> {
     let activity = state.activity()?;
     if let Some(job) = &activity.summarizing
@@ -468,10 +545,12 @@ pub fn open_meeting(state: State<'_, Desktop>, meeting: MeetingId) -> Result<Mee
     let activity = state.activity()?;
     let mut store = state.store()?;
     let directory = store.meeting_directory(meeting).map_err(display)?;
-    let audio = audio_status(&directory)?;
-    if activity
-        .recording_status()
-        .is_none_or(|active| active.meeting != meeting)
+    let (audio, audio_health) = audio::inspect_recording(&directory).map_err(display)?;
+    if !audio.chunks.is_empty()
+        && activity.starting_recording != Some(meeting)
+        && activity
+            .recording_status()
+            .is_none_or(|active| active.meeting != meeting)
     {
         store
             .finalize_recording_marks(meeting, audio.total_duration_ms)
@@ -494,8 +573,11 @@ pub fn open_meeting(state: State<'_, Desktop>, meeting: MeetingId) -> Result<Mee
         data,
         segments,
         speaker_undo: store.last_segment_correction(meeting),
+        speech_status: store.speech_status(meeting).map_err(display)?,
+        questions: store.meeting_questions(meeting).map_err(display)?,
         automatic_speakers,
         audio,
+        audio_health,
         summary_error_detail: store.summary_error_detail(meeting).map_err(display)?,
     })
 }
@@ -561,27 +643,39 @@ pub async fn list_inputs() -> Result<Vec<InputDevice>> {
         .map_err(display)
 }
 
+fn new_audio_directory(
+    state: &Desktop,
+    activity: &Activity,
+    meeting: MeetingId,
+) -> Result<PathBuf> {
+    activity.require_idle()?;
+    activity.require_meeting_idle(meeting)?;
+    let directory = state.store()?.meeting_directory(meeting).map_err(display)?;
+    audio::require_empty_recording(&directory).map_err(display)?;
+    Ok(directory)
+}
+
 #[tauri::command]
 pub async fn start_recording(
     app: AppHandle,
     meeting: MeetingId,
     device: Option<String>,
 ) -> std::result::Result<(), AudioCommandError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<Desktop>();
-        state.activity()?.require_idle()?;
-        capture::request_microphone_access()?;
+    let state = app.state::<Desktop>();
+    let directory = {
         let mut activity = state.activity()?;
-        activity.require_idle()?;
-        activity.require_meeting_idle(meeting)?;
-        let store = state.store()?;
-        let directory = store.meeting_directory(meeting).map_err(display)?;
-        if !audio_status(&directory)?.chunks.is_empty() {
-            return Err(String::from("此会议已有录音或导入音频").into());
-        }
+        let directory = new_audio_directory(&state, &activity, meeting)?;
+        activity.starting_recording = Some(meeting);
+        directory
+    };
+    let events = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        capture::request_microphone_access()?;
+        let desktop = events.state::<Desktop>();
+        audio::require_empty_recording(&directory).map_err(display)?;
+        let store = desktop.store()?;
         store.reset_recording_switches(meeting).map_err(display)?;
         drop(store);
-        let events = app.clone();
         let handle = CaptureHandle::start(directory, device, move |event| match event {
             CaptureEvent::State(state, elapsed_ms) => {
                 let _ = events.emit(
@@ -606,11 +700,13 @@ pub async fn start_recording(
                 );
             }
         })?;
-        activity.recording = Some((meeting, handle));
-        Ok(())
+        Ok::<_, AudioCommandError>(handle)
     })
-    .await
-    .map_err(display)?
+    .await;
+    let mut activity = state.activity()?;
+    activity.starting_recording = None;
+    activity.recording = Some((meeting, result.map_err(display)??));
+    Ok(())
 }
 
 #[tauri::command]
@@ -710,9 +806,17 @@ pub fn mark_speaker(
 
 #[tauri::command]
 pub async fn import_audio(window: WebviewWindow, meeting: MeetingId) -> Result<bool> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let app = window.app_handle().clone();
-        let Some(source) = app
+    let app = window.app_handle().clone();
+    let state = app.state::<Desktop>();
+    let directory = {
+        let mut activity = state.activity()?;
+        let directory = new_audio_directory(&state, &activity, meeting)?;
+        activity.importing = Some(meeting);
+        directory
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let Some(source) = window
+            .app_handle()
             .dialog()
             .file()
             .set_parent(&window)
@@ -723,24 +827,13 @@ pub async fn import_audio(window: WebviewWindow, meeting: MeetingId) -> Result<b
             return Ok(false);
         };
         let source = source.into_path().map_err(display)?;
-        let state = app.state::<Desktop>();
-        let directory = {
-            let mut activity = state.activity()?;
-            activity.require_idle()?;
-            activity.require_meeting_idle(meeting)?;
-            let directory = state.store()?.meeting_directory(meeting).map_err(display)?;
-            if !audio_status(&directory)?.chunks.is_empty() {
-                return Err("此会议已有录音或导入音频".into());
-            }
-            activity.importing = Some(meeting);
-            directory
-        };
-        let result = audio::import_wav(&source, &directory).map_err(display);
-        state.activity()?.importing = None;
-        result.map(|_| true)
+        audio::import_wav(&source, &directory)
+            .map(|_| true)
+            .map_err(display)
     })
-    .await
-    .map_err(display)?
+    .await;
+    state.activity()?.importing = None;
+    result.map_err(display)?
 }
 
 #[tauri::command]
@@ -750,6 +843,24 @@ pub fn start_pipeline(
     mut options: SpeechOptions,
 ) -> Result<()> {
     let state = app.state::<Desktop>();
+    options.model = state.paths.asr_model().map_err(display)?;
+    let preferences = state.paths.preferences().map_err(display)?;
+    preferences.apply_transcription(&mut options.transcription);
+    options.restore_punctuation = preferences.restore_punctuation;
+    start_speech_job(app, meeting, SpeechRun::Full(options))
+}
+
+#[tauri::command]
+pub fn retry_diarization(
+    app: AppHandle,
+    meeting: MeetingId,
+    expected_speakers: Option<u8>,
+) -> Result<()> {
+    start_speech_job(app, meeting, SpeechRun::RetrySeparation(expected_speakers))
+}
+
+fn start_speech_job(app: AppHandle, meeting: MeetingId, run: SpeechRun) -> Result<()> {
+    let state = app.state::<Desktop>();
     let mut activity = state.activity()?;
     activity.require_idle()?;
     activity.require_meeting_idle(meeting)?;
@@ -757,14 +868,14 @@ pub fn start_pipeline(
     if audio_status(&directory)?.chunks.is_empty() {
         return Err("请先录音或导入 WAV".into());
     }
-    options.model = state.paths.asr_model().map_err(display)?;
-    let preferences = state.paths.preferences().map_err(display)?;
-    preferences.apply_transcription(&mut options.transcription);
-    options.restore_punctuation = preferences.restore_punctuation;
+    let (stage, percent) = match &run {
+        SpeechRun::Full(_) => (Stage::Models, 0),
+        SpeechRun::RetrySeparation(_) => (Stage::Diarizing, 72),
+    };
     let cancel = Arc::new(Cancellation::default());
     let initial = Progress {
-        stage: Stage::Models,
-        percent: 0,
+        stage,
+        percent,
         message: None,
     };
     activity.processing = Some(Processing {
@@ -791,24 +902,17 @@ pub fn start_pipeline(
             let _ = app.emit("pipeline-progress", PipelineProgress { meeting, progress });
         };
         let mut tracker = ProgressTracker::default();
-        let outcome = speech::process(
-            &directory,
-            &state.paths.models,
-            &options,
-            &cancel,
-            &mut tracker,
-            report,
-        )
-        .and_then(|result| {
-            let mut store = state
-                .store()
-                .map_err(|error| SpeechError::Io(std::io::Error::other(error)))?;
-            cancel.check()?;
-            result.save(&mut store, meeting)
-        });
+        let outcome = SpeechJob {
+            store: &state.store,
+            meeting,
+            directory: &directory,
+            models: &state.paths.models,
+            cancel: &cancel,
+        }
+        .run(run, &mut tracker, report);
         let (stage, message) = match outcome {
             Ok(()) => (Stage::Completed, None),
-            Err(error) if error.cancelled() || cancel.check().is_err() => (Stage::Cancelled, None),
+            Err(error) if error.cancelled() => (Stage::Cancelled, None),
             Err(error) => (Stage::Failed, Some(error.to_string())),
         };
         if let Ok(mut activity) = state.activity() {

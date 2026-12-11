@@ -2,19 +2,20 @@ import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode, typ
 import { listen } from '@tauri-apps/api/event'
 import {
   api, ASR_MODELS, timestamp, type AsrModel, type AudioError, type Bootstrap, type InputDevice, type Level, type LiveSwitch,
-  type Meeting, type MeetingView, type Progress, type Recording, type SaveFormat, type SummaryStage,
+  type Meeting, type MeetingView, type QuestionRequest, type Progress, type Recording, type SaveFormat, type SummaryStage,
 } from './api'
 import { Notes, Participants, Transcript } from './MeetingDetails'
 import { RecordingPanel } from './RecordingPanel'
 import { Settings } from './Settings'
 import { MeetingSummary } from './MeetingSummary'
+import { MeetingQuestions } from './MeetingQuestions'
 import { DeleteMeetingDialog, MeetingMenu, NameEditor } from './MeetingControls'
 
 type SummaryJob = { meeting: number; started: number; stage: SummaryStage | null; cancelling: boolean }
 
 const STAGES = {
   models: '准备本地模型', vad: '检测语音片段', transcribing: '正在转录', diarizing: '正在分离说话人',
-  saving: '保存转录稿', completed: '处理完成', cancelled: '已取消处理', failed: '处理失败',
+  transcript_saved: '转录已保存', saving: '保存发言人归属', completed: '处理完成', cancelled: '已取消处理', failed: '处理失败',
 }
 const terminal = (progress: Progress) => ['completed', 'cancelled', 'failed'].includes(progress.stage)
 const date = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium' })
@@ -32,6 +33,8 @@ export function App() {
   const [progress, setProgress] = useState<Progress | null>(null)
   const [importing, setImporting] = useState<number | null>(null)
   const [summaryJob, setSummaryJob] = useState<SummaryJob | null>(null)
+  const [questionMeeting, setQuestionMeeting] = useState<number | null>(null)
+  const questionPending = useRef(false)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const [microphoneError, setMicrophoneError] = useState('')
@@ -76,7 +79,7 @@ export function App() {
       listen<Progress>('pipeline-progress', ({ payload }) => {
         if (!live) return
         setProgress(payload)
-        if (terminal(payload)) refresh()
+        if (terminal(payload) || payload.stage === 'transcript_saved') refresh()
       }),
     ]
     void Promise.all(subscriptions).then(() => api.bootstrap()).then(initial => {
@@ -158,6 +161,19 @@ export function App() {
         setSummaryJob(null)
       }
     }, true)
+  }
+
+  async function askQuestion(meeting: number, request: QuestionRequest) {
+    if (questionPending.current) throw 'Codex 正在回答另一条问题，请稍后重试。'
+    questionPending.current = true
+    setQuestionMeeting(meeting)
+    try {
+      await api.askMeetingQuestion(meeting, request)
+      refresh()
+    } finally {
+      questionPending.current = false
+      setQuestionMeeting(null)
+    }
   }
 
   async function cancelSummary(job: SummaryJob) {
@@ -333,7 +349,10 @@ export function App() {
     <main className="main-pane">
       {error && <div className="error-banner" role="alert"><span>{error}</span><button type="button" className="quiet" onClick={() => setError('')}>关闭</button></div>}
       {microphoneError && <div className="error-banner microphone-error" role="alert">
-        <div><strong>麦克风未授权或不可用</strong><p>{microphoneError}</p></div>
+        <div><strong>麦克风未授权或不可用</strong>
+          <p>检查麦克风连接和系统权限后再试。</p>
+          <details><summary>麦克风详情</summary><p>{microphoneError}</p></details>
+        </div>
         <div className="microphone-error-actions">
           <button type="button" disabled={pending} onClick={() => run(api.openMicrophoneSettings)}>打开系统设置</button>
           <button type="button" className="quiet" onClick={() => setMicrophoneError('')}>关闭</button>
@@ -352,7 +371,7 @@ export function App() {
       <div hidden={showSettings}>
         {open ? <MeetingPane key={open.meeting.id} view={open} recording={currentRecording}
           level={level?.meeting === selected ? level : null} progress={progress?.meeting === selected ? progress : null}
-          importing={importing === selected} devices={devices} run={run} runAudio={runAudio} refreshDevices={refreshDevices}
+          importing={importing === selected} asking={questionMeeting === selected} devices={devices} run={run} runAudio={runAudio} refreshDevices={refreshDevices}
           onMark={markSpeaker} switches={switches} busy={busy} pending={pending} asrModel={bootstrap.asr_model}
           shortcutsEnabled={!showSettings && !deleting && !menu}
           renameButton={detailRename}
@@ -368,7 +387,7 @@ export function App() {
             }, true)
           }}
           summary={<MeetingSummary view={open} enabled={bootstrap.summary_enabled}
-            pending={pending} blocked={currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected}
+            pending={pending} blocked={currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected || questionMeeting !== null}
             job={summaryJob?.meeting === selected ? summaryJob : null}
             onGenerate={() => generateSummary(open.meeting.id)}
             onCancel={() => summaryJob && void cancelSummary(summaryJob)}
@@ -376,10 +395,17 @@ export function App() {
               await api.setSummaryEnabled(enabled)
               setBootstrap(current => current && { ...current, summary_enabled: enabled })
             })} />}
+          questions={<MeetingQuestions view={open} asking={questionMeeting === selected}
+            blocked={currentRecording !== null || (activeProcessing && progress.meeting === selected) ||
+              importing === selected || summaryJob !== null || questionMeeting !== null}
+            onAsk={request => askQuestion(open.meeting.id, request)} />}
           onDelete={trigger => requestDelete(open.meeting, trigger)} />
         : <section className="empty-meetings">
           <h1>{selected === null ? '会议记录' : '正在打开会议…'}</h1>
-          {selected === null && <button type="button" className="primary" disabled={pending} onClick={createMeeting}>新建会议</button>}
+          {selected === null && <>
+            <p className="muted">新建会议后，可以录音或导入已有录音。</p>
+            <button type="button" className="primary" disabled={pending} onClick={createMeeting}>新建会议</button>
+          </>}
           {selected !== null && error && <button type="button" onClick={refresh}>重新打开</button>}
         </section>}
       </div>
@@ -387,21 +413,22 @@ export function App() {
     <aside id="meeting-side-notes" className="notes-pane" aria-label="笔记与发言人" tabIndex={-1} hidden={showSettings}>
       {open && <div className="meeting-aside" key={open.meeting.id}>
         <Notes view={open} pending={pending} run={run} />
-        <Participants view={open} pending={pending} correctionsDisabled={pending || currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected} run={run} />
+        <Participants view={open} pending={pending} correctionsDisabled={pending || questionMeeting === selected || currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected} run={run} />
       </div>}
     </aside>
   </div>
 }
 
 function MeetingPane({
-  view, recording, level, progress, importing, devices, run, runAudio, refreshDevices, busy, pending, switches, onMark, onImport, onDelete,
-  asrModel, shortcutsEnabled, renameButton, renaming, onRename, onSaveTitle, onCancelRename, summary,
+  view, recording, level, progress, importing, asking, devices, run, runAudio, refreshDevices, busy, pending, switches, onMark, onImport, onDelete,
+  asrModel, shortcutsEnabled, renameButton, renaming, onRename, onSaveTitle, onCancelRename, summary, questions,
 }: {
   view: MeetingView
   recording: Recording | null
   level: Level | null
   progress: Progress | null
   importing: boolean
+  asking: boolean
   devices: InputDevice[]
   run: (task: () => Promise<unknown>, refresh?: boolean) => Promise<boolean>
   runAudio: (task: () => Promise<unknown>) => Promise<boolean>
@@ -420,6 +447,7 @@ function MeetingPane({
   onSaveTitle: (name: string) => void
   onCancelRename: () => void
   summary: ReactNode
+  questions: ReactNode
 }) {
   const [language, setLanguage] = useState('auto')
   const [speakers, setSpeakers] = useState('')
@@ -429,6 +457,23 @@ function MeetingPane({
   const audio = view.audio.chunks.length > 0
   const working = progress !== null && !terminal(progress)
   const protectedMeeting = working || recording !== null || importing
+  const speech = view.speech_status
+  const retrySeparation = speech?.has_saved_transcript &&
+    speech.diarization !== 'completed' && speech.diarization !== 'protected'
+  const earlierTranscript = speech?.has_saved_transcript || view.segments.length > 0
+  const asrMessage = {
+    pending: '上次转录未完成',
+    failed: '上次转录失败',
+    cancelled: '上次转录已取消',
+    completed: view.segments.length === 0 ? '转录已保存，但没有识别到可显示的语音' : '转录已保存',
+  }
+  const speakerMessage = {
+    pending: '发言人分离未完成',
+    failed: '发言人分离失败',
+    cancelled: '发言人分离已取消',
+    protected: '已保留你命名、指派或合并的发言人分组',
+    completed: '发言人分离已完成',
+  }
   const header = <header className="meeting-header">
       <time dateTime={new Date(view.meeting.created_at_ms).toISOString()}>{date.format(view.meeting.created_at_ms)}</time>
       {renaming ?
@@ -444,26 +489,38 @@ function MeetingPane({
         }}>
           <option value="">导出</option><option value="markdown">Markdown</option><option value="txt">TXT</option><option value="json">JSON</option>
         </select>
-        <button type="button" className="quiet" disabled={pending || protectedMeeting} onClick={event => onDelete(event.currentTarget)}>删除会议</button>
+        <button type="button" className="quiet" disabled={pending || protectedMeeting || asking} onClick={event => onDelete(event.currentTarget)}>删除会议</button>
         <a href="#meeting-side-notes" className="meeting-notes-link">笔记与发言人</a>
       </div>
   </header>
 
-  const audioControls = recording || (!audio && !importing) ? <RecordingPanel recording={recording} level={level} devices={devices}
-      participants={view.participants} switches={recording ? switches : []} blocked={busy && !recording} pending={pending}
+  const audioUnavailable = view.audio_health === 'unavailable'
+  const audioControls = recording || (!audio && !audioUnavailable) ? <RecordingPanel recording={recording} level={level} devices={devices}
+      participants={view.participants} switches={recording ? switches : []} blocked={busy && !recording} pending={pending} importing={importing}
       shortcutsEnabled={shortcutsEnabled}
-      onRecord={async device => { await runAudio(() => api.record(meeting, device)) }}
+      onRecord={device => runAudio(() => api.record(meeting, device))}
       onTest={(device, onLevel) => runAudio(() => api.testMicrophone(device, onLevel))}
-      onControl={async control => {
-        await (control === 'resume' ? runAudio : run)(() => api.control(meeting, control))
-      }}
+      onControl={control => (control === 'resume' ? runAudio : run)(() => api.control(meeting, control))}
       onMark={onMark} onImport={onImport} onRefreshDevices={refreshDevices} />
-    : importing ? <p className="job-status" role="status">正在导入 WAV…</p>
+    : audioUnavailable ? <section className="audio-actions" aria-label="录音恢复">
+        <p role="status">找不到可转录的录音开头，原音频文件仍保留在本机。</p>
+        <p className="muted">要录音或导入另一段音频，请新建会议。</p>
+      </section>
     : <section className="audio-actions" aria-label="转录与分离">
-        <p className="audio-time"><span className="status-dot" />音频已保存 <time>{timestamp(view.audio.total_duration_ms)}</time></p>
+        <p className="audio-time"><span className="status-dot" />{view.audio_health === 'recovered' ? '已恢复录音' : '音频已保存'} <time>{timestamp(view.audio.total_duration_ms)}</time></p>
+        {view.audio_health === 'recovered' && <p className="job-status">
+          这段录音可能在保存时中断。可转录已恢复的部分，原音频文件保留在本机。
+        </p>}
+        {!working && view.segments.length > 0 && view.automatic_speakers.length === 1 &&
+          <p className="job-status">
+            分离得到 1 个发言人组。若现场有多人，可先在转录稿中修正归属。
+            {(!speech || speech.diarization === 'completed') && Object.keys(view.speaker_mappings).length === 0 &&
+              '已知实际人数时，可填写「预计人数」后重新处理。'}
+          </p>}
         {working ? <div className="progress">
-          <div role="status">{STAGES[progress.stage]} · {progress.percent}%{progress.message && ` · ${progress.message}`}</div>
+          <div role="status">{STAGES[progress.stage]} · {progress.percent}%</div>
           <progress value={progress.percent} max={100} aria-label="处理进度" />
+          {progress.message && <details className="muted"><summary>进度详情</summary><p>{progress.message}</p></details>}
           <button type="button" disabled={pending || cancelling} onClick={async () => {
             setCancelling(true)
             if (!await run(() => api.cancel(meeting))) setCancelling(false)
@@ -473,21 +530,34 @@ function MeetingPane({
             <summary>处理详情</summary>
             <p>ASR 模型 · {ASR_MODELS[asrModel]}</p>
           </details>
-          {progress && <p className={progress.stage === 'failed' ? 'job-error' : 'job-status'}
+          {speech && <div className="speech-status">
+            <p>{asrMessage[speech.asr]}{speech.asr !== 'completed' && earlierTranscript && '，先前保存的转录仍可使用'}。</p>
+            {speech.has_saved_transcript && <p>{speakerMessage[speech.diarization]}。</p>}
+            {retrySeparation && <p className="muted">
+              可以先阅读转录、修正发言人或保存笔记。只重试分离会使用已保存的转录，可能更新自动归属，并保留人工修正、笔记和已保存的纪要。
+            </p>}
+          </div>}
+          {progress && <><p className={progress.stage === 'failed' ? 'job-error' : 'job-status'}
             role={progress.stage === 'failed' ? 'alert' : 'status'}>
-            {STAGES[progress.stage]}{progress.message && ` · ${progress.message}`}
-          </p>}
+            {STAGES[progress.stage]}{progress.stage === 'failed' && '，音频仍可重新处理。'}
+          </p>{progress.message && <details className="muted"><summary>进度详情</summary><p>{progress.message}</p></details>}</>}
           <form className="process-form" onSubmit={event => {
             event.preventDefault()
             setCancelling(false)
-            void run(() => api.process(meeting, language, speakers ? Number(speakers) : null, fresh))
+            const count = speakers ? Number(speakers) : null
+            const submitter = (event.nativeEvent as SubmitEvent).submitter
+            void run(() => submitter?.getAttribute('value') === 'separation'
+              ? api.retryDiarization(meeting, count)
+              : api.process(meeting, language, count, fresh))
           }}>
             <label>语言<select value={language} onChange={event => setLanguage(event.target.value)}>
               <option value="auto">自动检测</option><option value="zh">中文</option><option value="ja">日文</option><option value="en">英文</option>
             </select></label>
             <label>预计人数<input type="number" min={1} max={255} placeholder="自动" value={speakers} onChange={event => setSpeakers(event.target.value)} /></label>
-            <button className="primary" disabled={pending || busy}>
-              {progress?.stage === 'failed' || progress?.stage === 'cancelled' ? '重试处理' : view.segments.length ? '重新处理' : '开始转录'}
+            {retrySeparation && <button className="primary" type="submit" value="separation" disabled={pending || busy}>只重试分离</button>}
+            <button className={retrySeparation ? 'quiet' : 'primary'} type="submit" disabled={pending || busy}>
+              {retrySeparation ? '重新转录' : progress?.stage === 'failed' || progress?.stage === 'cancelled' ? '重试处理' :
+                earlierTranscript ? '重新处理' : '开始转录'}
             </button>
             {(view.segments.length > 0 || progress?.stage === 'failed' || progress?.stage === 'cancelled') &&
               <label className="checkbox"><input type="checkbox" checked={fresh} onChange={event => setFresh(event.target.checked)} />从头处理</label>}
@@ -499,6 +569,7 @@ function MeetingPane({
     {view.summary && !protectedMeeting
       ? [<Fragment key="summary">{summary}</Fragment>, <Fragment key="audio">{audioControls}</Fragment>]
       : [<Fragment key="audio">{audioControls}</Fragment>, <Fragment key="summary">{summary}</Fragment>]}
-    <Transcript view={view} disabled={pending || protectedMeeting} run={run} />
+    {questions}
+    <Transcript view={view} disabled={pending || protectedMeeting || asking} run={run} />
   </div>
 }

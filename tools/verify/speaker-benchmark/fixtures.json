@@ -1,0 +1,105 @@
+{
+  "calibration": [
+    {
+      "id": "cal-solo-pause",
+      "tags": ["one speaker", "long and short turns", "silence"],
+      "turns": [
+        ["slt", 800, 1.0, "We should put the spare keys in a clearly labeled envelope at the information desk. The evening team can then find them without opening the storage cupboard."],
+        ["slt", 2800, 0.8, "I can print that label."],
+        ["slt", 650, 1.0, "Before closing, count the spare keys and record the number on the weekly handover sheet. Leave the sheet beside the desk telephone."]
+      ]
+    },
+    {
+      "id": "cal-solo-variable-level",
+      "tags": ["one speaker", "changing level", "silence"],
+      "turns": [
+        ["rms", 650, 0.65, "Put the finished display frames in the wide box. That will make it easier for the delivery crew to move them."],
+        ["rms", 325, 1.15, "Take the tape too."],
+        ["rms", 1700, 0.8, "We need to measure the doors again before choosing a route. The lift on the west side has enough room, if the frames are stacked upright."]
+      ]
+    },
+    {
+      "id": "cal-two-clear",
+      "tags": ["two speakers", "alternating"],
+      "turns": [
+        ["slt", 550, 1.0, "We can put a notice by the east entrance so visitors know where to leave their umbrellas before they enter the hall."],
+        ["awb", 550, 0.95, "That entrance has no dry porch. I would put the notice beside the stairs and leave a small tray there for wet umbrellas."],
+        ["slt", 430, 0.8, "The stairs are fine for a short notice. The card for opening times should remain on the glass door."],
+        ["awb", 600, 1.05, "I will ask the building team which surface is suitable for removable adhesive and bring a spare holder."]
+      ]
+    },
+    {
+      "id": "cal-two-similar-overlap",
+      "tags": ["two speakers", "two lower-register voices", "overlap", "short replies"],
+      "turns": [
+        ["rms", 400, 1.0, "The monthly spreadsheet has a separate tab for each venue. We can ask the three volunteers to check the column headings before sharing it."],
+        ["awb", -380, 0.65, "I have the latest numbers."],
+        ["rms", 330, 0.9, "Send the totals first. We can compare the individual entries after the planning meeting."],
+        ["awb", 480, 0.8, "I will put the totals in the top row and make the date clear. That should help the team decide which costs to review."]
+      ]
+    },
+    {
+      "id": "cal-three",
+      "tags": ["three speakers", "unequal turn lengths", "overlap"],
+      "turns": [
+        ["kal16", 680, 1.05, "The first trail needs a new map before the open day. The last map was missing the footbridge near the canal."],
+        ["slt", 240, 0.85, "I can check the route on Saturday. Please mark the crossing points and the gate at the northern end."],
+        ["awb", -270, 0.65, "Take a spare battery for the telephone."],
+        ["kal16", 900, 1.0, "I will wait at the entrance and compare your notes with the map that was sent to the print shop."],
+        ["awb", 510, 0.8, "Leave a blank rectangle beside the map for temporary changes and a contact telephone number."]
+      ]
+    }
+  ],
+  "holdout": [
+    {
+      "id": "hold-solo-short",
+      "tags": ["one speaker", "short utterances", "silence"],
+      "turns": [
+        ["awb", 430, 0.95, "One copy for the desk."],
+        ["awb", 1850, 0.72, "Two for the room upstairs."],
+        ["awb", 520, 1.15, "We can carry them in the blue folder."],
+        ["awb", 2150, 0.85, "It opens from the left."],
+        ["awb", 330, 1.05, "Leave the cover open until the ink has dried, then place the folder beside the smaller cabinet."]
+      ]
+    },
+    {
+      "id": "hold-solo-long",
+      "tags": ["one speaker", "long turn", "changing level"],
+      "turns": [
+        ["kal", 550, 1.0, "The garden has three separate water taps. The one beside the greenhouse is the only tap available before six in the morning. Fill the small cans there first, then ask the caretaker to open the gate so the larger container can be rolled into the yard."],
+        ["kal", 1600, 0.73, "Record the amount of water used on the clipboard. It is on a hook beside the back door."]
+      ]
+    },
+    {
+      "id": "hold-two-clear",
+      "tags": ["two speakers", "alternating", "silence"],
+      "turns": [
+        ["rms", 350, 1.0, "Three groups have asked for a morning slot. The choir needs the piano and the other groups can work in the small classroom."],
+        ["slt", 780, 0.85, "I will reserve the room with the piano first. Please confirm when the caretaker can open the building."],
+        ["rms", 1500, 0.85, "There is a key at reception. The person collecting it should say exactly which room was reserved."],
+        ["slt", 250, 0.95, "I will pass on that instruction. We can use a single list to record who has taken a key."]
+      ]
+    },
+    {
+      "id": "hold-two-similar-overlap",
+      "tags": ["two speakers", "two lower-register voices", "overlap", "quieter speaker"],
+      "turns": [
+        ["awb", 650, 1.0, "Start with the budget for the winter market. The stall holders have sent a list of tables and electrical sockets."],
+        ["kal16", -420, 0.55, "We still need the number of lamps."],
+        ["awb", 890, 0.9, "The supplier counted twelve lamps. We should ask whether the smaller lights are being delivered on the same truck."],
+        ["kal16", 310, 0.7, "I can check with the driver after lunch. Write the supplier address beside the order number before you send it."]
+      ]
+    },
+    {
+      "id": "hold-three",
+      "tags": ["three speakers", "unequal turn lengths", "overlap", "silence"],
+      "turns": [
+        ["slt", 730, 1.04, "The student group can use the reading room on Tuesday. We should clear the round table and test the projector before they arrive."],
+        ["rms", 320, 0.72, "Will they need the whiteboard as well?"],
+        ["kal16", -320, 0.85, "They asked for two blank boards, one for each half of the room. Put the extra pens in a tray."],
+        ["slt", 1200, 0.9, "I will move a second board from the corridor. The wheels lock with the small levers on the side."],
+        ["rms", 210, 0.65, "Save me a front seat please."]
+      ]
+    }
+  ]
+}

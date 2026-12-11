@@ -13,6 +13,7 @@ pub const SAMPLE_RATE: u32 = 16_000;
 const CHUNK_SAMPLES: usize = 5 * SAMPLE_RATE as usize;
 const HEADER_SIZE: usize = 44;
 const MANIFEST_NAME: &str = "manifest.json";
+const RECORDING_MARKER: &str = ".recording-in-progress";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioChunk {
@@ -26,6 +27,16 @@ pub struct AudioChunk {
 pub struct AudioManifest {
     pub chunks: Vec<AudioChunk>,
     pub total_duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingHealth {
+    #[default]
+    Empty,
+    Saved,
+    Recovered,
+    Unavailable,
 }
 
 impl AudioManifest {
@@ -60,9 +71,7 @@ impl WavChunkWriter {
                 .unwrap_or(Path::new(".")),
         )?
         .sync_all()?;
-        if directory.join(chunk_name(0)).exists() {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "会议已有录音"));
-        }
+        require_empty_recording(directory)?;
         let manifest = AudioManifest::default();
         let mut file = OpenOptions::new()
             .write(true)
@@ -70,6 +79,7 @@ impl WavChunkWriter {
             .open(directory.join(MANIFEST_NAME))?;
         serde_json::to_writer_pretty(&mut file, &manifest)?;
         file.sync_all()?;
+        File::create_new(directory.join(RECORDING_MARKER))?.sync_all()?;
         File::open(directory)?.sync_all()?;
         Ok(Self {
             directory: directory.into(),
@@ -80,10 +90,23 @@ impl WavChunkWriter {
     }
 
     /// 正常停止时提交不足五秒的尾片。直接丢弃写入器只保留已提交的分片。
-    pub fn finish(mut self) -> io::Result<AudioManifest> {
+    pub fn finish(self) -> io::Result<AudioManifest> {
+        self.finish_recording(true)
+    }
+
+    #[cfg(feature = "capture")]
+    pub(crate) fn finish_interrupted(self) -> io::Result<AudioManifest> {
+        self.finish_recording(false)
+    }
+
+    fn finish_recording(mut self, complete: bool) -> io::Result<AudioManifest> {
         self.check_ready()?;
         if !self.pcm.is_empty() {
             self.commit_chunk()?;
+        }
+        if complete {
+            fs::remove_file(self.directory.join(RECORDING_MARKER))?;
+            File::open(&self.directory)?.sync_all()?;
         }
         Ok(self.manifest)
     }
@@ -151,6 +174,9 @@ pub fn recover(directory: impl AsRef<Path>) -> io::Result<AudioManifest> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => break,
             Err(error) => return Err(error),
         };
+        if !file.metadata()?.is_file() {
+            break;
+        }
         let mut header = [0; HEADER_SIZE];
         if let Err(error) = file.read_exact(&mut header) {
             if error.kind() == io::ErrorKind::UnexpectedEof {
@@ -173,6 +199,55 @@ pub fn recover(directory: impl AsRef<Path>) -> io::Result<AudioManifest> {
         }
     }
     Ok(manifest)
+}
+
+/// Only the contiguous readable prefix is available for processing. Keep all other files.
+pub fn inspect_recording(directory: &Path) -> io::Result<(AudioManifest, RecordingHealth)> {
+    let manifest = match recover(directory) {
+        Ok(manifest) => manifest,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => AudioManifest::default(),
+        Err(error) => return Err(error),
+    };
+    let has_other_chunks = contains_numbered_chunk(directory, manifest.chunks.len())?;
+    let interrupted = directory.join(RECORDING_MARKER).try_exists()?;
+    let health = match (manifest.chunks.is_empty(), has_other_chunks, interrupted) {
+        (true, true, _) => RecordingHealth::Unavailable,
+        (true, false, _) => RecordingHealth::Empty,
+        (false, true, _) | (false, false, true) => RecordingHealth::Recovered,
+        (false, false, false) => RecordingHealth::Saved,
+    };
+    Ok((manifest, health))
+}
+
+fn contains_numbered_chunk(directory: &Path, from: usize) -> io::Result<bool> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let name = entry?.file_name();
+        let Some((name, sequence)) = name.to_str().and_then(|name| {
+            let sequence = name.strip_suffix(".wav")?.parse::<usize>().ok()?;
+            Some((name, sequence))
+        }) else {
+            continue;
+        };
+        if sequence >= from && name == chunk_name(sequence) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn require_empty_recording(directory: &Path) -> io::Result<()> {
+    if contains_numbered_chunk(directory, 0)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "会议已有音频文件，请新建会议添加另一段音频",
+        ));
+    }
+    Ok(())
 }
 
 fn chunk_name(sequence: usize) -> String {
@@ -211,6 +286,10 @@ mod tests {
         assert_eq!(disk, manifest);
         assert_eq!(recover(dir.path()).unwrap(), manifest);
         assert_eq!(
+            inspect_recording(dir.path()).unwrap(),
+            (manifest, RecordingHealth::Saved)
+        );
+        assert_eq!(
             &fs::read(dir.path().join(chunk_name(0))).unwrap()[44..48],
             &[255; 4]
         );
@@ -229,13 +308,19 @@ mod tests {
         fs::write(dir.path().join("000001.wav.part"), &halfway).unwrap();
         assert_eq!(recover(dir.path()).unwrap().total_duration_ms, 5_000);
 
-        fs::write(dir.path().join(chunk_name(1)), halfway).unwrap();
+        fs::write(dir.path().join(chunk_name(1)), &halfway).unwrap();
         fs::copy(
             dir.path().join(chunk_name(0)),
             dir.path().join(chunk_name(2)),
         )
         .unwrap();
-        assert_eq!(recover(dir.path()).unwrap().total_duration_ms, 5_000);
+        let first = fs::read(dir.path().join(chunk_name(0))).unwrap();
+        let (saved, health) = inspect_recording(dir.path()).unwrap();
+        assert_eq!(health, RecordingHealth::Recovered);
+        assert_eq!(saved.total_duration_ms, 5_000);
+        assert_eq!(fs::read(dir.path().join(chunk_name(1))).unwrap(), halfway);
+        assert_eq!(fs::read(dir.path().join(chunk_name(2))).unwrap(), first);
+        assert_eq!(fs::read(dir.path().join(chunk_name(0))).unwrap(), first);
     }
 
     #[test]
@@ -246,6 +331,101 @@ mod tests {
         writer.write_pcm(&vec![0; CHUNK_SAMPLES]).unwrap();
         fs::write(dir.path().join(MANIFEST_NAME), stale).unwrap();
         assert_eq!(recover(dir.path()).unwrap().total_duration_ms, 5_000);
+    }
+
+    #[test]
+    fn failed_manifest_commit_keeps_audio_and_reports_recovery_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = WavChunkWriter::create(dir.path()).unwrap();
+        writer.write_pcm(&vec![10; CHUNK_SAMPLES]).unwrap();
+        fs::remove_file(dir.path().join(MANIFEST_NAME)).unwrap();
+        fs::create_dir(dir.path().join(MANIFEST_NAME)).unwrap();
+        assert!(writer.write_pcm(&vec![11; CHUNK_SAMPLES]).is_err());
+        assert!(writer.finish().is_err());
+
+        let (saved, health) = inspect_recording(dir.path()).unwrap();
+        assert_eq!(health, RecordingHealth::Recovered);
+        assert_eq!(saved.total_duration_ms, 10_000);
+        for (index, sample) in [10_i16, 11].into_iter().enumerate() {
+            assert_eq!(
+                &fs::read(dir.path().join(chunk_name(index))).unwrap()[44..46],
+                &sample.to_le_bytes()
+            );
+        }
+        assert!(clear_empty_recording(dir.path()).is_err());
+    }
+
+    #[test]
+    fn orphaned_audio_without_first_chunk_cannot_be_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("meeting");
+        let mut writer = WavChunkWriter::create(&directory).unwrap();
+        writer.write_pcm(&vec![123; CHUNK_SAMPLES]).unwrap();
+        writer.finish().unwrap();
+        let orphan = directory.join(chunk_name(1));
+        fs::rename(directory.join(chunk_name(0)), &orphan).unwrap();
+        let contents = fs::read(&orphan).unwrap();
+        let old_manifest = fs::read(directory.join(MANIFEST_NAME)).unwrap();
+
+        assert_eq!(
+            inspect_recording(&directory).unwrap(),
+            (AudioManifest::default(), RecordingHealth::Unavailable)
+        );
+        assert!(WavChunkWriter::create(&directory).is_err());
+        assert!(clear_empty_recording(&directory).is_err());
+        assert!(import_wav(&orphan, &directory).is_err());
+        assert_eq!(fs::read(&orphan).unwrap(), contents);
+        assert_eq!(
+            fs::read(directory.join(MANIFEST_NAME)).unwrap(),
+            old_manifest
+        );
+    }
+
+    #[test]
+    fn truncated_import_never_publishes_partial_audio_and_can_be_retried() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("truncated.wav");
+        let target = root.path().join("meeting");
+        let mut incomplete = wav_header((2 * CHUNK_SAMPLES) as u32).to_vec();
+        incomplete.resize(HEADER_SIZE + 2 * (CHUNK_SAMPLES + 4_096), 0);
+        fs::write(&source, &incomplete).unwrap();
+        assert!(import_wav(&source, &target).is_err());
+        assert_eq!(
+            inspect_recording(&target).unwrap().1,
+            RecordingHealth::Empty
+        );
+        assert_eq!(fs::read(&source).unwrap(), incomplete);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+
+        let mut valid = wav_header(SAMPLE_RATE).to_vec();
+        valid.resize(HEADER_SIZE + 2 * SAMPLE_RATE as usize, 0);
+        fs::write(&source, valid).unwrap();
+        import_wav(&source, &target).unwrap();
+        assert_eq!(
+            inspect_recording(&target).unwrap().1,
+            RecordingHealth::Saved
+        );
+    }
+
+    #[test]
+    fn interrupted_capture_finalizes_a_readable_tail_and_empty_attempt_can_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = WavChunkWriter::create(dir.path()).unwrap();
+        writer.write_pcm(&[1; 16_000]).unwrap();
+        drop(writer);
+        assert_eq!(
+            inspect_recording(dir.path()).unwrap().1,
+            RecordingHealth::Empty
+        );
+        clear_empty_recording(dir.path()).unwrap();
+        let mut writer = WavChunkWriter::create(dir.path()).unwrap();
+        writer.write_pcm(&[1; 16_000]).unwrap();
+        let saved = writer.finish_recording(false).unwrap();
+        assert_eq!(saved.total_duration_ms, 1_000);
+        assert_eq!(
+            inspect_recording(dir.path()).unwrap(),
+            (saved, RecordingHealth::Recovered)
+        );
     }
 
     #[test]
@@ -333,15 +513,20 @@ impl Resampler {
 
 /// A recording that failed before the first sample can be started again.
 pub(crate) fn clear_empty_recording(directory: &Path) -> io::Result<()> {
-    let manifest = directory.join(MANIFEST_NAME);
-    if manifest.exists() && !directory.join(chunk_name(0)).exists() {
-        fs::remove_file(manifest)?;
+    require_empty_recording(directory)?;
+    for file in [MANIFEST_NAME, RECORDING_MARKER] {
+        match fs::remove_file(directory.join(file)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }
 
 /// Decode PCM or IEEE float WAV and publish the same chunks used for microphone input.
 pub fn import_wav(source: &Path, directory: &Path) -> io::Result<AudioManifest> {
+    require_empty_recording(directory)?;
     let parent = directory
         .parent()
         .ok_or_else(|| io::Error::other("缺少会议目录"))?;

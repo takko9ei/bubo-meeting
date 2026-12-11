@@ -13,7 +13,7 @@ function switchTime(ms: number) {
 }
 
 export function RecordingPanel({
-  recording, level, devices, participants, switches, blocked, pending, shortcutsEnabled,
+  recording, level, devices, participants, switches, blocked, pending, importing, shortcutsEnabled,
   onRecord, onTest, onControl, onMark, onImport, onRefreshDevices,
 }: {
   recording: Recording | null
@@ -23,10 +23,11 @@ export function RecordingPanel({
   switches: LiveSwitch[]
   blocked: boolean
   pending: boolean
+  importing: boolean
   shortcutsEnabled: boolean
-  onRecord: (device: string | null) => void | Promise<void>
+  onRecord: (device: string | null) => Promise<boolean>
   onTest: (device: string | null, onLevel: (level: InputLevel) => void) => Promise<boolean>
-  onControl: (control: CaptureControl) => void | Promise<void>
+  onControl: (control: CaptureControl) => Promise<boolean>
   onMark: (participant: number | null, at_ms: number, shortcut?: number) => Promise<void>
   onImport: () => void | Promise<void>
   onRefreshDevices: () => void | Promise<void>
@@ -35,16 +36,26 @@ export function RecordingPanel({
   const [levels, setLevels] = useState(EMPTY_LEVELS)
   const [testState, setTestState] = useState<'testing' | 'passed' | null>(null)
   const [testLevel, setTestLevel] = useState<InputLevel | null>(null)
+  const [starting, setStarting] = useState(false)
+  const [stopping, setStopping] = useState(false)
+  const action = useRef<'start' | 'stop' | null>(null)
   const [focused, setFocused] = useState(() => document.hasFocus())
   const [dismissedToast, setDismissedToast] = useState<number | null>(null)
   const timeline = useRef<HTMLOListElement>(null)
-  const state = recording?.state ?? 'idle'
+  const state = recording && stopping ? 'finalizing' : recording?.state ?? 'idle'
   const recordingNow = state === 'recording'
   const elapsed = state === 'idle' ? 0 : Math.max(recording?.elapsed_ms ?? 0, level?.elapsed_ms ?? 0)
   const latest = switches.at(-1)
   const confirmation = latest?.confirmed ? latest : null
   const showToast = confirmation && confirmation.id !== dismissedToast
   const selectedDevice = devices.some(input => input.id === device) ? device : ''
+
+  useEffect(() => {
+    if (!recording && action.current === 'stop') {
+      action.current = null
+      setStopping(false)
+    }
+  }, [recording])
 
   useEffect(() => {
     const focus = () => setFocused(true)
@@ -119,18 +130,75 @@ export function RecordingPanel({
     setTestState(passed ? 'passed' : null)
   }
 
+  async function startRecording() {
+    if (action.current) return
+    action.current = 'start'
+    setStarting(true)
+    setLevels(EMPTY_LEVELS)
+    setTestLevel(null)
+    setTestState(null)
+    await onRecord(selectedDevice || null)
+    action.current = null
+    setStarting(false)
+  }
+
+  async function stopRecording() {
+    if (action.current) return
+    action.current = 'stop'
+    setStopping(true)
+    if (!await onControl('stop')) {
+      action.current = null
+      setStopping(false)
+    }
+  }
+
+  if (state === 'idle') return <section className="audio-entry" aria-label="添加会议音频">
+    <section aria-labelledby="record-entry-title">
+      <h2 id="record-entry-title">录制会议</h2>
+      <p className="muted">使用麦克风录音。开始前请取得参会者同意。</p>
+      <button type="button" className="record-button" disabled={blocked || pending || starting} onClick={startRecording}>
+        <span className="record-dot" aria-hidden="true" />{starting ? '正在打开麦克风…' : '开始录音'}
+      </button>
+      {starting && <p className="muted" role="status">如果系统询问，请允许使用麦克风。</p>}
+      <details className="recording-device">
+        <summary>麦克风设置与测试</summary>
+        <div className="device-row">
+          <label className="sr-only" htmlFor="input-device">输入设备</label>
+          <select id="input-device" value={selectedDevice} onChange={event => setDevice(event.target.value)} disabled={blocked || pending}>
+            <option value="">系统默认麦克风</option>
+            {devices.map(input => <option key={input.id} value={input.id}>{input.name}{input.is_default ? ' · 默认' : ''}</option>)}
+          </select>
+          <button type="button" onClick={onRefreshDevices} disabled={blocked || pending}>刷新设备</button>
+          <button type="button" disabled={blocked || pending} onClick={testMicrophone}>麦克风测试</button>
+        </div>
+        <label className="level-meter">
+          麦克风电平 <meter min="0" max="1" value={meterLevel} aria-label="麦克风电平" />
+        </label>
+        {testState && <p className="muted" role="status">
+          {testState === 'testing' ? '正在测试麦克风，请说话（3 秒）' : '检测到麦克风信号'}
+        </p>}
+      </details>
+    </section>
+    <section aria-labelledby="import-entry-title">
+      <h2 id="import-entry-title">导入音频</h2>
+      <p className="muted">从本机选择已有的 WAV 录音。</p>
+      <button type="button" disabled={blocked || pending || starting} onClick={onImport}>选择 WAV 文件</button>
+      {importing && <p className="muted" role="status">选择文件后，Bubo 会在本机保存一份录音。</p>}
+    </section>
+  </section>
+
   return <section className="recording-panel" aria-label="录音">
-    <div className={state === 'idle' ? undefined : 'recording-monitor'}>
-      <p className="recording-state"><span className={recordingNow ? 'live-dot' : 'status-dot'} />{STATE_LABELS[state]}</p>
+    <div className="recording-monitor">
+      <p className="recording-state" role="status"><span className={recordingNow ? 'live-dot' : 'status-dot'} />{STATE_LABELS[state]}</p>
       <div className="timer" aria-label="录音时长">{timestamp(elapsed)}</div>
-      {state !== 'idle' && <section className="current-speaker" aria-labelledby="current-speaker-label"
+      <section className="current-speaker" aria-labelledby="current-speaker-label"
         style={{ '--speaker-color': currentSpeaker?.person?.color ?? NEUTRAL_COLOR } as CSSProperties}>
         <p id="current-speaker-label">当前发言人</p>
         <p key={latest?.id ?? 0} className={latest && latest.id > 0 ? 'speaker-value speaker-pulse' : 'speaker-value'}>
           <strong>{speakerLabel(currentSpeaker)}</strong>
           {speakerName(currentSpeaker) && <span>{speakerName(currentSpeaker)}</span>}
         </p>
-      </section>}
+      </section>
       <label className="level-meter">
         麦克风电平 <meter min="0" max="1" value={meterLevel} aria-label="麦克风电平" />
       </label>
@@ -141,38 +209,15 @@ export function RecordingPanel({
         return <line key={index} x1={5 + index * 10} x2={5 + index * 10} y1={29 - height} y2={29 + height} />
       })}
     </svg>
-    {state === 'idle' ? <>
-      <div className="device-row">
-        <label className="sr-only" htmlFor="input-device">输入设备</label>
-        <select id="input-device" value={selectedDevice} onChange={event => setDevice(event.target.value)} disabled={blocked || pending}>
-          <option value="">系统默认麦克风</option>
-          {devices.map(input => <option key={input.id} value={input.id}>{input.name}{input.is_default ? ' · 默认' : ''}</option>)}
-        </select>
-        <button type="button" className="quiet" onClick={onRefreshDevices} disabled={blocked || pending}>刷新设备</button>
-      </div>
-      <div className="record-controls">
-        <button type="button" className="record-button" disabled={blocked || pending}
-          onClick={() => { setLevels(EMPTY_LEVELS); setTestLevel(null); setTestState(null); void onRecord(selectedDevice || null) }}>
-          <span className="record-dot" />开始录音
-        </button>
-        <button type="button" disabled={blocked || pending} onClick={testMicrophone}>麦克风测试</button>
-      </div>
-      {testState && <p className="muted" role="status">
-        {testState === 'testing' ? '正在测试麦克风，请说话（3 秒）' : '检测到麦克风信号'}
-      </p>}
-      <p className="muted">{devices.length ? '录音前请取得参会者同意。' : '未检测到麦克风。'}</p>
-      <button type="button" className="quiet underlined" disabled={blocked || pending} onClick={onImport}>导入 WAV</button>
-    </> : <div className="record-controls">
-      {state !== 'finalizing' && <>
+    {state === 'finalizing' ? <p className="muted">正在保存最后一段音频。</p> : <div className="record-controls">
         <button type="button" onClick={() => onControl(recordingNow ? 'pause' : 'resume')} disabled={pending}>
           {recordingNow ? '暂停' : '继续录音'}
         </button>
-        <button type="button" className="record-button" onClick={() => onControl('stop')} disabled={pending}>
-          <span className="stop-square" />结束录音
+        <button type="button" className="record-button" onClick={stopRecording} disabled={pending}>
+          <span className="stop-square" />结束并保存
         </button>
-      </>}
     </div>}
-    {state !== 'idle' && <>
+    {state !== 'finalizing' && <>
       <div className="shortcuts" role="group" aria-label="发言人快捷键">
         <button type="button" disabled={!recordingNow} onClick={() => onMark(null, elapsed)}
           aria-keyshortcuts="0" aria-pressed={!currentSpeaker}><kbd>0</kbd>未标记</button>

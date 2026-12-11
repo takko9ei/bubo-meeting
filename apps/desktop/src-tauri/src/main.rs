@@ -36,6 +36,7 @@ fn main() {
             commands::mark_speaker,
             commands::import_audio,
             commands::start_pipeline,
+            commands::retry_diarization,
             commands::cancel_pipeline,
             commands::add_participant,
             commands::rename_participant,
@@ -51,6 +52,7 @@ fn main() {
             commands::codex_status,
             commands::reprobe_codex,
             commands::generate_summary,
+            commands::ask_meeting_question,
             commands::cancel_summary,
             commands::export_meeting,
         ])
