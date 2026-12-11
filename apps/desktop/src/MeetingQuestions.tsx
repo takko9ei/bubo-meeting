@@ -119,11 +119,18 @@ export function MeetingQuestions({ view, asking, blocked, onAsk }: {
               placeholder="会上关于周五是怎么讲的？整理一下"
               disabled={asking} onChange={event => { setQuestion(event.target.value); resetConsent() }} />
           </label>
-          <details className="question-passage-picker">
+          <details className="question-passage-picker" onKeyDown={event => {
+            if (event.key !== 'Escape' || event.nativeEvent.isComposing || !event.currentTarget.open) return
+            event.preventDefault()
+            const picker = event.currentTarget
+            picker.open = false
+            picker.querySelector('summary')?.focus()
+          }}>
             <summary>选择转录片段{selected.length ? ` · 已选 ${selected.length} 段` : ''}</summary>
             <label className="question-field">查找本场转录
               <input type="search" value={query} onChange={event => setQuery(event.target.value)} />
             </label>
+            <p className="muted">按 Esc 收起选段并返回标题。</p>
             <fieldset className="question-passages" disabled={asking}>
               <legend className="sr-only">发送给 Codex 的片段</legend>
               {matches.length === 0 && <p className="muted">没有匹配的片段。</p>}

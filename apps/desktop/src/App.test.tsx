@@ -441,6 +441,13 @@ describe('Bubo Meeting', () => {
     for (const text of [proposal.text, correction.text, decision.text]) {
       fireEvent.click(within(panel).getByRole('checkbox', { name: new RegExp(text) }))
     }
+    const pickerTitle = within(panel).getByText(/选择转录片段 · 已选 3 段/)
+    const lastPassage = within(panel).getByRole('checkbox', { name: new RegExp(decision.text) })
+    lastPassage.focus()
+    fireEvent.keyDown(lastPassage, { key: 'Escape' })
+    expect(pickerTitle.closest('details')?.open).toBe(false)
+    expect(document.activeElement).toBe(pickerTitle)
+    expect((within(panel).getByRole('checkbox', { name: /同意将本次问题/ }) as HTMLInputElement).checked).toBe(false)
     const send = within(panel).getByRole('button', { name: '发送问题' }) as HTMLButtonElement
     expect(send.disabled).toBe(true)
     fireEvent.click(send)
