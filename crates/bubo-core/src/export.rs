@@ -101,7 +101,7 @@ impl ExportFormat {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptSegment {
     pub start_ms: u64,
     pub end_ms: u64,

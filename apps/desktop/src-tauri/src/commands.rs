@@ -14,6 +14,7 @@ use bubo_core::{
     model::{Meeting, MeetingId, Note, Participant, ParticipantId, RecordingSwitch},
     paths::{AppPaths, Preferences},
     pipeline::{Cancellation, Progress, ProgressTracker, Stage},
+    question::{MeetingQuestion, QuestionRequest},
     recording::{Level, RecordingState},
     speech::{SpeechJob, SpeechOptions, SpeechRun},
     store::{ExportRecord, MeetingData, SPEAKER_COLORS, SegmentRange, SpeechStatus, Store},
@@ -36,10 +37,16 @@ pub struct Activity {
     processing: Option<Processing>,
     importing: Option<MeetingId>,
     summarizing: Option<Summarizing>,
+    questioning: Option<Questioning>,
     probing_codex: bool,
 }
 
 struct Summarizing {
+    meeting: MeetingId,
+    cancel: Arc<Cancellation>,
+}
+
+struct Questioning {
     meeting: MeetingId,
     cancel: Arc<Cancellation>,
 }
@@ -128,6 +135,7 @@ pub struct MeetingView {
     segments: Vec<TranscriptSegment>,
     speaker_undo: Option<SegmentRange>,
     speech_status: Option<SpeechStatus>,
+    questions: Vec<MeetingQuestion>,
     automatic_speakers: Vec<AutomaticSpeaker>,
     audio: AudioManifest,
     summary_error_detail: Option<String>,
@@ -166,6 +174,9 @@ impl Desktop {
                 job.cancel.cancel();
             }
             if let Some(job) = &activity.summarizing {
+                job.cancel.cancel();
+            }
+            if let Some(job) = &activity.questioning {
                 job.cancel.cancel();
             }
             let recording = activity.recording.take();
@@ -210,6 +221,10 @@ impl Activity {
             || self.importing == Some(meeting)
             || self
                 .summarizing
+                .as_ref()
+                .is_some_and(|job| job.meeting == meeting)
+            || self
+                .questioning
                 .as_ref()
                 .is_some_and(|job| job.meeting == meeting)
         {
@@ -322,7 +337,10 @@ pub async fn reprobe_codex(app: AppHandle, progress: Channel<SummaryStage>) -> R
         let state = app.state::<Desktop>();
         let codex = {
             let mut activity = state.activity()?;
-            if activity.summarizing.is_some() || activity.probing_codex {
+            if activity.summarizing.is_some()
+                || activity.questioning.is_some()
+                || activity.probing_codex
+            {
                 return Err("Codex 正在运行，请稍后重新探测".into());
             }
             let codex = state.paths.codex().map_err(display)?;
@@ -393,8 +411,8 @@ pub async fn generate_summary(
         let (snapshot, codex) = {
             let mut activity = state.activity()?;
             activity.require_meeting_idle(meeting)?;
-            if activity.summarizing.is_some() {
-                return Err("另一份纪要正在生成，请稍后重试".into());
+            if activity.summarizing.is_some() || activity.questioning.is_some() {
+                return Err("Codex 正在处理另一条请求，请稍后重试".into());
             }
             if activity.probing_codex {
                 return Err("正在探测 Codex 连接方式，请稍后生成纪要".into());
@@ -438,6 +456,60 @@ pub async fn generate_summary(
                 .set_summary_failure(meeting, &error.to_string(), Some(&error.detail))
                 .map_err(display),
         }
+    })
+    .await
+    .map_err(display)?
+}
+
+#[tauri::command]
+pub async fn ask_meeting_question(
+    app: AppHandle,
+    meeting: MeetingId,
+    request: QuestionRequest,
+) -> Result<()> {
+    if !request.consent {
+        return Err("请先确认本次问题与所选转录可发送给 Codex".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let cancel = Arc::new(Cancellation::default());
+        let (prepared, codex) = {
+            let mut activity = state.activity()?;
+            activity.require_meeting_idle(meeting)?;
+            if activity.questioning.is_some()
+                || activity.summarizing.is_some()
+                || activity.probing_codex
+            {
+                return Err("Codex 正在处理另一条请求，请稍后重试".into());
+            }
+            let mut store = state.store()?;
+            if store
+                .question_saved(meeting, &request.request_id)
+                .map_err(display)?
+            {
+                return Ok(());
+            }
+            let data = store.meeting_data(meeting).map_err(display)?;
+            let prepared = request
+                .authorize(&export::transcript(&data))
+                .map_err(display)?;
+            let codex = state.paths.codex().map_err(display)?;
+            activity.questioning = Some(Questioning {
+                meeting,
+                cancel: Arc::clone(&cancel),
+            });
+            (prepared, codex)
+        };
+
+        let answer = codex.answer_meeting_question(&prepared, &cancel);
+        let mut activity = state.activity()?;
+        activity.questioning = None;
+        let answer = answer.map_err(display)?;
+        cancel.check().map_err(display)?;
+        state
+            .store()?
+            .save_meeting_question(meeting, &prepared, &answer)
+            .map_err(display)
     })
     .await
     .map_err(display)?
@@ -496,6 +568,7 @@ pub fn open_meeting(state: State<'_, Desktop>, meeting: MeetingId) -> Result<Mee
         segments,
         speaker_undo: store.last_segment_correction(meeting),
         speech_status: store.speech_status(meeting).map_err(display)?,
+        questions: store.meeting_questions(meeting).map_err(display)?,
         automatic_speakers,
         audio,
         summary_error_detail: store.summary_error_detail(meeting).map_err(display)?,

@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { App } from './App'
-import type { Bootstrap, InputLevel, Meeting, MeetingView, Participant, Progress, Recording, SummaryItem, SummaryStage } from './api'
+import type { Bootstrap, InputLevel, Meeting, MeetingView, Participant, Progress, QuestionRequest, Recording, SummaryItem, SummaryStage } from './api'
 
 const events = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>())
 HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', '') }
@@ -403,6 +403,157 @@ describe('Bubo Meeting', () => {
     expect(invoke).toHaveBeenCalledWith('undo_segment_correction', { meeting: 17 })
     expect(invoke).not.toHaveBeenCalledWith('generate_summary', expect.anything())
     expect(invoke).not.toHaveBeenCalledWith('map_speaker', expect.anything())
+  })
+
+  it('submits only selected passage text after consent and preserves the overview on failure', async () => {
+    const proposal = { ...segment, start_ms: 4000, end_ms: 8000, speaker: 42, speaker_name: '小林', text: '周五只是候选。', uncertain: false }
+    const correction = { ...segment, start_ms: 7000, end_ms: 10000, speaker: 43, speaker_name: '小赵', text: '下周才决定。', uncertain: false }
+    const decision = { ...segment, start_ms: 12000, end_ms: 15000, speaker: 42, speaker_name: '小林', text: '今天没有决定日期。', uncertain: false }
+    view.segments = [proposal, correction, decision, { ...segment, start_ms: 20000, end_ms: 22000, text: '未选片段' }]
+    view.summary = {
+      overview: [{ text: '原有纪要内容保持原样。', citations: [] }],
+      topics: [], viewpoints: [], conclusions: [], actions: [], open_questions: [],
+    }
+    const original = view.summary
+    let complete: (() => void) | undefined
+    const fallback = vi.mocked(invoke).getMockImplementation()!
+    let fail = false
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'ask_meeting_question') {
+        if (fail) throw '回答格式或引用未通过核验，请重试'
+        return new Promise<void>(resolve => {
+          complete = () => {
+            const request = (args as { request: QuestionRequest }).request
+            view = { ...view, questions: [{
+              id: 1, question: request.question, answer: { status: 'insufficient', sources: [proposal, correction, decision] },
+            }] }
+            resolve()
+          }
+        })
+      }
+      return fallback(command, args)
+    })
+    render(<App />)
+    const panel = await screen.findByRole('region', { name: '问这场会议' })
+    fireEvent.click(within(panel).getByText('问这场会议', { exact: true }))
+    fireEvent.change(within(panel).getByRole('textbox', { name: '问题' }), { target: { value: '会上已经决定周五了吗？' } })
+    fireEvent.click(within(panel).getByText('选择转录片段', { exact: true }))
+    for (const text of [proposal.text, correction.text, decision.text]) {
+      fireEvent.click(within(panel).getByRole('checkbox', { name: new RegExp(text) }))
+    }
+    const send = within(panel).getByRole('button', { name: '发送问题' }) as HTMLButtonElement
+    expect(send.disabled).toBe(true)
+    fireEvent.click(send)
+    expect(invoke).not.toHaveBeenCalledWith('ask_meeting_question', expect.anything())
+    fireEvent.click(within(panel).getByRole('checkbox', { name: /同意将本次问题/ }))
+    fireEvent.click(send)
+    fireEvent.click(send)
+    expect(within(panel).getByRole('status').textContent).toMatch(/正在查找/)
+    const [sent] = vi.mocked(invoke).mock.calls.filter(([command]) => command === 'ask_meeting_question')
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'ask_meeting_question')).toHaveLength(1)
+    expect(sent?.[1]).toEqual({
+      meeting: 17,
+      request: {
+        request_id: expect.any(String), question: '会上已经决定周五了吗？', consent: true,
+        passages: [proposal, correction, decision].map((turn, index) => ({
+          index, start_ms: turn.start_ms, end_ms: turn.end_ms, text: turn.text,
+        })),
+      },
+    })
+    await act(async () => { complete?.() })
+    expect(await within(panel).findByText('所选转录里没有足够依据回答这个问题。')).toBeTruthy()
+    expect(within(panel).getAllByText('发言人归属不确定')).toHaveLength(2)
+    expect(within(panel).getByText(correction.text, { selector: 'blockquote' })).toBeTruthy()
+    expect(view.summary).toBe(original)
+    expect(within(screen.getByRole('region', { name: '纪要正文' })).getByText('原有纪要内容保持原样。')).toBeTruthy()
+    const transcript = screen.getByRole('region', { name: '转录稿' })
+    const cited = within(transcript).getByText(proposal.text).closest('article')!
+    cited.scrollIntoView = vi.fn()
+    fireEvent.click(within(panel).getByRole('button', { name: '跳到转录 00:00:04' }))
+    expect(document.activeElement).toBe(cited)
+
+    fail = true
+    fireEvent.change(within(panel).getByRole('textbox', { name: '问题' }), { target: { value: '再问一次' } })
+    fireEvent.click(within(panel).getByRole('checkbox', { name: new RegExp(proposal.text) }))
+    fireEvent.click(within(panel).getByRole('checkbox', { name: /同意将本次问题/ }))
+    fireEvent.click(send)
+    expect((await within(panel).findByRole('alert')).textContent).toContain('引用未通过核验')
+    expect(within(panel).getByRole('button', { name: '重试问题' }).hasAttribute('disabled')).toBe(true)
+    expect(within(panel).getByText('会上已经决定周五了吗？')).toBeTruthy()
+    expect(invoke).not.toHaveBeenCalledWith('generate_summary', expect.anything())
+  })
+
+  it('shows an organized answer above the complete quotes and links each point to its source', async () => {
+    const first = { ...segment, start_ms: 4000, end_ms: 8000, speaker: 42, speaker_name: '小林', text: '周五只是候选。', uncertain: false }
+    const second = { ...segment, start_ms: 7000, end_ms: 10000, speaker: 43, speaker_name: '小周', text: '下周才决定。', uncertain: false }
+    view.segments = [first, second]
+    view.questions = [{
+      id: 1, question: '会上关于周五是怎么讲的？',
+      answer: { status: 'answered', sources: [first, second],
+        points: [{ text: '周五是候选方案。', source_index: 0 }, { text: '要到下周才作决定。', source_index: 1 }] },
+    }]
+    render(<App />)
+    const panel = await screen.findByRole('region', { name: '问这场会议' })
+    const answer = within(panel).getByRole('list', { name: '整理结果' })
+    expect(within(answer).getByText('周五是候选方案。')).toBeTruthy()
+    expect(within(answer).getAllByText('发言人归属不确定')).toHaveLength(2)
+    const transcript = screen.getByRole('region', { name: '转录稿' })
+    const cite = within(transcript).getByText(second.text).closest('article')!
+    cite.scrollIntoView = vi.fn()
+    fireEvent.click(within(answer).getByRole('button', { name: '跳到转录 00:00:07' }))
+    expect(document.activeElement).toBe(cite)
+    const disclosure = within(panel).getByText('查看完整引用', { exact: true })
+    expect(disclosure.closest('details')?.open).toBe(false)
+    fireEvent.click(disclosure)
+    expect(disclosure.closest('details')?.open).toBe(true)
+    expect(within(panel).getByText(second.text, { selector: 'blockquote' })).toBeTruthy()
+  })
+
+  it('keeps a pending answer in its original meeting and distinguishes changed and stale sources after reopening', async () => {
+    view.segments = [{ ...segment, speaker: 42, speaker_name: '小林', uncertain: false }, {
+      ...segment, start_ms: 6000, end_ms: 7000, speaker: 42, speaker_name: '小林', text: '需要查阅初稿。', uncertain: false,
+    }]
+    const archived = view.segments.map(turn => ({ ...turn }))
+    const other = { ...view, meeting: { ...meeting, id: 18, title: '另一场会议' }, segments: [] }
+    initial.meetings.push(other.meeting)
+    let complete: (() => void) | undefined
+    const fallback = vi.mocked(invoke).getMockImplementation()!
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'open_meeting') return (args as { meeting: number }).meeting === 18 ? other : view
+      if (command === 'ask_meeting_question') {
+        return new Promise<void>(resolve => {
+          complete = () => {
+            view = { ...view, segments: [
+              { ...archived[0]!, speaker: 43, speaker_name: '小周' },
+              { ...archived[1]!, text: '修订后的转录。' },
+            ], questions: [{ id: 1, question: '原会议问题', answer: { status: 'answered', sources: archived } }] }
+            resolve()
+          }
+        })
+      }
+      return fallback(command, args)
+    })
+    render(<App />)
+    const panel = await screen.findByRole('region', { name: '问这场会议' })
+    fireEvent.click(within(panel).getByText('问这场会议', { exact: true }))
+    fireEvent.change(within(panel).getByRole('textbox', { name: '问题' }), { target: { value: '原会议问题' } })
+    fireEvent.click(within(panel).getByText('选择转录片段', { exact: true }))
+    for (const source of archived) fireEvent.click(within(panel).getByRole('checkbox', { name: new RegExp(source.text) }))
+    fireEvent.click(within(panel).getByRole('checkbox', { name: /同意将本次问题/ }))
+    fireEvent.click(within(panel).getByRole('button', { name: '发送问题' }))
+    fireEvent.click(screen.getByRole('button', { name: /另一场会议/ }))
+    await screen.findByRole('heading', { name: '另一场会议' })
+    await act(async () => { complete?.() })
+    expect(screen.queryByText('原会议问题')).toBeNull()
+    const empty = await screen.findByRole('region', { name: '问这场会议' })
+    fireEvent.click(within(empty).getByText('问这场会议', { exact: true }))
+    expect(within(empty).getByText('有转录稿后即可提问。')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /设计周会/ }))
+    const reopened = await screen.findByText('原会议问题')
+    expect(reopened).toBeTruthy()
+    expect(screen.getByText('发言人归属已更新')).toBeTruthy()
+    expect(screen.getByText('转录已更新 · 历史引用')).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: /跳到转录/ })).toHaveLength(1)
   })
 
   it('leaves a saved empty summary, retry, and the error visible together', async () => {

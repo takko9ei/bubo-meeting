@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { DiagnosticDetails } from './DiagnosticDetails'
-import { transcriptTurnId } from './MeetingDetails'
+import { focusTranscriptTurn, overlappingTurns } from './transcriptSources'
 import { summaryStageLabel, timestamp, type MeetingView, type Summary, type SummaryItem, type SummaryStage } from './api'
 
 function Elapsed({ started }: { started: number }) {
@@ -34,20 +34,9 @@ function SummarySources({ item, view }: { item: SummaryItem; view: MeetingView }
   if (!item.citations.length) return <span className="summary-no-source uncertain">引用未核实</span>
 
   const citation = openIndex === null ? undefined : item.citations[openIndex]
-  const matches = citation && (citation.verified || item.speaker) && citation.start_ms >= 0 && citation.end_ms >= citation.start_ms
-    ? view.segments.flatMap((turn, index) => {
-      const overlaps = citation.start_ms === citation.end_ms
-        ? turn.start_ms <= citation.start_ms && turn.end_ms > citation.start_ms
-        : turn.start_ms < citation.end_ms && turn.end_ms > citation.start_ms
-      return overlaps ? [{ turn, index }] : []
-    })
+  const matches = citation && (citation.verified || item.speaker)
+    ? overlappingTurns(view.segments, citation.start_ms, citation.end_ms)
     : []
-
-  function jumpToTranscript(turnIndex: number) {
-    const turn = document.getElementById(transcriptTurnId(view.meeting.id, turnIndex))
-    turn?.focus({ preventScroll: true })
-    turn?.scrollIntoView({ block: 'center' })
-  }
 
   return <>
     {item.citations.map((source, index) => <button key={index} type="button"
@@ -72,7 +61,7 @@ function SummarySources({ item, view }: { item: SummaryItem; view: MeetingView }
               {(turn.uncertain || turn.speaker === null) && <span className="uncertain"> · 不确定</span>}
               {' · '}{turn.text}
             </blockquote>
-            <button type="button" className="quiet summary-jump" onClick={() => jumpToTranscript(index)}
+            <button type="button" className="quiet summary-jump" onClick={() => focusTranscriptTurn(view.meeting.id, index)}
               aria-label={matches.length > 1 ? `跳到转录 ${timestamp(turn.start_ms)}` : undefined}>跳到转录</button>
           </div>)}
         </> : citation.verified && <p className="muted">当前转录稿中找不到对应片段。</p>}
