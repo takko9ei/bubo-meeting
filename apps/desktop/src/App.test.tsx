@@ -57,6 +57,66 @@ afterEach(() => {
 })
 
 describe('Bubo Meeting', () => {
+  it('keeps opening, importing and saving mutually exclusive in the recording entry', async () => {
+    const fallback = vi.mocked(invoke).getMockImplementation()!
+    let finishStart = () => {}
+    let cancelImport = () => {}
+    vi.mocked(invoke).mockImplementation((command, args) => {
+      if (command === 'start_recording') return new Promise(resolve => { finishStart = () => resolve(undefined) })
+      if (command === 'import_audio') return new Promise(resolve => { cancelImport = () => resolve(false) })
+      return fallback(command, args)
+    })
+    render(<App />)
+    const start = await screen.findByRole('button', { name: '开始录音' })
+    const load = screen.getByRole('button', { name: '选择 WAV 文件' }) as HTMLButtonElement
+    fireEvent.click(load)
+    fireEvent.click(load)
+    fireEvent.click(start)
+    expect(screen.getByText(/选择文件后/)).toBeTruthy()
+    expect(vi.mocked(invoke).mock.calls.filter(([name]) => name === 'import_audio')).toHaveLength(1)
+    expect(invoke).not.toHaveBeenCalledWith('start_recording', expect.anything())
+    await act(async () => cancelImport())
+    expect(load.disabled).toBe(false)
+
+    fireEvent.click(start)
+    fireEvent.click(start)
+    expect(await screen.findByText('正在打开麦克风…')).toBeTruthy()
+    expect(load.disabled).toBe(true)
+    expect(vi.mocked(invoke).mock.calls.filter(([name]) => name === 'start_recording')).toHaveLength(1)
+    await act(async () => {
+      events.get('recording-state')?.({ payload: { meeting: 17, state: 'recording', elapsed_ms: 6000 } })
+      finishStart()
+    })
+    const stop = screen.getByRole('button', { name: '结束并保存' })
+    fireEvent.click(stop)
+    fireEvent.click(stop)
+    expect(await screen.findByText('正在保存录音')).toBeTruthy()
+    expect(vi.mocked(invoke).mock.calls.filter(([name]) => name === 'control_recording')).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: '开始录音' })).toBeNull()
+
+    view = { ...view, audio: { chunks: [{}], total_duration_ms: 6000 }, audio_health: 'saved' }
+    await act(async () => events.get('recording-state')?.({ payload: { meeting: 17, state: 'idle', elapsed_ms: 6000 } }))
+    expect(await screen.findByText('音频已保存')).toBeTruthy()
+  })
+
+  it('offers processing of the recovered recording and protects unreadable existing files', async () => {
+    view = { ...view, audio: { chunks: [{}], total_duration_ms: 5000 }, audio_health: 'recovered' }
+    const app = render(<App />)
+    expect(await screen.findByText('已恢复录音')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '开始转录' }))
+    expect(invoke).toHaveBeenCalledWith('start_pipeline', { meeting: 17, options: {
+      language: 'auto', expected_speakers: null, fresh: false,
+    } })
+    app.unmount()
+
+    view = { ...view, audio: { chunks: [], total_duration_ms: 0 }, audio_health: 'unavailable' }
+    render(<App />)
+    expect(await screen.findByText(/原音频文件仍保留/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '开始录音' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '选择 WAV 文件' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '开始转录' })).toBeNull()
+  })
+
   it('explains a single automatic group and keeps the expected count empty', async () => {
     view = { ...view,
       audio: { total_duration_ms: 9000, chunks: [{}] },
@@ -520,7 +580,7 @@ describe('Bubo Meeting', () => {
     render(<App />)
     fireEvent.click(await screen.findByRole('button', { name: '设置' }))
     expect(await screen.findByText('未找到 Codex')).toBeTruthy()
-    expect(screen.getByText('纪要输出 · 本地校验 JSON')).toBeTruthy()
+    expect(screen.getByText('找不到 Codex CLI，请安装后重试').closest('details')?.open).toBe(false)
     expect((screen.getByLabelText('术语表') as HTMLTextAreaElement).value).toBe('SSQ\nROS')
     expect((screen.getByLabelText('纪要生成总时限（秒）') as HTMLInputElement).value).toBe('300')
     fireEvent.change(screen.getByLabelText('Codex CLI 路径'), { target: { value: '/opt/test/bin/codex' } })
@@ -529,14 +589,15 @@ describe('Bubo Meeting', () => {
     fireEvent.change(screen.getByLabelText('模型名称'), { target: { value: 'gpt-6.2-sol' } })
     fireEvent.change(screen.getByLabelText('纪要生成总时限（秒）'), { target: { value: '90' } })
     fireEvent.change(screen.getByLabelText('术语表'), { target: { value: ' HRV \n\nSRT' } })
-    fireEvent.click(screen.getByLabelText(/中文 Whisper 标点提示/))
+    fireEvent.click(screen.getByLabelText('中文转录时提示添加标点'))
     fireEvent.click(screen.getByLabelText('转录后自动补全中文标点'))
     fireEvent.click(screen.getByRole('button', { name: '保存设置' }))
     expect(await screen.findByText('codex-cli 0.173.0')).toBeTruthy()
     expect(screen.getByText('/opt/test/bin/codex')).toBeTruthy()
     expect(screen.getByText('已连接')).toBeTruthy()
     expect(screen.getByText('来源 手动指定')).toBeTruthy()
-    expect(screen.getByText('纪要输出 · 本地校验 JSON')).toBeTruthy()
+    fireEvent.click(screen.getByText('连接详情'))
+    expect(screen.getByText('codex-cli 0.173.0').closest('details')?.open).toBe(true)
     expect(saved).toEqual({
       codex_path: '/opt/test/bin/codex', codex_model: 'gpt-6.2-sol', summary_timeout_secs: 90,
       chinese_prompt: false, restore_punctuation: false, glossary: ['HRV', 'SRT'],
@@ -571,7 +632,7 @@ describe('Bubo Meeting', () => {
     act(() => report({ checking_connection: 1 }))
     expect(screen.getByText('正在用合成样本自检 Codex 连接')).toBeTruthy()
     act(() => finish())
-    expect(await screen.findByText('纪要输出 · 本地校验 JSON')).toBeTruthy()
+    expect(await screen.findByText('已连接')).toBeTruthy()
     expect(button.disabled).toBe(false)
     fireEvent.click(screen.getByText('查看连接自检报告'))
     fireEvent.click(screen.getByRole('button', { name: '复制诊断文本' }))
@@ -653,7 +714,7 @@ describe('Bubo Meeting', () => {
     view.segments = [segment]
     render(<App />)
     fireEvent.click(await screen.findByRole('button', { name: '设置' }))
-    const setting = screen.getByLabelText('ASR 模型') as HTMLSelectElement
+    const setting = screen.getByLabelText('本地转录模型') as HTMLSelectElement
     expect(setting.value).toBe('large_v3_turbo')
     fireEvent.change(setting, { target: { value: 'base' } })
     await waitFor(() => expect(setting.value).toBe('base'))
@@ -666,9 +727,12 @@ describe('Bubo Meeting', () => {
     fireEvent.click(screen.getByRole('button', { name: '重新处理' }))
     const progress: Progress = { meeting: 17, stage: 'models', percent: 9, message: '下载 ggml-base.bin · 52% · 第 2/3 次' }
     act(() => events.get('pipeline-progress')?.({ payload: progress }))
-    expect(within(screen.getByRole('region', { name: '转录与分离' })).getByRole('status').textContent).toContain('52% · 第 2/3 次')
+    expect(within(screen.getByRole('region', { name: '转录与分离' })).getByRole('status').textContent).toContain('准备本地模型')
+    expect(screen.getByText(/52% · 第 2\/3 次/).closest('details')?.open).toBe(false)
     act(() => events.get('pipeline-progress')?.({ payload: { ...progress, stage: 'failed', message: '下载或校验模型 ggml-base.bin 失败' } }))
-    expect(screen.getByRole('alert').textContent).toContain('下载或校验模型 ggml-base.bin 失败')
+    expect(screen.getByRole('alert').textContent).toContain('音频仍可重新处理')
+    fireEvent.click(screen.getByText('进度详情'))
+    expect(screen.getByText('下载或校验模型 ggml-base.bin 失败').closest('details')?.open).toBe(true)
     const retry = screen.getByRole('button', { name: '重试处理' }) as HTMLButtonElement
     await waitFor(() => expect(retry.disabled).toBe(false))
     fireEvent.click(retry)
@@ -765,7 +829,8 @@ describe('Bubo Meeting', () => {
     fireEvent.click(await screen.findByRole('button', { name: '开始录音' }))
     const alert = await screen.findByRole('alert')
     expect(within(alert).getByText('麦克风未授权或不可用')).toBeTruthy()
-    expect(within(alert).getByText(/CoreAudio OSStatus -50/)).toBeTruthy()
+    expect(within(alert).getByText(/CoreAudio OSStatus -50/).closest('details')?.open).toBe(false)
+    fireEvent.click(within(alert).getByText('麦克风详情'))
     fireEvent.click(within(alert).getByRole('button', { name: '打开系统设置' }))
     expect(invoke).toHaveBeenCalledWith('open_microphone_settings')
     act(() => events.get('recording-error')?.({
@@ -790,12 +855,13 @@ describe('Bubo Meeting', () => {
       return fallback(command, args)
     })
     render(<App />)
+    fireEvent.click(await screen.findByText('麦克风设置与测试'))
     const select = await screen.findByLabelText('输入设备')
     await screen.findByRole('option', { name: '测试麦克风 · 默认' })
     fireEvent.change(select, { target: { value: 'input' } })
     fireEvent.click(screen.getByRole('button', { name: '麦克风测试' }))
     expect(invoke).toHaveBeenCalledWith('test_microphone', { device: 'input', levels: expect.anything() })
-    expect(within(screen.getByRole('region', { name: '录音' })).getByRole('status').textContent).toContain('3 秒')
+    expect(within(screen.getByRole('region', { name: '录制会议' })).getByRole('status').textContent).toContain('3 秒')
     expect((screen.getByRole('button', { name: '开始录音' }) as HTMLButtonElement).disabled).toBe(true)
     act(() => receiveLevel?.({ elapsed_ms: 50, rms: 0.25, peak: 0.5 }))
     expect((screen.getByLabelText('麦克风电平') as HTMLMeterElement).value).toBe(0.25)
