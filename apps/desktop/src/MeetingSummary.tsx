@@ -34,14 +34,16 @@ function SummarySources({ item, view }: { item: SummaryItem; view: MeetingView }
   if (!item.citations.length) return <span className="summary-no-source uncertain">引用未核实</span>
 
   const citation = openIndex === null ? undefined : item.citations[openIndex]
-  const turnIndex = citation?.verified && citation.start_ms >= 0 && citation.end_ms >= citation.start_ms
-    ? view.segments.findIndex(turn => citation.start_ms === citation.end_ms
-      ? turn.start_ms <= citation.start_ms && turn.end_ms > citation.start_ms
-      : turn.start_ms < citation.end_ms && turn.end_ms > citation.start_ms)
-    : -1
-  const excerpt = view.segments[turnIndex]
+  const matches = citation && (citation.verified || item.speaker) && citation.start_ms >= 0 && citation.end_ms >= citation.start_ms
+    ? view.segments.flatMap((turn, index) => {
+      const overlaps = citation.start_ms === citation.end_ms
+        ? turn.start_ms <= citation.start_ms && turn.end_ms > citation.start_ms
+        : turn.start_ms < citation.end_ms && turn.end_ms > citation.start_ms
+      return overlaps ? [{ turn, index }] : []
+    })
+    : []
 
-  function jumpToTranscript() {
+  function jumpToTranscript(turnIndex: number) {
     const turn = document.getElementById(transcriptTurnId(view.meeting.id, turnIndex))
     turn?.focus({ preventScroll: true })
     turn?.scrollIntoView({ block: 'center' })
@@ -61,9 +63,18 @@ function SummarySources({ item, view }: { item: SummaryItem; view: MeetingView }
           <span>{citationRange(citation)}</span>
           {!citation.verified && <span className="uncertain">引用未核实</span>}
         </div>
-        {excerpt ? <>
-          <blockquote><strong>{excerpt.speaker_name}</strong> · {excerpt.text}</blockquote>
-          <button type="button" className="quiet summary-jump" onClick={jumpToTranscript}>跳到转录</button>
+        {item.speaker && <p className="muted">纪要保存时记录的发言人：{item.speaker}</p>}
+        {matches.length > 0 ? <>
+          {!citation.verified && <p className="muted">下方仅显示同一时间的当前转录，纪要归属未核实。</p>}
+          {matches.length > 1 && <p className="muted">此时间对应多段当前转录，单凭时间无法确定引用的是哪一段。</p>}
+          {matches.map(({ turn, index }) => <div className="summary-excerpt" key={index}>
+            <blockquote><strong>当前转录 · {turn.speaker === null ? '未知发言人' : turn.speaker_name}</strong>
+              {(turn.uncertain || turn.speaker === null) && <span className="uncertain"> · 不确定</span>}
+              {' · '}{turn.text}
+            </blockquote>
+            <button type="button" className="quiet summary-jump" onClick={() => jumpToTranscript(index)}
+              aria-label={matches.length > 1 ? `跳到转录 ${timestamp(turn.start_ms)}` : undefined}>跳到转录</button>
+          </div>)}
         </> : citation.verified && <p className="muted">当前转录稿中找不到对应片段。</p>}
       </>}
     </div>
@@ -72,7 +83,8 @@ function SummarySources({ item, view }: { item: SummaryItem; view: MeetingView }
 
 function SummaryLine({ item, view }: { item: SummaryItem; view?: MeetingView }) {
   return <div className="summary-line">
-    {item.speaker && <strong>{item.speaker} · </strong>}{item.text}
+    {item.speaker && <strong>{item.citations.some(citation => citation.verified) ? '' : '纪要记录：'}
+      {item.speaker} · </strong>}{item.text}
     {view ? <SummarySources key={JSON.stringify(item)} item={item} view={view} /> :
       <div className="summary-exact-sources">
         {!item.citations.length && <span className="uncertain">引用未核实</span>}

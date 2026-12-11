@@ -8,6 +8,7 @@ const { chromium } = await import(
   process.env.BUBO_PLAYWRIGHT_MODULE ? pathToFileURL(process.env.BUBO_PLAYWRIGHT_MODULE).href : 'playwright-core'
 )
 const destination = resolve(process.argv[2] ?? '/tmp/bubo-notes-preview')
+const speakers = process.argv.includes('--speakers')
 await mkdir(destination, { recursive: true })
 
 const meeting = { id: 1, title: '社区展览设计会', created_at_ms: Date.UTC(2026, 11, 10, 2), title_source: 'manual' }
@@ -36,6 +37,15 @@ const fixture = {
     actions: [{ item: item('更新入口和阅览室两处的指示牌。', source(28010, 34750)), owner: '小林', due: '周五' }],
     open_questions: [item('标牌尺寸和摆放位置待图书馆确认。', source(49100, 53800, false))],
   },
+}
+if (speakers) {
+  fixture.participants.push({ id: 2, name: '小周', color: '#997246', shortcut: 2, source: 'manual' })
+  fixture.automatic_speakers = [
+    { label: 'speaker_00', name: '说话人 A' }, { label: 'speaker_01', name: '说话人 B' },
+  ]
+  fixture.segments[0] = { ...fixture.segments[0], speaker: 'speaker_00', speaker_name: '说话人 A' }
+  fixture.segments[1] = { ...fixture.segments[1], speaker: 'speaker_01', speaker_name: '说话人 B', uncertain: true }
+  fixture.summary = null
 }
 const initial = {
   acknowledged: true, meetings: [meeting], recording: null, recording_switches: [],
@@ -74,6 +84,46 @@ try {
       }
     }, { fixture, initial })
     await page.goto(url.href)
+    if (speakers) {
+      const transcript = page.getByRole('region', { name: '转录稿' })
+      const manage = transcript.getByRole('link', { name: '管理整场发言人' })
+      const correct = transcript.getByRole('button', { name: '只改这一段的发言人 00:00:28' })
+      await correct.waitFor()
+      await page.evaluate(() => document.fonts.ready)
+      assert.ok(await transcript.getByText('未知发言人').isVisible())
+      assert.equal(await transcript.getByText('不确定', { exact: true }).count(), 2)
+      assert.equal(await page.getByText(/^ASR 模型 ·/).isVisible(), false)
+
+      await manage.focus()
+      await manage.press('Enter')
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'people-title')
+      const groups = page.getByText('自动分组', { exact: true })
+      await groups.focus()
+      await groups.press('Enter')
+      const group = page.getByRole('button', { name: '说话人 B', exact: true })
+      await group.focus()
+      await group.press('Enter')
+      await page.getByText('本次会议 · 此分组的所有段').waitFor()
+      await group.press('Escape')
+      assert.ok(await group.evaluate(element => document.activeElement === element))
+
+      await correct.focus()
+      await correct.press('Enter')
+      const selector = transcript.getByRole('combobox', { name: '这一段的发言人' })
+      await selector.waitFor()
+      assert.ok(await selector.evaluate(element => document.activeElement === element))
+      await selector.press('Escape')
+      assert.ok(await correct.evaluate(element => document.activeElement === element))
+      await correct.press('Enter')
+      await selector.waitFor()
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth &&
+        [...document.querySelectorAll('.workspace, .meeting-content, .transcript')]
+          .every(element => element.scrollWidth <= element.clientWidth)))
+      await transcript.scrollIntoViewIfNeeded()
+      await page.screenshot({ path: join(destination, `Bubo-speakers-${width}.png`) })
+      await page.close()
+      continue
+    }
     const reading = page.getByRole('region', { name: '纪要正文' })
     await reading.waitFor()
     await page.evaluate(() => document.fonts.ready)

@@ -16,7 +16,7 @@ use bubo_core::{
     pipeline::{Cancellation, Progress, ProgressTracker, Stage},
     recording::{Level, RecordingState},
     speech::{self, SpeechError, SpeechOptions},
-    store::{ExportRecord, MeetingData, SPEAKER_COLORS, Store},
+    store::{ExportRecord, MeetingData, SPEAKER_COLORS, SegmentRange, Store},
     summary::{CodexStatus, SummaryError, SummaryStage},
 };
 use serde::Serialize;
@@ -126,6 +126,7 @@ pub struct MeetingView {
     #[serde(flatten)]
     data: MeetingData,
     segments: Vec<TranscriptSegment>,
+    speaker_undo: Option<SegmentRange>,
     automatic_speakers: Vec<AutomaticSpeaker>,
     audio: AudioManifest,
     summary_error_detail: Option<String>,
@@ -492,6 +493,7 @@ pub fn open_meeting(state: State<'_, Desktop>, meeting: MeetingId) -> Result<Mee
     Ok(MeetingView {
         data,
         segments,
+        speaker_undo: store.last_segment_correction(meeting),
         automatic_speakers,
         audio,
         summary_error_detail: store.summary_error_detail(meeting).map_err(display)?,
@@ -884,7 +886,17 @@ pub fn correct_segment(
     activity.require_meeting_idle(meeting)?;
     state
         .store()?
-        .correct_segment(meeting, start_ms, end_ms, participant)
+        .correct_transcript_segment(meeting, start_ms, end_ms, participant)
+        .map_err(display)
+}
+
+#[tauri::command]
+pub fn undo_segment_correction(state: State<'_, Desktop>, meeting: MeetingId) -> Result<()> {
+    let activity = state.activity()?;
+    activity.require_meeting_idle(meeting)?;
+    state
+        .store()?
+        .undo_segment_correction(meeting)
         .map_err(display)
 }
 

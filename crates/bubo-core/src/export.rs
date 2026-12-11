@@ -149,11 +149,12 @@ pub(crate) fn transcript_words(data: &MeetingData, words: &[Word]) -> Vec<Transc
                 start_ms: segment.start_ms,
                 end_ms: segment.end_ms.max(segment.start_ms + 1),
                 speaker_name: speaker_name(data, segment.speaker.as_ref()),
-                speaker: segment.speaker,
-                text: join_words(&segment.words),
-                uncertain: segment.attribution == Attribution::Uncertain
+                uncertain: segment.speaker.is_none()
+                    || segment.attribution == Attribution::Uncertain
                     || low_confidence
                     || segment.words.iter().any(|word| !word.asr_flags.is_empty()),
+                speaker: segment.speaker,
+                text: join_words(&segment.words),
             }
         })
         .collect()

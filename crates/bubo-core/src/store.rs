@@ -68,7 +68,24 @@ pub struct MeetingData {
     pub exports: Vec<ExportRecord>,
 }
 
+type SegmentCorrection = (u64, u64, Option<ParticipantId>);
+
+#[derive(Clone, Copy, Serialize)]
+pub struct SegmentRange {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+struct SegmentUndo {
+    meeting: MeetingId,
+    range: SegmentRange,
+    before: Vec<SegmentCorrection>,
+    after: Vec<SegmentCorrection>,
+    previous_words: Vec<Word>,
+}
+
 pub struct Store {
+    segment_undo: Option<SegmentUndo>,
     connection: Connection,
     audio_root: PathBuf,
 }
@@ -81,6 +98,7 @@ impl Store {
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
         fs::create_dir_all(&audio_root)?;
         let mut store = Self {
+            segment_undo: None,
             connection,
             audio_root: fs::canonicalize(audio_root)?,
         };
@@ -469,6 +487,29 @@ impl Store {
         })
     }
 
+    pub fn correct_transcript_segment(
+        &mut self,
+        id: MeetingId,
+        start: u64,
+        end: u64,
+        participant: Option<ParticipantId>,
+    ) -> Result<()> {
+        let data = self.meeting_data(id)?;
+        let segments = crate::export::transcript(&data);
+        if segments
+            .iter()
+            .filter(|turn| turn.start_ms < end && start < turn.end_ms)
+            .count()
+            != 1
+            || !segments
+                .iter()
+                .any(|turn| turn.start_ms == start && turn.end_ms == end)
+        {
+            return Err(StoreError::Invalid("只可修正当前转录稿中时间不重叠的一段"));
+        }
+        self.correct_segment(id, start, end, participant)
+    }
+
     pub fn correct_segment(
         &mut self,
         id: MeetingId,
@@ -479,30 +520,69 @@ impl Store {
         if start >= end {
             return Err(StoreError::Invalid("转录段的时间范围无效"));
         }
-        self.update_data(id, |tx| {
-            let previous: Vec<(u64, u64, Option<ParticipantId>)> = select(tx,
-                "SELECT start_ms, end_ms, participant_id FROM segment_corrections
-                 WHERE meeting_id=?1 AND start_ms<?3 AND end_ms>?2", params![id, start, end],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-            tx.execute(
-                "DELETE FROM segment_corrections WHERE meeting_id=?1 AND start_ms<?3 AND end_ms>?2",
-                params![id, start, end],
-            )?;
-            let mut insert = tx.prepare(
-                "INSERT INTO segment_corrections(meeting_id, start_ms, end_ms, participant_id) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for (left, right, old_participant) in previous {
+        let undo = self.update_data(id, |tx| {
+            let before = read_corrections(tx, id, start, end)?;
+            let previous_words = words_in_range(tx, id, start, end)?;
+            let mut after = vec![(start, end, participant)];
+            for &(left, right, old_participant) in &before {
                 if left < start {
-                    insert.execute(params![id, left, start, old_participant])?;
+                    after.push((left, start, old_participant));
                 }
                 if right > end {
-                    insert.execute(params![id, end, right, old_participant])?;
+                    after.push((end, right, old_participant));
                 }
             }
-            insert.execute(params![id, start, end, participant])?;
-            realign_words(tx, id)
-        })
+            after.sort_by_key(|row| row.0);
+            replace_corrections(tx, id, start, end, &after)?;
+            Ok(SegmentUndo {
+                meeting: id,
+                range: SegmentRange {
+                    start_ms: start,
+                    end_ms: end,
+                },
+                before,
+                after,
+                previous_words,
+            })
+        })?;
+        self.segment_undo = Some(undo);
+        Ok(())
+    }
+
+    pub fn last_segment_correction(&self, id: MeetingId) -> Option<SegmentRange> {
+        self.segment_undo
+            .as_ref()
+            .filter(|undo| undo.meeting == id)
+            .map(|undo| undo.range)
+    }
+
+    pub fn undo_segment_correction(&mut self, id: MeetingId) -> Result<()> {
+        let Some(undo) = self.segment_undo.take() else {
+            return Err(StoreError::Invalid("没有可撤销的逐段修正"));
+        };
+        if undo.meeting != id {
+            self.segment_undo = Some(undo);
+            return Err(StoreError::Invalid("没有可撤销的逐段修正"));
+        }
+        let left = undo.after[0].0;
+        let right = undo.after.last().unwrap().1;
+        let result = self.update_data(id, |tx| {
+            let changed = StoreError::Invalid("转录或发言人归属已经更新，无法安全撤销此修正");
+            if read_corrections(tx, id, left, right)? != undo.after {
+                return Err(changed);
+            }
+            replace_corrections(tx, id, left, right, &undo.before)?;
+            if words_in_range(tx, id, undo.range.start_ms, undo.range.end_ms)?
+                != undo.previous_words
+            {
+                return Err(changed);
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            self.segment_undo = Some(undo);
+        }
+        result
     }
 
     pub fn map_speaker(
@@ -664,18 +744,18 @@ impl Store {
         self.delete(None)
     }
 
-    fn update_data(
+    fn update_data<T>(
         &mut self,
         id: MeetingId,
-        apply: impl FnOnce(&Transaction<'_>) -> Result<()>,
-    ) -> Result<()> {
+        apply: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_meeting(&tx, id)?;
-        apply(&tx)?;
+        let result = apply(&tx)?;
         tx.commit()?;
-        Ok(())
+        Ok(result)
     }
 
     fn delete(&mut self, id: Option<MeetingId>) -> Result<()> {
@@ -1017,6 +1097,56 @@ fn append_recording_marks(tx: &Transaction<'_>, id: MeetingId, duration_ms: u64)
     Ok(added)
 }
 
+fn words_in_range(
+    connection: &Connection,
+    id: MeetingId,
+    start: u64,
+    end: u64,
+) -> Result<Vec<Word>> {
+    Ok(read_words(connection, id)?
+        .into_iter()
+        .filter(|word| {
+            let middle = word.start_ms + (word.end_ms - word.start_ms) / 2;
+            (start..end).contains(&middle)
+        })
+        .collect())
+}
+
+fn read_corrections(
+    connection: &Connection,
+    id: MeetingId,
+    start: u64,
+    end: u64,
+) -> Result<Vec<SegmentCorrection>> {
+    select(
+        connection,
+        "SELECT start_ms, end_ms, participant_id FROM segment_corrections
+         WHERE meeting_id=?1 AND start_ms<?3 AND end_ms>?2 ORDER BY start_ms",
+        params![id, start, end],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+}
+
+fn replace_corrections(
+    tx: &Transaction<'_>,
+    id: MeetingId,
+    start: u64,
+    end: u64,
+    corrections: &[SegmentCorrection],
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM segment_corrections WHERE meeting_id=?1 AND start_ms<?3 AND end_ms>?2",
+        params![id, start, end],
+    )?;
+    let mut insert = tx.prepare(
+        "INSERT INTO segment_corrections(meeting_id, start_ms, end_ms, participant_id) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for &(left, right, participant) in corrections {
+        insert.execute(params![id, left, right, participant])?;
+    }
+    realign_words(tx, id)
+}
+
 fn realign_words(tx: &Transaction<'_>, id: MeetingId) -> Result<()> {
     let mut words = read_words(tx, id)?;
     project_words(tx, id, &mut words)?;
@@ -1318,6 +1448,146 @@ mod tests {
                 .is_err()
         );
         assert_eq!(store.meeting_data(first.id).unwrap().speaker_marks, [mark]);
+    }
+
+    #[test]
+    fn segment_undo_restores_auto_and_explicit_unknown_without_touching_other_turns() {
+        let (dir, mut store) = setup();
+        let meeting = store.create_meeting("测试会议", 10).unwrap().id;
+        let other = store.create_meeting("另一场", 20).unwrap().id;
+        let person = store
+            .add_participant(meeting, "甲", "#aabbcc", None)
+            .unwrap()
+            .id;
+        let outside = store
+            .add_participant(other, "乙", "#aabbcc", None)
+            .unwrap()
+            .id;
+        store
+            .apply_pipeline(
+                meeting,
+                9_000,
+                "test",
+                vec![
+                    Word::new("候选", 0, 1_000),
+                    Word::new("延期", 3_000, 4_000),
+                    Word::new("待定", 6_000, 7_000),
+                ],
+                &[
+                    DiarizationInterval {
+                        start_ms: 0,
+                        end_ms: 4_000,
+                        ..interval("A")
+                    },
+                    DiarizationInterval {
+                        start_ms: 6_000,
+                        end_ms: 7_000,
+                        ..interval("B")
+                    },
+                ],
+            )
+            .unwrap();
+        store.correct_segment(meeting, 5_500, 7_500, None).unwrap();
+        let baseline = store.meeting_data(meeting).unwrap().words;
+        assert_eq!(baseline[0].attribution, Attribution::Auto);
+        assert_eq!(baseline[2].speaker, None);
+        assert_eq!(baseline[2].attribution, Attribution::Uncertain);
+
+        assert!(
+            store
+                .correct_transcript_segment(meeting, 0, 4_000, Some(person))
+                .is_err()
+        );
+        assert!(
+            store
+                .correct_transcript_segment(meeting, 0, 1_000, Some(outside))
+                .is_err()
+        );
+        store
+            .correct_transcript_segment(meeting, 0, 1_000, None)
+            .unwrap();
+        assert!(store.last_segment_correction(other).is_none());
+        assert!(store.undo_segment_correction(other).is_err());
+        let corrected = store.meeting_data(meeting).unwrap().words;
+        assert_eq!(corrected[0].speaker, None);
+        assert_eq!(corrected[1..], baseline[1..]);
+        store.undo_segment_correction(meeting).unwrap();
+        assert_eq!(store.meeting_data(meeting).unwrap().words, baseline);
+
+        store
+            .correct_transcript_segment(meeting, 6_000, 7_000, Some(person))
+            .unwrap();
+        assert_eq!(
+            store.meeting_data(meeting).unwrap().words[2].speaker,
+            Some(SpeakerId::Participant(person))
+        );
+        store.undo_segment_correction(meeting).unwrap();
+        assert_eq!(store.meeting_data(meeting).unwrap().words, baseline);
+        assert_eq!(
+            read_corrections(&store.connection, meeting, 0, 9_000).unwrap(),
+            [(5_500, 7_500, None)]
+        );
+
+        store
+            .correct_transcript_segment(meeting, 6_000, 7_000, Some(person))
+            .unwrap();
+        drop(store);
+        let mut reopened =
+            Store::open(dir.path().join("bubo.sqlite"), dir.path().join("audio")).unwrap();
+        assert_eq!(
+            reopened.meeting_data(meeting).unwrap().words[2].speaker,
+            Some(SpeakerId::Participant(person))
+        );
+        assert!(reopened.last_segment_correction(meeting).is_none());
+    }
+
+    #[test]
+    fn rejects_overlapping_edits_and_rolls_back_an_undo_that_would_restore_stale_data() {
+        let (_dir, mut store) = setup();
+        let meeting = store.create_meeting("测试会议", 0).unwrap().id;
+        let a = store
+            .add_participant(meeting, "甲", "#aabbcc", None)
+            .unwrap()
+            .id;
+        let b = store
+            .add_participant(meeting, "乙", "#ccddee", None)
+            .unwrap()
+            .id;
+        store
+            .record_speaker_switch(meeting, 4_000, Some(a))
+            .unwrap();
+        store
+            .record_speaker_switch(meeting, 8_000, Some(b))
+            .unwrap();
+        store
+            .record_speaker_switch(meeting, 12_000, Some(a))
+            .unwrap();
+        let mut words = vec![
+            Word::new("周五只是候选", 4_000, 8_000),
+            Word::new("下周才决定", 7_000, 10_000),
+            Word::new("日期未定", 12_000, 15_000),
+        ];
+        store
+            .apply_pipeline(meeting, 15_000, "first", words.clone(), &[])
+            .unwrap();
+        let data = store.meeting_data(meeting).unwrap();
+        let turns = crate::export::transcript(&data);
+        assert_eq!(turns[0].speaker, Some(SpeakerId::Participant(a)));
+        assert_eq!(turns[1].speaker, Some(SpeakerId::Participant(b)));
+        assert!(
+            store
+                .correct_transcript_segment(meeting, 4_000, 8_000, Some(b))
+                .is_err()
+        );
+        store
+            .correct_transcript_segment(meeting, 12_000, 15_000, Some(b))
+            .unwrap();
+        words[2].text = "新转录：日期未定".into();
+        store.replace_transcript(meeting, words).unwrap();
+        let before_undo = store.meeting_data(meeting).unwrap().words;
+        assert!(store.undo_segment_correction(meeting).is_err());
+        assert_eq!(store.meeting_data(meeting).unwrap().words, before_undo);
+        assert_eq!(before_undo[2].speaker, Some(SpeakerId::Participant(b)));
     }
 
     #[test]

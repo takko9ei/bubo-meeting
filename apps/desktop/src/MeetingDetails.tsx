@@ -16,20 +16,19 @@ function speakerStyle(color?: string) {
   return { '--speaker-color': color ?? 'var(--muted)' } as CSSProperties
 }
 
-function ClusterChip({ cluster, person, view, disabled, run, onCorrect }: {
+function ClusterChip({ cluster, person, view, disabled, run }: {
   cluster: AutomaticSpeaker
   person?: Participant
   view: MeetingView
   disabled: boolean
   run: Run
-  onCorrect?: () => void
 }) {
   const [action, setAction] = useState<'menu' | 'rename' | 'assign' | 'merge' | null>(null)
   const chip = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
   const meeting = view.meeting.id
   const { label } = cluster
-  const name = person?.name ?? cluster.name
+  const name = person ? `${cluster.name} · ${person.name}` : cluster.name
   const otherClusters = view.automatic_speakers.filter(other => other.label !== label)
 
   useEffect(() => {
@@ -64,28 +63,31 @@ function ClusterChip({ cluster, person, view, disabled, run, onCorrect }: {
       {name}<span aria-hidden="true">⌄</span>
     </button>
     {action && <div className="speaker-popover">
+      <p className="speaker-scope">本次会议 · 此分组的所有段</p>
       {action === 'menu' && <>
-        <button type="button" onClick={() => setAction('rename')}>重命名为…</button>
+        {!person && <button type="button" onClick={() => setAction('rename')}>为此分组命名…</button>}
         <button type="button" disabled={disabled || view.participants.length === 0}
-          onClick={() => setAction('assign')}>指派给已有参会者</button>
+          onClick={() => setAction('assign')}>将此分组指派给…</button>
         <button type="button" disabled={disabled || otherClusters.length === 0}
-          onClick={() => setAction('merge')}>与另一说话人合并</button>
-        {onCorrect && <button type="button" onClick={() => { close(); onCorrect() }}>仅改派本段</button>}
+          onClick={() => setAction('merge')}>合并到另一个分组…</button>
       </>}
-      {action === 'rename' && <NameEditor label="发言人姓名" name={name} maxLength={100} pending={disabled}
+      {action === 'rename' && <NameEditor label="发言人姓名" name={cluster.name} maxLength={100} pending={disabled}
         onSave={value => change(() => api.renameSpeaker(meeting, label, value))} onCancel={close} />}
-      {action === 'assign' && <label>
-        指派给已有参会者
-        <select autoFocus value={person?.id ?? ''} disabled={disabled}
-          onChange={event => {
-            const participant = participantValue(event.target.value)
-            void change(() => api.assignSpeaker(meeting, label, participant))
-          }}>
-          <option value="" disabled>选择参会者</option>
-          {person && <option value="none">取消指派</option>}
-          <ParticipantOptions participants={view.participants} />
-        </select>
-      </label>}
+      {action === 'assign' && <form onSubmit={event => {
+        event.preventDefault()
+        const value = String(new FormData(event.currentTarget).get('participant'))
+        if (value) void change(() => api.assignSpeaker(meeting, label, participantValue(value)))
+      }}>
+        <label>指派此分组
+          <select autoFocus name="participant" defaultValue={person?.id ?? ''} required disabled={disabled}>
+            <option value="" disabled>选择参会者</option>
+            {person && <option value="none">取消指派</option>}
+            <ParticipantOptions participants={view.participants} />
+          </select>
+        </label>
+        <button type="submit" disabled={disabled}>保存指派</button>
+        <button className="quiet" type="button" onClick={close}>取消</button>
+      </form>}
       {action === 'merge' && <form onSubmit={event => {
         event.preventDefault()
         const target = String(new FormData(event.currentTarget).get('target'))
@@ -102,7 +104,7 @@ function ClusterChip({ cluster, person, view, disabled, run, onCorrect }: {
             })}
           </select>
         </label>
-        <button type="submit" disabled={disabled}>合并</button>
+        <button type="submit" disabled={disabled}>合并此分组</button>
         <button className="quiet" type="button" onClick={close}>取消</button>
       </form>}
     </div>}
@@ -117,45 +119,95 @@ export const transcriptTurnId = (meeting: number, index: number) => `transcript-
 
 export function Transcript({ view, disabled, run }: { view: MeetingView; disabled: boolean; run: Run }) {
   const [editing, setEditing] = useState<number | null>(null)
+  const trigger = useRef<HTMLButtonElement | null>(null)
+  const heading = useRef<HTMLHeadingElement>(null)
+  const [feedback, setFeedback] = useState('')
   const people = new Map(view.participants.map(person => [person.id, person]))
-  const clusters = new Map(view.automatic_speakers.map(cluster => [cluster.label, cluster]))
+  const undo = view.speaker_undo
+  const overlappingSegments = new Set<number>()
+  const ordered = view.segments.map((segment, index) => ({ segment, index }))
+    .sort((left, right) => left.segment.start_ms - right.segment.start_ms)
+  let previousEnd = 0
+  ordered.forEach(({ segment, index }, position) => {
+    if (previousEnd > segment.start_ms || (ordered[position + 1]?.segment.start_ms ?? Infinity) < segment.end_ms) {
+      overlappingSegments.add(index)
+    }
+    previousEnd = Math.max(previousEnd, segment.end_ms)
+  })
+
+  function closeCorrection(saved: boolean) {
+    setEditing(null)
+    if (saved) {
+      heading.current?.focus({ preventScroll: true })
+      setFeedback('已保存这一段的发言人。')
+    } else {
+      trigger.current?.focus()
+    }
+  }
+
   return <section className="transcript" aria-labelledby="transcript-title">
-    <h2 id="transcript-title">转录稿</h2>
+    <header className="transcript-heading">
+      <h2 id="transcript-title" tabIndex={-1} ref={heading}>转录稿</h2>
+      {view.segments.length > 0 && <a href="#people-title">管理整场发言人</a>}
+    </header>
+    {(feedback || undo) && <div className="speaker-edit-status">
+      <span role="status">{feedback || (undo && `最近修正 · ${timestamp(undo.start_ms)}`)}</span>
+      {undo && <button type="button" className="quiet" disabled={disabled} onClick={async () => {
+        if (await run(() => api.undoSegmentCorrection(view.meeting.id), true)) {
+          heading.current?.focus({ preventScroll: true })
+          setFeedback('已恢复这一段原来的发言人。')
+        }
+      }}>撤销最近一次逐段修正</button>}
+    </div>}
     {view.segments.length === 0 && <p className="muted empty-transcript">
       {view.audio.chunks.length > 0 ? '处理完成后，转录稿会显示在这里。' : '录音或导入 WAV 后即可生成转录稿。'}
     </p>}
     {view.segments.map((segment, index) => {
       const speaker = resolvedSpeaker(view, segment.speaker)
       const person = typeof speaker === 'number' ? people.get(speaker) : undefined
-      const cluster = typeof segment.speaker === 'string' ? clusters.get(segment.speaker) : undefined
-      const toggleCorrection = () => setEditing(editing === index ? null : index)
+      const name = person?.name ?? (segment.speaker === null ? '未知发言人' : segment.speaker_name)
+      const overlapping = overlappingSegments.has(index)
+      const time = timestamp(segment.start_ms)
+      const editorId = `${transcriptTurnId(view.meeting.id, index)}-editor`
       return <article id={transcriptTurnId(view.meeting.id, index)} className="turn" tabIndex={-1}
-        aria-label={`转录片段 ${timestamp(segment.start_ms)}，${segment.speaker_name}`}
-        key={`${segment.start_ms}-${segment.end_ms}-${index}`}>
+        aria-label={`转录片段 ${time}，${name}`} key={`${segment.start_ms}-${segment.end_ms}-${index}`}>
         <div className="turn-heading">
-          <time>{timestamp(segment.start_ms)}</time>
-          {cluster ?
-            <ClusterChip cluster={cluster} person={person} view={view} disabled={disabled} run={run} onCorrect={toggleCorrection} /> :
-            <button className={`speaker-button ${person ? 'assigned-speaker' : ''}`} style={speakerStyle(person?.color)}
-              type="button" aria-label={`改派 ${timestamp(segment.start_ms)} 的发言人`}
-              aria-expanded={editing === index} onClick={toggleCorrection} disabled={disabled}>
-              {segment.speaker_name}<span aria-hidden="true">⌄</span>
-            </button>}
-          {cluster && !person && <span className="assign-hint">点击指派</span>}
-          {segment.uncertain && <span className="uncertain">不确定</span>}
+          <time>{time}</time>
+          <span className={`turn-speaker ${person ? 'named-speaker' : ''}`} style={speakerStyle(person?.color)}>
+            {name}
+          </span>
+          {(segment.uncertain || segment.speaker === null) && <span className="uncertain">不确定</span>}
+          {!overlapping && <button className="quiet segment-trigger" type="button" aria-label={`只改这一段的发言人 ${time}`}
+            aria-expanded={editing === index} aria-controls={editing === index ? editorId : undefined} disabled={disabled}
+            onClick={event => {
+              trigger.current = event.currentTarget
+              setEditing(editing === index ? null : index)
+            }}>只改这一段</button>}
         </div>
-        {editing === index && <label className="segment-editor">
-          改派发言人
-          <select value="" disabled={disabled} onChange={async event => {
-            const value = participantValue(event.target.value)
-            if (await run(() => api.correctSegment(view.meeting.id, segment, value), true)) setEditing(null)
-          }}>
-            <option value="" disabled>选择参会者</option>
-            <option value="none">未标记</option>
-            <ParticipantOptions participants={view.participants} />
-          </select>
-        </label>}
         <p>{segment.text}</p>
+        {overlapping && <small className="muted">时间与邻段重叠，暂不能逐段修正。</small>}
+        {editing === index && !overlapping && <form className="segment-editor" id={editorId} onKeyDown={event => {
+          if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
+            event.preventDefault()
+            closeCorrection(false)
+          }
+        }} onSubmit={async event => {
+          event.preventDefault()
+          const value = String(new FormData(event.currentTarget).get('participant'))
+          if (value && await run(() => api.correctSegment(view.meeting.id, segment, participantValue(value)), true)) {
+            closeCorrection(true)
+          }
+        }}>
+          <label>这一段的发言人
+            <select autoFocus name="participant" defaultValue="" required disabled={disabled}>
+              <option value="" disabled>选择发言人</option>
+              <option value="none">设为未知</option>
+              <ParticipantOptions participants={view.participants} />
+            </select>
+          </label>
+          <button type="submit" disabled={disabled}>保存这一段</button>
+          <button type="button" className="quiet" onClick={() => closeCorrection(false)}>取消</button>
+        </form>}
       </article>
     })}
   </section>
@@ -169,7 +221,7 @@ function ParticipantName({ person, meeting, disabled, run }: { person: Participa
         if (await run(() => api.renameParticipant(meeting, person.id, name), true)) setEditing(false)
       }} onCancel={() => setEditing(false)} /> :
     <button className="speaker-button participant-name" type="button" disabled={disabled}
-      aria-label={`重命名 ${person.name}`} style={speakerStyle(person.color)} onClick={() => setEditing(true)}>
+      aria-label={`在本次会议重命名 ${person.name}`} style={speakerStyle(person.color)} onClick={() => setEditing(true)}>
       {person.name}<span aria-hidden="true">⌄</span>
     </button>
 }
@@ -178,29 +230,35 @@ export function Participants({ view, pending, correctionsDisabled, run }: {
   view: MeetingView; pending: boolean; correctionsDisabled: boolean; run: Run
 }) {
   const meeting = view.meeting.id
-  const unassigned = view.automatic_speakers.filter(cluster => view.speaker_mappings[cluster.label] == null)
   const counts = new Map<string | number, number>()
+  const clusterCounts = new Map<string, number>()
   for (const segment of view.segments) {
     const key = resolvedSpeaker(view, segment.speaker)
     if (key !== null) counts.set(key, (counts.get(key) ?? 0) + 1)
+    if (typeof segment.speaker === 'string') clusterCounts.set(segment.speaker, (clusterCounts.get(segment.speaker) ?? 0) + 1)
   }
 
   return <section className="people" aria-labelledby="people-title">
-    <h2 id="people-title">发言人</h2>
-    {(view.participants.length > 0 || unassigned.length > 0) && <ul className="participant-list">
+    <h2 id="people-title" tabIndex={-1}>本次会议的发言人</h2>
+    {view.participants.length > 0 && <ul className="participant-list">
       {view.participants.map(person => <li className="participant-row" key={person.id} style={speakerStyle(person.color)}>
         <span className="speaker-dot" aria-hidden="true" />
         <ParticipantName person={person} meeting={meeting} disabled={pending} run={run} />
         <span className="speaker-source">{person.source === 'auto' ? '自动' : '手动'}</span>
         <span className="segment-count">{counts.get(person.id) ?? 0} 段</span>
       </li>)}
-      {unassigned.map(cluster => <li className="participant-row" key={cluster.label}>
-        <span className="speaker-dot unassigned-dot" aria-hidden="true" />
-        <ClusterChip cluster={cluster} view={view} disabled={correctionsDisabled} run={run} />
-        <span className="speaker-source">自动</span>
-        <span className="segment-count">{counts.get(cluster.label) ?? 0} 段</span>
-      </li>)}
     </ul>}
+    {view.automatic_speakers.length > 0 && <details className="automatic-speaker-groups">
+      <summary>自动分组</summary>
+      <ul className="participant-list">
+        {view.automatic_speakers.map(cluster => <li className="participant-row" key={cluster.label}>
+          <span className="speaker-dot unassigned-dot" aria-hidden="true" />
+          <ClusterChip cluster={cluster} person={view.participants.find(person => person.id === view.speaker_mappings[cluster.label])}
+            view={view} disabled={correctionsDisabled} run={run} />
+          <span className="segment-count">{clusterCounts.get(cluster.label) ?? 0} 段</span>
+        </li>)}
+      </ul>
+    </details>}
     <form className="inline-form" onSubmit={async event => {
       event.preventDefault()
       const form = event.currentTarget

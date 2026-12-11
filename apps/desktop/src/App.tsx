@@ -469,7 +469,10 @@ function MeetingPane({
             if (!await run(() => api.cancel(meeting))) setCancelling(false)
           }}>{cancelling ? '正在取消…' : '取消处理'}</button>
         </div> : <>
-          <p className="muted transcription-model">ASR 模型 · {ASR_MODELS[asrModel]}</p>
+          <details className="asr-details muted">
+            <summary>处理详情</summary>
+            <p>ASR 模型 · {ASR_MODELS[asrModel]}</p>
+          </details>
           {progress && <p className={progress.stage === 'failed' ? 'job-error' : 'job-status'}
             role={progress.stage === 'failed' ? 'alert' : 'status'}>
             {STAGES[progress.stage]}{progress.message && ` · ${progress.message}`}

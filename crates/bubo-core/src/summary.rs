@@ -347,6 +347,8 @@ fn chunks(data: &MeetingData, control: &RunControl<'_>) -> Result<Vec<Chunk>, Su
         end: Option<u64>,
         #[serde(rename = "发言人")]
         speaker: Option<&'a str>,
+        #[serde(rename = "归属不确定", skip_serializing_if = "Option::is_none")]
+        uncertain: Option<bool>,
         #[serde(rename = "内容")]
         text: &'a str,
     }
@@ -361,23 +363,28 @@ fn chunks(data: &MeetingData, control: &RunControl<'_>) -> Result<Vec<Chunk>, Su
             rows.push((
                 segment.start_ms,
                 segment.end_ms,
-                segment.speaker_name,
+                segment.speaker.map(|_| segment.speaker_name),
+                segment.uncertain,
                 segment.text,
             ));
         }
     }
-    let transcript = rows.iter().map(|(start, end, speaker, text)| Row {
-        source: "转录",
-        start: Some(*start),
-        end: Some(*end),
-        speaker: Some(speaker),
-        text,
-    });
+    let transcript = rows
+        .iter()
+        .map(|(start, end, speaker, uncertain, text)| Row {
+            source: "转录",
+            start: Some(*start),
+            end: Some(*end),
+            speaker: speaker.as_deref(),
+            uncertain: uncertain.then_some(true),
+            text,
+        });
     let notes = data.notes.iter().map(|note| Row {
         source: "手动笔记",
         start: note.at_ms,
         end: None,
         speaker: None,
+        uncertain: None,
         text: &note.text,
     });
     let mut chunks = Vec::new();
@@ -722,6 +729,70 @@ esac
             )
             .unwrap();
         store.meeting_data(meeting.id).unwrap()
+    }
+
+    #[test]
+    fn summary_rows_keep_manual_auto_and_unknown_attribution_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(":memory:", dir.path()).unwrap();
+        let manual = store.create_meeting("人工", 0).unwrap().id;
+        let auto = store.create_meeting("自动", 0).unwrap().id;
+        let person = store
+            .add_participant(manual, "林", "#536a48", Some(1))
+            .unwrap();
+        store
+            .record_speaker_switch(manual, 0, Some(person.id))
+            .unwrap();
+        let words = vec![
+            Word::new("周五只是候选", 0, 1_000),
+            Word::new("下周才决定", 3_000, 4_000),
+            Word::new("日期未定", 6_000, 7_000),
+        ];
+        let intervals = [
+            crate::model::DiarizationInterval {
+                speaker_label: "speaker_00".into(),
+                start_ms: 0,
+                end_ms: 1_000,
+                confidence: Some(0.9),
+            },
+            crate::model::DiarizationInterval {
+                speaker_label: "speaker_01".into(),
+                start_ms: 3_000,
+                end_ms: 4_000,
+                confidence: Some(0.3),
+            },
+        ];
+        store
+            .apply_pipeline(manual, 7_000, "manual", words.clone(), &[])
+            .unwrap();
+        store
+            .apply_pipeline(auto, 7_000, "auto", words, &intervals)
+            .unwrap();
+        let cancel = Cancellation::default();
+        let control = RunControl::new(Duration::from_secs(5), &cancel);
+        let rows = |data: &MeetingData| -> Vec<serde_json::Value> {
+            chunks(data, &control)
+                .unwrap()
+                .into_iter()
+                .flat_map(|chunk| {
+                    chunk
+                        .text
+                        .lines()
+                        .map(|row| serde_json::from_str(row).unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let manual = rows(&store.meeting_data(manual).unwrap());
+        assert_eq!(manual[0]["发言人"], "林");
+        let data = store.meeting_data(auto).unwrap();
+        assert!(data.speaker_marks.is_empty());
+        let automatic = rows(&data);
+        assert_eq!(automatic[0]["发言人"], "说话人 A");
+        assert_eq!(automatic[1]["发言人"], "说话人 B");
+        assert_eq!(automatic[1]["归属不确定"], true);
+        assert!(automatic[2]["发言人"].is_null());
+        assert_eq!(automatic[2]["归属不确定"], true);
     }
 
     fn assert_group_stopped(dir: &Path) {

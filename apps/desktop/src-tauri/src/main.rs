@@ -41,6 +41,7 @@ fn main() {
             commands::rename_participant,
             commands::rename_speaker,
             commands::correct_segment,
+            commands::undo_segment_correction,
             commands::map_speaker,
             commands::merge_speakers,
             commands::save_notes,
