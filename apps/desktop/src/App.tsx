@@ -517,6 +517,8 @@ function MeetingPane({
             {(!speech || speech.diarization === 'completed') && Object.keys(view.speaker_mappings).length === 0 &&
               '已知实际人数时，可填写「预计人数」后重新处理。'}
           </p>}
+        {!working && view.segments.length > 0 &&
+          <p className="job-status"><a href="#transcript-title">核对逐段发言人</a></p>}
         {working ? <div className="progress">
           <div role="status">{STAGES[progress.stage]} · {progress.percent}%</div>
           <progress value={progress.percent} max={100} aria-label="处理进度" />
