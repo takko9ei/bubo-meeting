@@ -17,7 +17,7 @@ use bubo_core::{
     question::{MeetingQuestion, QuestionRequest},
     recording::{Level, RecordingState},
     speech::{SpeechJob, SpeechOptions, SpeechRun},
-    store::{ExportRecord, MeetingData, SPEAKER_COLORS, SegmentRange, SpeechStatus, Store},
+    store::{ExportRecord, MeetingData, SegmentRange, SpeechStatus, Store},
     summary::{CodexStatus, SummaryError, SummaryStage},
 };
 use serde::Serialize;
@@ -940,21 +940,9 @@ pub fn cancel_pipeline(state: State<'_, Desktop>, meeting: MeetingId) -> Result<
 pub fn add_participant(state: State<'_, Desktop>, meeting: MeetingId, name: String) -> Result<()> {
     let mut store = state.store()?;
     let data = store.meeting_data(meeting).map_err(display)?;
-    let shortcut = (1..=9).find(|number| {
-        !data
-            .participants
-            .iter()
-            .any(|person| person.shortcut == Some(*number))
-    });
+    let (color, shortcut) = data.next_participant_style();
     store
-        .add_participant(
-            meeting,
-            title(&name)?,
-            SPEAKER_COLORS[shortcut
-                .map_or(data.participants.len(), |number| usize::from(number - 1))
-                % SPEAKER_COLORS.len()],
-            shortcut,
-        )
+        .add_participant(meeting, title(&name)?, color, shortcut)
         .map_err(display)?;
     Ok(())
 }
@@ -985,13 +973,19 @@ pub fn correct_segment(
     start_ms: u64,
     end_ms: u64,
     participant: Option<ParticipantId>,
+    new_name: Option<String>,
 ) -> Result<()> {
     let activity = state.activity()?;
     activity.require_meeting_idle(meeting)?;
-    state
-        .store()?
-        .correct_transcript_segment(meeting, start_ms, end_ms, participant)
-        .map_err(display)
+    let mut store = state.store()?;
+    match (participant, new_name) {
+        (Some(_), Some(_)) => return Err("请选择已有发言人或输入新姓名".into()),
+        (None, Some(name)) => store.name_transcript_segment(meeting, start_ms, end_ms, &name),
+        (participant, None) => {
+            store.correct_transcript_segment(meeting, start_ms, end_ms, participant)
+        }
+    }
+    .map_err(display)
 }
 
 #[tauri::command]

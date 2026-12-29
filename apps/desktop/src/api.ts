@@ -186,6 +186,8 @@ export const api = {
     invoke('rename_participant', { meeting, participant, name }),
   correctSegment: (meeting: number, segment: Segment, participant: number | null) =>
     invoke('correct_segment', { meeting, startMs: segment.start_ms, endMs: segment.end_ms, participant }),
+  nameSegment: (meeting: number, segment: Segment, newName: string) =>
+    invoke('correct_segment', { meeting, startMs: segment.start_ms, endMs: segment.end_ms, participant: null, newName }),
   undoSegmentCorrection: (meeting: number) => invoke('undo_segment_correction', { meeting }),
   renameSpeaker: (meeting: number, label: string, name: string) => invoke('rename_speaker', { meeting, label, name }),
   assignSpeaker: (meeting: number, label: string, participant: number | null) =>

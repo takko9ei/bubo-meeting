@@ -254,7 +254,6 @@ kbd { display: inline-grid; place-items: center; min-width: 18px; min-height: 18
 .speaker-popover select { width: 100%; }
 .speaker-popover form > button { margin: 3px 4px; }
 .turn p { font-size: 1.1rem; line-height: 1.8; margin-top: 5px; overflow-wrap: anywhere; }
-.segment-editor { display: flex; align-items: center; gap: 8px; font-size: .85rem; margin: 5px 0; }
 
 .notes-pane { padding: 38px 22px; border-left: 1px solid var(--line); background: #faf8f2; }
 .meeting-aside > section + section { padding-top: 20px; border-top: 1px solid var(--line); margin-top: 22px; }
@@ -412,9 +411,19 @@ kbd { display: inline-grid; place-items: center; min-width: 18px; min-height: 18
 .turn-speaker { font-weight: 650; overflow-wrap: anywhere; }
 .turn-speaker.named-speaker { color: var(--speaker-color); }
 .segment-trigger { font-size: .8rem; text-decoration: underline; text-underline-offset: 3px; }
-.segment-editor { flex-wrap: wrap; margin-top: 9px; }
-.segment-editor label { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.segment-editor select { max-width: 100%; }
+.segment-editor {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px;
+  margin: 12px 0 6px; padding-left: 13px; border-left: 2px solid #abb69f;
+  max-width: 34rem; font-size: .95rem;
+}
+.segment-field-heading, .segment-field-row { display: flex; align-items: center; gap: 8px; }
+.segment-field-heading { justify-content: space-between; }
+.segment-field-heading label { font-weight: 600; }
+.segment-field-heading button { color: var(--green); text-decoration: underline; text-underline-offset: 3px; padding: 3px 5px; }
+.segment-field-row { flex-wrap: wrap; }
+.segment-field-row :is(input, select) { flex: 1 1 10rem; min-width: 0; max-width: 100%; }
+.segment-field-row .quiet { padding-inline: 6px; }
+.segment-editor > span { font-size: .92em; line-height: 1.6; }
 .speaker-edit-status { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; color: var(--muted); font-size: .84rem; margin-top: 8px; }
 .speaker-edit-status button { font-size: inherit; text-decoration: underline; text-underline-offset: 3px; }
 .speaker-scope { font-size: .78rem; color: var(--muted); padding: 4px 7px; }
