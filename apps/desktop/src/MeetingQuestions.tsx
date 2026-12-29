@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { timestamp, type MeetingQuestion, type MeetingView, type QuestionRequest, type Segment, type SelectedPassage } from './api'
 import { focusTranscriptTurn, resolveQuestionSource, samePassage } from './transcriptSources'
 
@@ -65,14 +65,21 @@ export function MeetingQuestions({ view, asking, blocked, onAsk }: {
 }) {
   const [question, setQuestion] = useState('')
   const [query, setQuery] = useState('')
-  const [selected, setSelected] = useState<SelectedPassage[]>([])
+  const [selection, setSelection] = useState<SelectedPassage[]>([])
+  const [selectionChanged, setSelectionChanged] = useState(false)
   const [consent, setConsent] = useState(false)
   const [error, setError] = useState('')
   const [feedback, setFeedback] = useState('')
   const requestId = useRef<string | null>(null)
   const inFlight = useRef(false)
   const history = view.questions ?? []
-  const stale = selected.some(source => !view.segments[source.index] || !samePassage(source, view.segments[source.index]!))
+  // A new transcript may reuse an index or drop it entirely. Never transfer a check
+  // to different text, even for the render before the draft is reconciled.
+  const selected = useMemo(() => selection.filter(source => {
+    const turn = view.segments[source.index]
+    return turn && samePassage(source, turn)
+  }), [selection, view.segments])
+  const stale = selected.length !== selection.length
   const bytes = new TextEncoder().encode(selected.map(source => source.text).join('')).byteLength
   const overLimit = bytes > MAX_BYTES
   const matches = view.segments.flatMap((turn, index) =>
@@ -80,17 +87,26 @@ export function MeetingQuestions({ view, asking, blocked, onAsk }: {
       timestamp(turn.start_ms).includes(query.trim()) || selected.some(source => source.index === index)
       ? [{ turn, index }] : [])
 
-  function resetConsent() {
+  const resetConsent = useCallback(() => {
     requestId.current = null
     setConsent(false)
     setError('')
     setFeedback('')
-  }
+  }, [])
+
+  useEffect(() => {
+    if (!stale) return
+    setSelection(selected)
+    setSelectionChanged(true)
+    setQuery('')
+    resetConsent()
+  }, [stale, selected, resetConsent])
 
   async function ask(event: FormEvent) {
     event.preventDefault()
     if (inFlight.current || blocked || !consent || stale || overLimit || !selected.length || !question.trim()) return
     inFlight.current = true
+    setSelectionChanged(false)
     setError('')
     setFeedback('')
     setConsent(false)
@@ -98,7 +114,7 @@ export function MeetingQuestions({ view, asking, blocked, onAsk }: {
     try {
       await onAsk({ request_id: requestId.current, question: question.trim(), passages: selected, consent: true })
       setQuestion('')
-      setSelected([])
+      setSelection([])
       setQuery('')
       setFeedback('回答已保存。')
       requestId.current = null
@@ -119,6 +135,9 @@ export function MeetingQuestions({ view, asking, blocked, onAsk }: {
               placeholder="会上关于周五是怎么讲的？整理一下"
               disabled={asking} onChange={event => { setQuestion(event.target.value); resetConsent() }} />
           </label>
+          {selectionChanged && <p className="question-selection-notice muted" role="status" id="question-selection-notice">
+            转录已更新。已取消勾选变动的片段，请核对选段后重新确认发送。
+          </p>}
           <details className="question-passage-picker" onKeyDown={event => {
             if (event.key !== 'Escape' || event.nativeEvent.isComposing || !event.currentTarget.open) return
             event.preventDefault()
@@ -126,7 +145,9 @@ export function MeetingQuestions({ view, asking, blocked, onAsk }: {
             picker.open = false
             picker.querySelector('summary')?.focus()
           }}>
-            <summary>选择转录片段{selected.length ? ` · 已选 ${selected.length} 段` : ''}</summary>
+            <summary aria-describedby={selectionChanged ? 'question-selection-notice' : undefined}>
+              {selectionChanged ? '核对转录片段' : '选择转录片段'}{selected.length ? ` · 已选 ${selected.length} 段` : ''}
+            </summary>
             <label className="question-field">查找本场转录
               <input type="search" value={query} onChange={event => setQuery(event.target.value)} />
             </label>
@@ -139,7 +160,8 @@ export function MeetingQuestions({ view, asking, blocked, onAsk }: {
                 return <label key={index}>
                   <input type="checkbox" checked={checked} disabled={!checked && selected.length >= MAX_PASSAGES}
                     onChange={() => {
-                      setSelected(checked ? selected.filter(source => source.index !== index) :
+                      setSelectionChanged(false)
+                      setSelection(checked ? selected.filter(source => source.index !== index) :
                         [...selected, { index, start_ms: turn.start_ms, end_ms: turn.end_ms, text: turn.text }])
                       resetConsent()
                     }} />
@@ -148,10 +170,9 @@ export function MeetingQuestions({ view, asking, blocked, onAsk }: {
               })}
             </fieldset>
           </details>
-          {stale && <p className="job-error">已选转录已更新，请取消勾选后重新选择。</p>}
           {overLimit && <p className="job-error">所选片段超过 12 KiB，请减少后再发送。</p>}
           <label className="question-consent">
-            <input type="checkbox" checked={consent}
+            <input type="checkbox" checked={consent && !stale}
               disabled={asking || stale || overLimit || !question.trim() || !selected.length}
               onChange={event => setConsent(event.target.checked)} />
             <span>同意将本次问题和已选转录文字发送给 Codex 的 ChatGPT 云端推理。音频和其他会议资料留在本机。</span>

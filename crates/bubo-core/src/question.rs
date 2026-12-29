@@ -813,6 +813,39 @@ esac
             Err(crate::store::StoreError::Question(QuestionError::Changed))
         ));
         assert_eq!(store.meeting_questions(meeting).unwrap(), history);
+
+        // A shorter transcript needs a fresh selection. A reviewed answer must
+        // coexist with the original, including its historical sources.
+        let revised = crate::export::transcript(&store.meeting_data(meeting).unwrap());
+        let reviewed = QuestionRequest {
+            request_id: "41fdffb5-e04a-43f6-8720-071b2c974481".into(),
+            passages: selected(&revised, &[0]),
+            ..request(true, &turns)
+        }
+        .authorize(&revised)
+        .unwrap();
+        fs::write(
+            fake.with_extension("reply"),
+            r#"{"status":"answered","citations":[{"id":1,"quote":"已修订"}]}"#,
+        )
+        .unwrap();
+        let updated = codex
+            .answer_meeting_question(&reviewed, &Cancellation::default())
+            .unwrap();
+        store
+            .save_meeting_question(meeting, &reviewed, &updated)
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&db, &audio).unwrap();
+        let saved = store.meeting_questions(meeting).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0], history[0]);
+        assert_eq!(saved[1].answer, updated);
+        let data = store.meeting_data(meeting).unwrap();
+        assert_eq!(crate::export::transcript(&data), revised);
+        assert_eq!(data.summary, overview_before);
+        assert_eq!(data.notes[0].text, "DO_NOT_SEND_NOTE");
+        assert!(store.meeting_questions(other).unwrap().is_empty());
         store.delete_meeting(meeting).unwrap();
         assert!(store.meeting_questions(meeting).unwrap().is_empty());
     }
