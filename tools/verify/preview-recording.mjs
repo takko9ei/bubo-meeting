@@ -53,7 +53,7 @@ try {
       window.buboMissingTail = () => {
         fixture.audio_health = 'transcript_mismatch'
         fixture.segments = [{ start_ms: 7500, end_ms: 8500, speaker: null, speaker_name: '未知', uncertain: true, text: '保留末段决定。' }]
-        fixture.speech_status = { asr: 'completed', diarization: 'completed', has_saved_transcript: true }
+        fixture.speech_status = { asr: 'completed', diarization: 'completed', has_saved_transcript: true, has_cluster_choices: false }
         window.buboEvent('recording-state', { meeting: 1, state: 'idle', elapsed_ms: 9000 })
       }
       window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }

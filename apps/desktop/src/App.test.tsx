@@ -100,11 +100,12 @@ describe('Bubo Meeting', () => {
   })
 
   it.each([0, 5000])('keeps a saved document accessible when only %i ms of its audio can be read', async duration => {
+    const speech = { asr: 'completed', diarization: 'failed', has_saved_transcript: true, has_cluster_choices: false } as const
     view = { ...view, audio_health: 'transcript_mismatch',
       audio: { chunks: duration ? [{}] : [], total_duration_ms: duration },
       segments: [{ ...segment, start_ms: 7500, end_ms: 8500, text: '末段决定保留原文。' }],
       notes: [{ at_ms: null, text: '原笔记' }],
-      speech_status: { asr: 'completed', diarization: 'failed', has_saved_transcript: true },
+      speech_status: speech,
       summary: { overview: [{ text: '已保存的纪要', citations: [] }], topics: [], viewpoints: [], conclusions: [], actions: [], open_questions: [] },
     }
     render(<App />)
