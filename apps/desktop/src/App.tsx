@@ -458,8 +458,14 @@ function MeetingPane({
   const working = progress !== null && !terminal(progress)
   const protectedMeeting = working || recording !== null || importing
   const speech = view.speech_status
-  const retrySeparation = speech?.has_saved_transcript &&
-    speech.diarization !== 'completed' && speech.diarization !== 'protected'
+  const singleGroup = view.segments.length > 0 && view.automatic_speakers.length === 1
+  const groupsProtected = speech?.has_cluster_choices || speech?.diarization === 'protected' ||
+    Object.keys(view.speaker_mappings).length > 0
+  const refineGroup = speech?.has_saved_transcript && singleGroup && !groupsProtected
+  const retrySeparation = speech?.has_saved_transcript && !groupsProtected &&
+    (refineGroup || speech.diarization !== 'completed')
+  const count = speakers ? Number(speakers) : null
+  const validHint = count !== null && Number.isInteger(count) && count >= 2 && count <= 255
   const earlierTranscript = speech?.has_saved_transcript || view.segments.length > 0
   const asrMessage = {
     pending: '上次转录未完成',
@@ -511,12 +517,11 @@ function MeetingPane({
         {view.audio_health === 'recovered' && <p className="job-status">
           这段录音可能在保存时中断。可转录已恢复的部分，原音频文件保留在本机。
         </p>}
-        {!working && view.segments.length > 0 && view.automatic_speakers.length === 1 &&
-          <p className="job-status">
-            分离得到 1 个发言人组。若现场有多人，可先在转录稿中修正归属。
-            {(!speech || speech.diarization === 'completed') && Object.keys(view.speaker_mappings).length === 0 &&
-              '已知实际人数时，可填写「预计人数」后重新处理。'}
-          </p>}
+        {!working && singleGroup && <p className="job-status" id="single-group-hint">
+          {groupsProtected ? '已保留手动整理的分组，可在转录稿中逐段修正。' : refineGroup
+            ? '只分出 1 组。多人发言时，可填写预计人数（至少 2 人）。'
+            : '分离得到 1 个发言人组。若现场有多人，可先在转录稿中修正归属。已知实际人数时，可填写「预计人数」后重新处理。'}
+        </p>}
         {!working && view.segments.length > 0 &&
           <p className="job-status"><a href="#transcript-title">核对逐段发言人</a></p>}
         {working ? <div className="progress">
@@ -535,7 +540,9 @@ function MeetingPane({
           {speech && <div className="speech-status">
             <p>{asrMessage[speech.asr]}{speech.asr !== 'completed' && earlierTranscript && '，先前保存的转录仍可使用'}。</p>
             {speech.has_saved_transcript && <p>{speakerMessage[speech.diarization]}。</p>}
-            {retrySeparation && <p className="muted">
+            {refineGroup ? <p className="muted">
+              按人数分离只更新自动归属，原文、时间戳、人工修正、笔记和纪要不变。取消或失败会保留原分组。
+            </p> : retrySeparation && <p className="muted">
               可以先阅读转录、修正发言人或保存笔记。只重试分离会使用已保存的转录，可能更新自动归属，并保留人工修正、笔记和已保存的纪要。
             </p>}
           </div>}
@@ -546,18 +553,24 @@ function MeetingPane({
           <form className="process-form" onSubmit={event => {
             event.preventDefault()
             setCancelling(false)
-            const count = speakers ? Number(speakers) : null
             const submitter = (event.nativeEvent as SubmitEvent).submitter
-            void run(() => submitter?.getAttribute('value') === 'separation'
-              ? api.retryDiarization(meeting, count)
-              : api.process(meeting, language, count, fresh))
+            if (retrySeparation && submitter?.getAttribute('value') !== 'transcribe') {
+              if (!refineGroup || validHint) void run(() => api.retryDiarization(meeting, count))
+              return
+            }
+            void run(() => api.process(meeting, language, count, fresh))
           }}>
             <label>语言<select value={language} onChange={event => setLanguage(event.target.value)}>
               <option value="auto">自动检测</option><option value="zh">中文</option><option value="ja">日文</option><option value="en">英文</option>
             </select></label>
-            <label>预计人数<input type="number" min={1} max={255} placeholder="自动" value={speakers} onChange={event => setSpeakers(event.target.value)} /></label>
-            {retrySeparation && <button className="primary" type="submit" value="separation" disabled={pending || busy}>只重试分离</button>}
-            <button className={retrySeparation ? 'quiet' : 'primary'} type="submit" disabled={pending || busy}>
+            <label>预计人数<input type="number" min={1} max={255} placeholder={refineGroup ? '至少 2' : '自动'}
+              aria-describedby={refineGroup ? 'single-group-hint' : undefined}
+              value={speakers} onChange={event => setSpeakers(event.target.value)} /></label>
+            {retrySeparation && <button className="primary" type="submit" value="separation"
+              disabled={pending || busy || (refineGroup && !validHint)}>
+              {refineGroup ? '按人数分离' : '只重试分离'}
+            </button>}
+            <button className={retrySeparation ? 'quiet' : 'primary'} type="submit" value="transcribe" disabled={pending || busy}>
               {retrySeparation ? '重新转录' : progress?.stage === 'failed' || progress?.stage === 'cancelled' ? '重试处理' :
                 earlierTranscript ? '重新处理' : '开始转录'}
             </button>

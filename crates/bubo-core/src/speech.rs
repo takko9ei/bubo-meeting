@@ -243,7 +243,9 @@ impl SpeechJob<'_> {
             SpeechRun::RetrySeparation(_) => (recover(self.directory)?, None),
         };
 
-        let input = self.store()?.start_separation(self.meeting, &manifest)?;
+        let input = self
+            .store()?
+            .start_separation(self.meeting, &manifest, speakers)?;
         let result = (|| {
             let waveform = match waveform {
                 Some(waveform) => waveform,
@@ -258,6 +260,18 @@ impl SpeechJob<'_> {
                 self.cancel,
                 &mut progress,
             )?;
+            if input.replacing_single_group
+                && result.intervals.first().is_none_or(|first| {
+                    result
+                        .intervals
+                        .iter()
+                        .all(|item| item.speaker_label == first.speaker_label)
+                })
+            {
+                return Err(SpeechError::Engine(
+                    "未能分出多个发言人，已保留原分组。可在转录稿中逐段修正。",
+                ));
+            }
             progress(Stage::Saving, 0.0, None);
             self.check_audio(&manifest)?;
             let mut store = self.store()?;
@@ -798,6 +812,154 @@ mod tests {
     }
 
     #[test]
+    fn regroup_single_draft_keeps_last_good_data_until_commit() {
+        let (fixture, store) = Fixture::new();
+        let id = fixture.meeting;
+        fixture.seed_separation(None);
+        let person = {
+            let db = store.lock().unwrap();
+            let person = db.add_participant(id, "甲", "#536a48", Some(1)).unwrap().id;
+            db.record_speaker_switch(id, 0, Some(person)).unwrap();
+            db.record_speaker_switch(id, 1_100, None).unwrap();
+            person
+        };
+        fixture
+            .run(
+                &store,
+                SpeechRun::Full(SpeechOptions::default()),
+                &Cancellation::default(),
+                |_| {},
+            )
+            .unwrap();
+        let before = {
+            let mut db = store.lock().unwrap();
+            db.correct_transcript_segment(id, 2_500, 3_500, Some(person))
+                .unwrap();
+            db.correct_transcript_segment(id, 7_500, 8_500, None)
+                .unwrap();
+            db.set_summary(
+                id,
+                Some(&Summary {
+                    overview: vec![SummaryItem {
+                        text: "保留原纪要".into(),
+                        speaker: None,
+                        citations: vec![],
+                    }],
+                    ..Summary::default()
+                }),
+            )
+            .unwrap();
+            db.meeting_data(id).unwrap()
+        };
+        for file in ["asr.json", "vad.json"] {
+            fs::remove_file(fixture.checkpoints().directory.join(file)).unwrap();
+        }
+        let retry = |store: &Mutex<Store>, hint, cancel_at_save| {
+            let cancel = Cancellation::default();
+            fixture.run(
+                store,
+                SpeechRun::RetrySeparation(hint),
+                &cancel,
+                |progress| {
+                    assert!(!matches!(
+                        progress.stage,
+                        Stage::Vad | Stage::Transcribing | Stage::TranscriptSaved
+                    ));
+                    if cancel_at_save && progress.stage == Stage::Saving {
+                        cancel.cancel();
+                    }
+                },
+            )
+        };
+        for hint in [None, Some(1)] {
+            assert!(retry(&store, hint, false).is_err());
+            assert_eq!(
+                store
+                    .lock()
+                    .unwrap()
+                    .speech_status(id)
+                    .unwrap()
+                    .unwrap()
+                    .diarization,
+                SpeechStageState::Completed
+            );
+        }
+        // Missing models and a non-improving checkpoint must not discard the first draft.
+        assert!(matches!(
+            retry(&store, Some(2), false),
+            Err(SpeechError::Io(_))
+        ));
+        assert_eq!(store.lock().unwrap().meeting_data(id).unwrap(), before);
+        fixture.seed_separation(Some(2));
+        assert!(
+            retry(&store, Some(2), false)
+                .unwrap_err()
+                .to_string()
+                .contains("保留原分组")
+        );
+        assert_eq!(store.lock().unwrap().meeting_data(id).unwrap(), before);
+        let mut intervals = before.diarization_intervals.clone();
+        intervals[0].end_ms = 4_500;
+        intervals.push(DiarizationInterval {
+            speaker_label: "speaker_01".into(),
+            start_ms: 4_500,
+            end_ms: 9_000,
+            confidence: None,
+        });
+        fixture
+            .checkpoints()
+            .save(
+                diarization_checkpoint(Some(2)),
+                &Some(2u8),
+                &Diarization { intervals },
+            )
+            .unwrap();
+        assert!(retry(&store, Some(2), true).unwrap_err().cancelled());
+        drop(store);
+        let reopen = || {
+            Store::open(
+                fixture.root.path().join("bubo.sqlite"),
+                fixture.root.path().join("audio"),
+            )
+            .unwrap()
+        };
+        let mut db = reopen();
+        assert_eq!(
+            db.speech_status(id).unwrap().unwrap().diarization,
+            SpeechStageState::Cancelled
+        );
+        assert_eq!(db.meeting_data(id).unwrap(), before);
+        let store = Mutex::new(db);
+        retry(&store, Some(2), false).unwrap();
+        assert!(retry(&store, Some(3), false).is_err());
+        drop(store);
+        let mut db = reopen();
+        let after = db.meeting_data(id).unwrap();
+        assert_eq!(after.diarization_intervals.len(), 2);
+        let mut expected = before.words;
+        expected[2].speaker = Some(SpeakerId::Label("speaker_01".into()));
+        assert_eq!(after.words, expected);
+        assert_eq!(after.notes, before.notes);
+        assert_eq!(after.summary, before.summary);
+        assert_eq!(recover(&fixture.directory).unwrap(), fixture.manifest);
+        assert!(!fixture.checkpoints().directory.join("asr.json").exists());
+
+        // Two anonymous groups merged by hand can look like a single automatic group.
+        db.merge_speakers(id, "speaker_01", "speaker_00").unwrap();
+        assert!(db.speech_status(id).unwrap().unwrap().has_cluster_choices);
+        let merged = db.meeting_data(id).unwrap();
+        assert!(merged.speaker_mappings.is_empty());
+        let store = Mutex::new(db);
+        assert!(
+            retry(&store, Some(2), false)
+                .unwrap_err()
+                .to_string()
+                .contains("合并")
+        );
+        assert_eq!(store.lock().unwrap().meeting_data(id).unwrap(), merged);
+    }
+
+    #[test]
     fn replacing_the_transcript_while_separating_discards_the_stale_result() {
         let (fixture, store) = Fixture::new();
         fixture.seed_separation(None);
@@ -905,6 +1067,7 @@ mod tests {
                 asr: SpeechStageState::Failed,
                 diarization: SpeechStageState::Protected,
                 has_saved_transcript: true,
+                has_cluster_choices: true,
             }
         );
         assert_eq!(store.meeting_data(id).unwrap().words, saved.words);

@@ -135,6 +135,54 @@ describe('Bubo Meeting', () => {
     })
   })
 
+  it('regroups one saved draft only with a valid count, without falling back to ASR', async () => {
+    view = { ...view,
+      audio: { total_duration_ms: 9000, chunks: [{}] },
+      automatic_speakers: [{ label: 'speaker_00', name: '说话人 A' }],
+      segments: [{ ...segment, speaker: 'speaker_00', speaker_name: '说话人 A' }],
+      speech_status: { asr: 'completed', diarization: 'completed', has_saved_transcript: true, has_cluster_choices: false },
+    }
+    render(<App />)
+    const panel = await screen.findByRole('region', { name: '转录与分离' })
+    const count = within(panel).getByLabelText('预计人数') as HTMLInputElement
+    const regroup = within(panel).getByRole('button', { name: '按人数分离' }) as HTMLButtonElement
+    expect(count.value).toBe('')
+    for (const value of ['', '1', '2.5', '256']) {
+      fireEvent.change(count, { target: { value } })
+      expect(regroup.disabled).toBe(true)
+      fireEvent.submit(count.form!)
+    }
+    expect(invoke).not.toHaveBeenCalledWith('retry_diarization', expect.anything())
+    fireEvent.change(count, { target: { value: '2' } })
+    expect(regroup.disabled).toBe(false)
+    fireEvent.click(regroup)
+    expect(invoke).toHaveBeenCalledWith('retry_diarization', { meeting: 17, expectedSpeakers: 2 })
+    expect(invoke).not.toHaveBeenCalledWith('start_pipeline', expect.anything())
+    view = { ...view, speech_status: { ...view.speech_status!, diarization: 'cancelled' } }
+    act(() => events.get('pipeline-progress')?.({ payload: { meeting: 17, stage: 'cancelled', percent: 100, message: null } }))
+    expect(await within(panel).findByText('发言人分离已取消。')).toBeTruthy()
+    expect(within(screen.getByRole('region', { name: '转录稿' })).getByText(segment.text)).toBeTruthy()
+    expect(within(panel).getByRole('button', { name: '按人数分离' })).toBeTruthy()
+    fireEvent.click(within(panel).getByRole('button', { name: '重新转录' }))
+    expect(invoke).toHaveBeenCalledWith('start_pipeline', { meeting: 17,
+      options: { language: 'auto', expected_speakers: 2, fresh: false },
+    })
+  })
+
+  it('does not offer regrouping for a hand-merged anonymous group with no name mapping', async () => {
+    view = { ...view,
+      audio: { total_duration_ms: 9000, chunks: [{}] },
+      automatic_speakers: [{ label: 'speaker_00', name: '说话人 A' }],
+      segments: [segment],
+      speech_status: { asr: 'completed', diarization: 'completed', has_saved_transcript: true, has_cluster_choices: true },
+    }
+    render(<App />)
+    const panel = await screen.findByRole('region', { name: '转录与分离' })
+    expect(within(panel).getByText(/已保留手动整理的分组/)).toBeTruthy()
+    expect(within(panel).queryByRole('button', { name: '按人数分离' })).toBeNull()
+    expect(screen.getByRole('button', { name: /只改这一段的发言人/ })).toBeTruthy()
+  })
+
   it('creates a default-titled meeting and edits its name from the list and the detail header', async () => {
     const newMeeting: Meeting = { ...meeting, id: 18, title: '2026-12-09 10:30 会议', title_source: 'auto' }
     vi.mocked(invoke).mockImplementation(async (command, args) => {
@@ -933,7 +981,7 @@ describe('Bubo Meeting', () => {
   it('opens saved transcript after separation fails, keeps editing available, and retries only separation', async () => {
     view.audio = { chunks: [{}], total_duration_ms: 9000 }
     view.segments = [segment]
-    view.speech_status = { asr: 'completed', diarization: 'failed', has_saved_transcript: true }
+    view.speech_status = { asr: 'completed', diarization: 'failed', has_saved_transcript: true, has_cluster_choices: false }
     view.notes = [{ at_ms: null, text: '保留旧笔记' }]
     render(<App />)
 
@@ -970,7 +1018,7 @@ describe('Bubo Meeting', () => {
     expect(within(transcript).queryByText(segment.text)).toBeNull()
     view = {
       ...view, segments: [segment],
-      speech_status: { asr: 'completed', diarization: 'pending', has_saved_transcript: true },
+      speech_status: { asr: 'completed', diarization: 'pending', has_saved_transcript: true, has_cluster_choices: false },
     }
     act(() => {
       events.get('pipeline-progress')?.({ payload: { meeting: 17, stage: 'transcript_saved', percent: 72, message: null } })

@@ -32,6 +32,7 @@ export type SpeechStatus = {
   asr: SpeechStageState
   diarization: SpeechStageState | 'protected'
   has_saved_transcript: boolean
+  has_cluster_choices: boolean
 }
 export type SelectedPassage = Pick<Segment, 'start_ms' | 'end_ms' | 'text'> & { index: number }
 export type QuestionRequest = {

@@ -103,12 +103,14 @@ pub struct SpeechStatus {
     pub asr: SpeechStageState,
     pub diarization: SpeechStageState,
     pub has_saved_transcript: bool,
+    pub has_cluster_choices: bool,
 }
 
 #[cfg(feature = "speech")]
 pub(crate) struct SeparationInput {
     pub revision: i64,
     pub has_words: bool,
+    pub replacing_single_group: bool,
 }
 
 type SegmentCorrection = (u64, u64, Option<ParticipantId>);
@@ -491,6 +493,7 @@ impl Store {
                 asr: SpeechStageState::read(row, 0)?,
                 diarization: SpeechStageState::read(row, 1)?,
                 has_saved_transcript: row.get(2)?,
+                has_cluster_choices: has_cluster_choices(&self.connection, id)?,
             }),
         ).optional().map_err(StoreError::from)
     }
@@ -561,6 +564,7 @@ impl Store {
         &mut self,
         id: MeetingId,
         manifest: &AudioManifest,
+        expected_speakers: Option<u8>,
     ) -> Result<SeparationInput> {
         self.update_data(id, |tx| {
             let saved: Option<(i64, String, SpeechStageState, bool)> = tx
@@ -592,8 +596,19 @@ impl Store {
                     "为保留已命名、指派或合并的分组，不能自动替换现有分组",
                 ));
             }
-            if state == SpeechStageState::Completed {
-                return Err(StoreError::Invalid("此版转录的发言人分离已完成"));
+            // A failed or interrupted regroup can still have the last usable draft.
+            // Keep it in place until finish_separation commits a replacement.
+            let groups: usize = tx.query_row(
+                "SELECT COUNT(DISTINCT speaker_label) FROM diarization_intervals WHERE meeting_id=?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            if groups > 0 || state == SpeechStageState::Completed {
+                if groups != 1 || !has_words || !matches!(expected_speakers, Some(2..)) {
+                    return Err(StoreError::Invalid(
+                        "仅可为单个自动分组重新分离，请填写至少 2 人",
+                    ));
+                }
             }
             tx.execute(
                 "UPDATE speech_processing SET diarization=0 WHERE meeting_id=?1",
@@ -602,6 +617,7 @@ impl Store {
             Ok(SeparationInput {
                 revision,
                 has_words,
+                replacing_single_group: groups == 1,
             })
         })
     }
@@ -1277,14 +1293,13 @@ fn assign_cluster(
     Ok(())
 }
 
-#[cfg(feature = "speech")]
-fn has_cluster_choices(connection: &Connection, id: MeetingId) -> Result<bool> {
-    Ok(connection.query_row(
+fn has_cluster_choices(connection: &Connection, id: MeetingId) -> rusqlite::Result<bool> {
+    connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM speaker_mappings WHERE meeting_id=?1)
              OR EXISTS(SELECT 1 FROM speaker_merges WHERE meeting_id=?1)",
         [id],
         |row| row.get(0),
-    )?)
+    )
 }
 
 fn project_words(connection: &Connection, id: MeetingId, words: &mut [Word]) -> Result<()> {
