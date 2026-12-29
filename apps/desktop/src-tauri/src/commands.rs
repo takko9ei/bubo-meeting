@@ -544,9 +544,9 @@ pub fn list_meetings(state: State<'_, Desktop>) -> Result<Vec<Meeting>> {
 pub fn open_meeting(state: State<'_, Desktop>, meeting: MeetingId) -> Result<MeetingView> {
     let activity = state.activity()?;
     let mut store = state.store()?;
-    let directory = store.meeting_directory(meeting).map_err(display)?;
-    let (audio, audio_health) = audio::inspect_recording(&directory).map_err(display)?;
-    if !audio.chunks.is_empty()
+    let (audio, audio_health) = store.inspect_meeting_audio(meeting).map_err(display)?;
+    if audio_health != RecordingHealth::TranscriptMismatch
+        && !audio.chunks.is_empty()
         && activity.starting_recording != Some(meeting)
         && activity
             .recording_status()
@@ -650,9 +650,10 @@ fn new_audio_directory(
 ) -> Result<PathBuf> {
     activity.require_idle()?;
     activity.require_meeting_idle(meeting)?;
-    let directory = state.store()?.meeting_directory(meeting).map_err(display)?;
-    audio::require_empty_recording(&directory).map_err(display)?;
-    Ok(directory)
+    state
+        .store()?
+        .new_recording_directory(meeting)
+        .map_err(display)
 }
 
 #[tauri::command]
@@ -672,8 +673,8 @@ pub async fn start_recording(
     let result = tauri::async_runtime::spawn_blocking(move || {
         capture::request_microphone_access()?;
         let desktop = events.state::<Desktop>();
-        audio::require_empty_recording(&directory).map_err(display)?;
         let store = desktop.store()?;
+        store.new_recording_directory(meeting).map_err(display)?;
         store.reset_recording_switches(meeting).map_err(display)?;
         drop(store);
         let handle = CaptureHandle::start(directory, device, move |event| match event {
@@ -864,10 +865,17 @@ fn start_speech_job(app: AppHandle, meeting: MeetingId, run: SpeechRun) -> Resul
     let mut activity = state.activity()?;
     activity.require_idle()?;
     activity.require_meeting_idle(meeting)?;
-    let directory = state.store()?.meeting_directory(meeting).map_err(display)?;
-    if audio_status(&directory)?.chunks.is_empty() {
-        return Err("请先录音或导入 WAV".into());
-    }
+    let directory = {
+        let store = state.store()?;
+        let (audio, health) = store.inspect_meeting_audio(meeting).map_err(display)?;
+        if health == RecordingHealth::TranscriptMismatch {
+            return Err(bubo_core::store::StoreError::TranscriptAudioMismatch.to_string());
+        }
+        if audio.chunks.is_empty() {
+            return Err("请先录音或导入 WAV".into());
+        }
+        store.meeting_directory(meeting).map_err(display)?
+    };
     let (stage, percent) = match &run {
         SpeechRun::Full(_) => (Stage::Models, 0),
         SpeechRun::RetrySeparation(_) => (Stage::Diarizing, 72),

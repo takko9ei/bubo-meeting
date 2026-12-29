@@ -50,6 +50,12 @@ try {
         fixture.audio_health = 'recovered'
         window.buboEvent('recording-state', { meeting: 1, state: 'idle', elapsed_ms: 5800 })
       }
+      window.buboMissingTail = () => {
+        fixture.audio_health = 'transcript_mismatch'
+        fixture.segments = [{ start_ms: 7500, end_ms: 8500, speaker: null, speaker_name: '未知', uncertain: true, text: '保留末段决定。' }]
+        fixture.speech_status = { asr: 'completed', diarization: 'completed', has_saved_transcript: true }
+        window.buboEvent('recording-state', { meeting: 1, state: 'idle', elapsed_ms: 9000 })
+      }
       window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
       window.__TAURI_INTERNALS__ = {
         transformCallback: callback => { callbacks.set(++nextId, callback); return nextId },
@@ -61,6 +67,7 @@ try {
             case 'open_meeting': return fixture
             case 'list_inputs': return [{ id: 'default', name: '内置麦克风', is_default: true }]
             case 'import_audio': return false
+            case 'export_meeting': return false
             case 'start_recording':
               window.buboEvent('recording-state', { meeting: 1, state: 'recording', elapsed_ms: 5800 })
               return
@@ -121,6 +128,19 @@ try {
     await capture('recovered', page.getByText(/已恢复录音/))
     await tabTo(page, page.getByRole('button', { name: '开始转录' }))
 
+    await page.evaluate(() => window.buboMissingTail())
+    const recovery = page.getByRole('region', { name: '录音恢复' })
+    await capture('protected-transcript', recovery)
+    assert.equal(await page.getByRole('button', { name: /重新处理|重新转录|只重试分离|开始录音|选择 WAV 文件/ }).count(), 0)
+    await tabTo(page, recovery.getByRole('link', { name: '查看已保存的转录稿' }))
+    await page.keyboard.press('Enter')
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'transcript-title')
+    assert.ok(await page.getByRole('region', { name: '转录稿' }).getByText('保留末段决定。').isVisible())
+    await tabTo(page, page.getByRole('combobox', { name: '导出会议' }))
+    await page.keyboard.press('End')
+    await page.waitForFunction(() => window.buboCalls.includes('export_meeting'))
+    assert.ok(await page.evaluate(() => !window.buboCalls.includes('start_pipeline')))
+
     const settings = page.getByRole('button', { name: '设置', exact: true })
     await tabTo(page, settings)
     await page.keyboard.press('Enter')
@@ -131,7 +151,7 @@ try {
     await page.getByText('Whisper large-v3-turbo · q5_0', { exact: true }).waitFor()
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
     await page.close()
-    console.log(width + ' px: keyboard library, import, recording, saving, recovery and setup')
+    console.log(width + ' px: keyboard library, import, recording, saving, recovery, protected transcript, export and setup')
   }
 } finally {
   await browser.close()

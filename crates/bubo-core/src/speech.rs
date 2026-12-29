@@ -200,9 +200,9 @@ impl SpeechJob<'_> {
 
         let (manifest, waveform) = match run {
             SpeechRun::Full(options) => {
-                self.store()?.start_asr(self.meeting)?;
+                let manifest = recover(self.directory)?;
+                self.store()?.start_asr(self.meeting, &manifest)?;
                 let saved = (|| {
-                    let manifest = recover(self.directory)?;
                     let pcm = self.read_audio(&manifest)?;
                     let waveform = normalized(&pcm);
                     let words = transcribe(
@@ -602,6 +602,144 @@ mod tests {
             }
             .run(run, &mut ProgressTracker::default(), report)
         }
+    }
+
+    #[test]
+    fn missing_tail_cannot_replace_the_saved_transcript_after_reopen() {
+        use crate::audio::RecordingHealth;
+        let (fixture, store) = Fixture::new();
+        let id = fixture.meeting;
+        fixture.seed_separation(None);
+        let run = |db: &Mutex<Store>, fresh| {
+            fixture.run(
+                db,
+                SpeechRun::Full(SpeechOptions {
+                    fresh,
+                    ..SpeechOptions::default()
+                }),
+                &Cancellation::default(),
+                |_| {},
+            )
+        };
+        run(&store, false).unwrap();
+        let before = {
+            let mut db = store.lock().unwrap();
+            let person = db.add_participant(id, "甲", "#536a48", Some(1)).unwrap();
+            db.correct_transcript_segment(id, 7_500, 8_500, Some(person.id))
+                .unwrap();
+            db.set_summary(
+                id,
+                Some(&Summary {
+                    overview: vec![SummaryItem {
+                        text: "保留末段决定".into(),
+                        speaker: None,
+                        citations: vec![],
+                    }],
+                    ..Summary::default()
+                }),
+            )
+            .unwrap();
+            db.meeting_data(id).unwrap()
+        };
+        drop(store);
+        let reopen = || {
+            Store::open(
+                fixture.root.path().join("bubo.sqlite"),
+                fixture.root.path().join("audio"),
+            )
+            .unwrap()
+        };
+        let tail = fixture.directory.join("000001.wav");
+        let backup = fixture.root.path().join("tail.wav");
+        let original = fs::read(&tail).unwrap();
+        fs::rename(&tail, &backup).unwrap();
+        let store = Mutex::new(reopen());
+        // The WAV scan alone sees a perfectly valid five-second recording.
+        let prefix = recover(&fixture.directory).unwrap();
+        assert_eq!(prefix.total_duration_ms, 5_000);
+        assert_eq!(
+            store.lock().unwrap().inspect_meeting_audio(id).unwrap(),
+            (prefix.clone(), RecordingHealth::TranscriptMismatch)
+        );
+        for fresh in [false, true] {
+            assert!(matches!(
+                run(&store, fresh),
+                Err(SpeechError::Store(StoreError::TranscriptAudioMismatch))
+            ));
+        }
+        let mut db = store.into_inner().unwrap();
+        assert_eq!(
+            db.speech_status(id).unwrap().unwrap().asr,
+            SpeechStageState::Completed
+        );
+        assert_eq!(db.meeting_data(id).unwrap(), before);
+        let moved = fixture.root.path().join("offline");
+        fs::rename(&fixture.directory, &moved).unwrap();
+        assert_eq!(
+            db.inspect_meeting_audio(id).unwrap().1,
+            RecordingHealth::TranscriptMismatch
+        );
+        assert!(matches!(
+            db.new_recording_directory(id),
+            Err(StoreError::TranscriptAudioMismatch)
+        ));
+        assert!(!fixture.directory.exists());
+        let export = fixture.root.path().join("preserved.json");
+        crate::export::ExportFormat::Json
+            .save(&db.meeting_data(id).unwrap(), &export)
+            .unwrap();
+        let document: crate::store::MeetingData =
+            serde_json::from_slice(&fs::read(export).unwrap()).unwrap();
+        assert_eq!(document, before);
+
+        fs::rename(&moved, &fixture.directory).unwrap();
+        fs::rename(&backup, &tail).unwrap();
+        assert_eq!(fs::read(&tail).unwrap(), original);
+        assert_eq!(
+            db.inspect_meeting_audio(id).unwrap(),
+            (fixture.manifest.clone(), RecordingHealth::Saved)
+        );
+
+        // Even a stale writer bypassing preflight cannot publish a shorter result.
+        db.start_asr(id, &fixture.manifest).unwrap();
+        assert!(matches!(
+            db.save_asr(id, &prefix, vec![], &[]),
+            Err(StoreError::TranscriptAudioMismatch)
+        ));
+        drop(db);
+        let mut db = reopen();
+        assert_eq!(db.meeting_data(id).unwrap(), before);
+        let store = Mutex::new(db);
+        run(&store, false).unwrap();
+        assert_eq!(store.lock().unwrap().meeting_data(id).unwrap(), before);
+    }
+
+    #[test]
+    fn restored_additional_chunks_can_extend_a_transcribed_prefix() {
+        let (fixture, store) = Fixture::new();
+        let mut db = store.lock().unwrap();
+        let id = fixture.meeting;
+        let tail = fixture.directory.join("000001.wav");
+        let backup = fixture.root.path().join("tail.wav");
+        fs::rename(&tail, &backup).unwrap();
+        let prefix = recover(&fixture.directory).unwrap();
+        db.start_asr(id, &prefix).unwrap();
+        db.save_asr(id, &prefix, vec![Word::new("开场", 0, 1_000)], &[])
+            .unwrap();
+        fs::rename(&backup, &tail).unwrap();
+        assert_eq!(
+            db.inspect_meeting_audio(id).unwrap().1,
+            crate::audio::RecordingHealth::Saved
+        );
+        db.start_asr(id, &fixture.manifest).unwrap();
+        db.save_asr(
+            id,
+            &fixture.manifest,
+            vec![Word::new("末段", 7_500, 8_500)],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(db.meeting_data(id).unwrap().words[0].text, "末段");
     }
 
     #[test]

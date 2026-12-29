@@ -65,7 +65,7 @@ export type MeetingView = {
   speaker_mappings: Record<string, number>
   automatic_speakers: AutomaticSpeaker[]
   audio: { total_duration_ms: number; chunks: unknown[] }
-  audio_health?: 'empty' | 'saved' | 'recovered' | 'unavailable'
+  audio_health?: 'empty' | 'saved' | 'recovered' | 'unavailable' | 'transcript_mismatch'
 }
 export type InputDevice = { id: string; name: string; is_default: boolean }
 export type Recording = {
