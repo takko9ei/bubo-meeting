@@ -1036,7 +1036,8 @@ pub fn merge_speakers(
         .map_err(display)
 }
 
-#[tauri::command]
+// Keep the window responsive to cancel-close while the store is busy.
+#[tauri::command(async)]
 pub fn save_notes(state: State<'_, Desktop>, meeting: MeetingId, text: String) -> Result<()> {
     state
         .store()?

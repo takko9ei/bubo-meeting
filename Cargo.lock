@@ -281,9 +281,11 @@ version = "0.2.0"
 dependencies = [
  "bubo-core",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen } from '@tauri-apps/api/event'
 import {
   api, ASR_MODELS, timestamp, type AsrModel, type AudioError, type Bootstrap, type InputDevice, type Level, type LiveSwitch,
@@ -67,7 +68,36 @@ export function App() {
 
   useEffect(() => {
     let live = true
+    // Install the window-scoped listener before bootstrap enables editing.
+    // Tauri defers the native close for this listener. Never issue close() from
+    // here: it would enter the same handler again.
+    const nativeWindow = getCurrentWindow()
+    let closing = false
     const subscriptions = [
+      nativeWindow.onCloseRequested(async event => {
+        event.preventDefault()
+        if (!live || closing) return
+        closing = true
+        const editor = notes.current
+        if (editor?.dirty()) {
+          setShowSettings(false)
+          const ready = await editor.prepareClose()
+          if (!live || !ready || editor !== notes.current || editor.dirty()) {
+            closing = false
+            if (editor === notes.current) editor.focus()
+            return
+          }
+        }
+        // Don't accept new edits between the last acknowledgement and teardown.
+        document.body.inert = true
+        try {
+          await nativeWindow.destroy()
+        } catch {
+          document.body.inert = false
+          closing = false
+          setError('窗口未能关闭，请重试。')
+        }
+      }),
       listen<Recording>('recording-state', ({ payload }) => {
         if (!live) return
         setRecording(payload.state === 'idle' ? null : payload)

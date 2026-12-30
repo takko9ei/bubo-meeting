@@ -1,4 +1,6 @@
 mod commands;
+#[cfg(test)]
+mod notes_ipc;
 
 use std::sync::Mutex;
 
@@ -6,8 +8,45 @@ use bubo_core::paths::AppPaths;
 use commands::Desktop;
 use tauri::Manager;
 
+// macOS's predefined Quit sends terminate: directly, bypassing CloseRequested.
+// Keep the default menus, but route Quit / Cmd-Q through our single window,
+// just like its close button. The last window's destruction still drives Exit.
+#[cfg(target_os = "macos")]
+fn mac_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind};
+    let menu = Menu::default(app)?;
+    // In the pinned Tauri menu, Quit ends the first (application) submenu.
+    if let Some(MenuItemKind::Submenu(application)) = menu.items()?.into_iter().next()
+        && let Some(MenuItemKind::Predefined(quit)) = application.items()?.pop()
+    {
+        let guarded = MenuItem::with_id(
+            app,
+            "quit-after-save",
+            quit.text()?,
+            true,
+            Some("CmdOrCtrl+Q"),
+        )?;
+        application.remove(&quit)?;
+        application.append(&guarded)?;
+    }
+    Ok(menu)
+}
+
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(mac_menu).on_menu_event(|app, event| {
+        if event.id() == "quit-after-save"
+            && let Some(window) = app.get_webview_window("main")
+        {
+            // A failed save needs a visible retry target even when minimized.
+            let _ = app.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+            let _ = window.close();
+        }
+    });
+    builder
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let (paths, store) = AppPaths::open(&app.path().app_local_data_dir()?)?;
