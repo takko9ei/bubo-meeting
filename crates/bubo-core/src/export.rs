@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     asr::east_asian,
-    model::{Attribution, Segment, SpeakerId, Word},
-    store::MeetingData,
+    model::{ActionItem, Attribution, Segment, SpeakerId, SummaryItem, Word},
+    store::{MeetingData, StoreError},
 };
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -25,16 +25,11 @@ impl ExportFormat {
         }
     }
 
-    pub fn save(self, data: &MeetingData, path: &Path) -> Result<(), crate::store::StoreError> {
-        let parent = path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(self.render(data)?.as_bytes())?;
-        file.as_file().sync_all()?;
-        file.persist(path).map_err(std::io::Error::from)?;
-        Ok(())
+    pub fn save(self, data: &MeetingData, path: &Path) -> Result<(), StoreError> {
+        save_atomically(path, |file| {
+            file.write_all(self.render(data)?.as_bytes())?;
+            Ok(())
+        })
     }
 
     pub fn render(self, data: &MeetingData) -> Result<String, serde_json::Error> {
@@ -63,7 +58,9 @@ impl ExportFormat {
         };
         let heading = if markdown { "## " } else { "" };
         let title_prefix = if markdown { "# " } else { "" };
-        let _ = write!(result, "{title_prefix}{title}\n\n{heading}转录稿\n\n");
+        let _ = write!(result, "{title_prefix}{title}\n\n");
+        write_summary(&mut result, data, markdown);
+        let _ = write!(result, "{heading}转录稿\n\n");
         for segment in segments {
             let time = timestamp(segment.start_ms);
             let speaker = segment.speaker_name.replace(['\r', '\n'], " ");
@@ -99,6 +96,142 @@ impl ExportFormat {
         }
         Ok(result)
     }
+}
+
+fn save_atomically(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    write(file.as_file_mut())?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(std::io::Error::from)?;
+    Ok(())
+}
+
+// Use the stored breakdown, including repeated claims in different sections.
+// The reading view's deduplication must not remove evidence from the export.
+fn write_summary(out: &mut String, data: &MeetingData, markdown: bool) {
+    let Some(summary) = &data.summary else { return };
+    let mut previous = "";
+    let mut add = |section: &'static str, item: &SummaryItem, action: Option<&ActionItem>| {
+        if item.text.trim().is_empty() {
+            return;
+        }
+        if previous.is_empty() {
+            let heading = if markdown { "## " } else { "" };
+            let _ = write!(out, "{heading}纪要");
+            if let Some(title) = summary
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty() && *title != data.meeting.title.trim())
+            {
+                let _ = write!(out, " · {}", summary_field(title, markdown));
+            }
+            out.push_str("\n\n");
+            if data.summary_error.is_some() {
+                out.push_str("上次生成的纪要\n\n");
+            }
+        }
+        if previous != section {
+            let heading = if markdown { "### " } else { "" };
+            let _ = write!(out, "{heading}{section}\n\n");
+            previous = section;
+        }
+        write_summary_item(out, item, action, markdown);
+    };
+    for (label, items) in [
+        ("概要", &summary.overview),
+        ("议题", &summary.topics),
+        ("观点", &summary.viewpoints),
+        ("结论", &summary.conclusions),
+    ] {
+        for item in items {
+            add(label, item, None);
+        }
+    }
+    for action in &summary.actions {
+        add("后续行动", &action.item, Some(action));
+    }
+    for item in &summary.open_questions {
+        add("未决问题", item, None);
+    }
+}
+
+fn summary_field(text: &str, markdown: bool) -> String {
+    let text = text.trim().replace(['\r', '\n'], " ");
+    if markdown {
+        escape_markdown(&text)
+            .replace('~', "\\~")
+            .replace('&', "\\&")
+    } else {
+        text
+    }
+}
+
+fn write_summary_item(
+    out: &mut String,
+    item: &SummaryItem,
+    action: Option<&ActionItem>,
+    markdown: bool,
+) {
+    let field = |text: &str| summary_field(text, markdown);
+    out.push_str("- ");
+    if let Some(name) = item
+        .speaker
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+    {
+        if !item.citations.iter().any(|citation| citation.verified) {
+            out.push_str("纪要记录：");
+        }
+        let _ = write!(out, "{} · ", field(name));
+    }
+    out.push_str(&field(&item.text));
+    if let Some(action) = action {
+        let value = |text: Option<&str>| {
+            text.map(&field)
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "未指定".into())
+        };
+        let _ = write!(
+            out,
+            "（负责人 {} · 截止 {}）",
+            value(action.owner.as_deref()),
+            value(action.due.as_deref())
+        );
+    }
+    out.push_str(if markdown { "  \n  " } else { "\n  " });
+    if item.citations.is_empty() {
+        out.push_str("引用未核实");
+    }
+    for (index, citation) in item.citations.iter().enumerate() {
+        if index > 0 {
+            out.push_str("、");
+        }
+        let label = if citation.verified {
+            "原文"
+        } else {
+            "引用未核实"
+        };
+        let _ = write!(
+            out,
+            "{label} {}–{}",
+            citation_time(citation.start_ms),
+            citation_time(citation.end_ms)
+        );
+    }
+    out.push_str("\n\n");
+}
+
+fn citation_time(ms: i64) -> String {
+    let sign = if ms < 0 { "−" } else { "" };
+    format!("{sign}{}", timestamp(ms.unsigned_abs()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +372,20 @@ mod tests {
         model::{DiarizationInterval, Note},
         store::Store,
     };
+
+    #[test]
+    fn partial_write_does_not_replace_an_existing_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("旧纪要.md");
+        std::fs::write(&path, "先前已保存的会议").unwrap();
+        let result = save_atomically(&path, |file| {
+            std::io::Write::write_all(file, "本次只写到一半".as_bytes())?;
+            Err(std::io::Error::other("injected write failure").into())
+        });
+        assert!(matches!(result, Err(StoreError::Io(_))));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "先前已保存的会议");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn json_exports_the_glossary_snapshot_of_the_saved_transcript() {
