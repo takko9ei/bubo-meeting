@@ -37,6 +37,8 @@ pub enum RecordingHealth {
     Saved,
     Recovered,
     Unavailable,
+    /// The readable audio no longer covers the last saved transcript.
+    TranscriptMismatch,
 }
 
 impl AudioManifest {

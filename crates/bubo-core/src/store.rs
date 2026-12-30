@@ -8,8 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 
 use crate::align::assign_speakers;
-#[cfg(feature = "speech")]
-use crate::audio::AudioManifest;
+use crate::audio::{self, AudioManifest, RecordingHealth};
 use crate::model::*;
 use crate::question::{MeetingQuestion, PreparedQuestion, QuestionAnswer, QuestionError};
 
@@ -42,6 +41,8 @@ pub enum StoreError {
     NewerSchema(usize),
     #[error("找不到会议 {0}")]
     MeetingNotFound(MeetingId),
+    #[error("无法核对原录音，已保护原转录。请恢复原录音后重新打开会议，或新建会议导入其他音频。")]
+    TranscriptAudioMismatch,
     #[error("{0}")]
     Invalid(&'static str),
     #[error(transparent)]
@@ -237,6 +238,35 @@ impl Store {
     pub fn meeting_directory(&self, id: MeetingId) -> Result<PathBuf> {
         require_meeting(&self.connection, id)?;
         Ok(self.audio_root.join(format!("meeting-{id}")))
+    }
+
+    pub fn inspect_meeting_audio(&self, id: MeetingId) -> Result<(AudioManifest, RecordingHealth)> {
+        let directory = self.meeting_directory(id)?;
+        let (manifest, health) = match audio::inspect_recording(&directory) {
+            Ok(result) => result,
+            // Keep the document readable if the recorded files are inaccessible.
+            Err(error) => {
+                if !covers_transcript(&self.connection, id, &AudioManifest::default())? {
+                    return Ok((
+                        AudioManifest::default(),
+                        RecordingHealth::TranscriptMismatch,
+                    ));
+                }
+                return Err(error.into());
+            }
+        };
+        if !covers_transcript(&self.connection, id, &manifest)? {
+            return Ok((manifest, RecordingHealth::TranscriptMismatch));
+        }
+        Ok((manifest, health))
+    }
+
+    pub fn new_recording_directory(&self, id: MeetingId) -> Result<PathBuf> {
+        let directory = self.meeting_directory(id)?;
+        audio::require_empty_recording(&directory)?;
+        // A missing directory does not make a transcribed meeting empty.
+        require_transcript_audio(&self.connection, id, &AudioManifest::default())?;
+        Ok(directory)
     }
 
     pub fn meeting_data(&mut self, id: MeetingId) -> Result<MeetingData> {
@@ -509,8 +539,9 @@ impl Store {
     }
 
     #[cfg(feature = "speech")]
-    pub(crate) fn start_asr(&mut self, id: MeetingId) -> Result<()> {
+    pub(crate) fn start_asr(&mut self, id: MeetingId, manifest: &AudioManifest) -> Result<()> {
         self.update_data(id, |tx| {
+            require_transcript_audio(tx, id, manifest)?;
             tx.execute(
                 "INSERT INTO speech_processing(meeting_id, asr, diarization) VALUES (?1, 0, 0)
                  ON CONFLICT(meeting_id) DO UPDATE SET asr=0",
@@ -544,6 +575,7 @@ impl Store {
         glossary: &[String],
     ) -> Result<SpeechStageState> {
         self.update_data(id, |tx| {
+            require_transcript_audio(tx, id, manifest)?;
             let protected = has_cluster_choices(tx, id)?;
             let separation = if protected {
                 SpeechStageState::Protected
@@ -1161,6 +1193,29 @@ fn meeting_exists(connection: &Connection, id: MeetingId) -> Result<bool> {
         [id],
         |row| row.get(0),
     )?)
+}
+
+// The disk manifest can lag a published WAV or disappear with the audio.
+// Compare against SQLite's last successful ASR instead. Additional recovered
+// chunks are fine, but every previously transcribed chunk must still be present.
+fn covers_transcript(db: &Connection, id: MeetingId, audio: &AudioManifest) -> Result<bool> {
+    let saved: Option<Option<String>> = db.query_row(
+        "SELECT audio_manifest FROM speech_processing WHERE meeting_id=?1 AND transcript_revision > 0",
+        [id], |row| row.get(0),
+    ).optional()?;
+    Ok(match saved {
+        None => true,
+        Some(Some(json)) => serde_json::from_str::<AudioManifest>(&json)
+            .is_ok_and(|saved| !saved.chunks.is_empty() && audio.chunks.starts_with(&saved.chunks)),
+        Some(None) => false,
+    })
+}
+
+fn require_transcript_audio(db: &Connection, id: MeetingId, audio: &AudioManifest) -> Result<()> {
+    if !covers_transcript(db, id, audio)? {
+        return Err(StoreError::TranscriptAudioMismatch);
+    }
+    Ok(())
 }
 
 fn require_meeting(connection: &Connection, id: MeetingId) -> Result<()> {

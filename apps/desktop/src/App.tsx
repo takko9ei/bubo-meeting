@@ -501,13 +501,19 @@ function MeetingPane({
   </header>
 
   const audioUnavailable = view.audio_health === 'unavailable'
-  const audioControls = recording || (!audio && !audioUnavailable) ? <RecordingPanel recording={recording} level={level} devices={devices}
+  const mismatch = view.audio_health === 'transcript_mismatch'
+  const audioControls = recording || (!audio && !audioUnavailable && !mismatch) ? <RecordingPanel recording={recording} level={level} devices={devices}
       participants={view.participants} switches={recording ? switches : []} blocked={busy && !recording} pending={pending} importing={importing}
       shortcutsEnabled={shortcutsEnabled}
       onRecord={device => runAudio(() => api.record(meeting, device))}
       onTest={(device, onLevel) => runAudio(() => api.testMicrophone(device, onLevel))}
       onControl={control => (control === 'resume' ? runAudio : run)(() => api.control(meeting, control))}
       onMark={onMark} onImport={onImport} onRefreshDevices={refreshDevices} />
+    : mismatch && !working ? <section className="audio-actions" aria-label="录音恢复">
+        <p role="status" className="job-error">无法核对完整录音，已暂停重新处理。</p>
+        <p className="job-status">已保存的转录仍可查看和导出。请恢复原录音后重新打开会议，或新建会议导入其他音频。</p>
+        {view.segments.length > 0 && <p className="job-status"><a href="#transcript-title">查看已保存的转录稿</a></p>}
+      </section>
     : audioUnavailable ? <section className="audio-actions" aria-label="录音恢复">
         <p role="status">找不到可转录的录音开头，原音频文件仍保留在本机。</p>
         <p className="muted">要录音或导入另一段音频，请新建会议。</p>

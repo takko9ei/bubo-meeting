@@ -99,6 +99,28 @@ describe('Bubo Meeting', () => {
     expect(await screen.findByText('音频已保存')).toBeTruthy()
   })
 
+  it.each([0, 5000])('keeps a saved document accessible when only %i ms of its audio can be read', async duration => {
+    const speech = { asr: 'completed', diarization: 'failed', has_saved_transcript: true, has_cluster_choices: false } as const
+    view = { ...view, audio_health: 'transcript_mismatch',
+      audio: { chunks: duration ? [{}] : [], total_duration_ms: duration },
+      segments: [{ ...segment, start_ms: 7500, end_ms: 8500, text: '末段决定保留原文。' }],
+      notes: [{ at_ms: null, text: '原笔记' }],
+      speech_status: speech,
+      summary: { overview: [{ text: '已保存的纪要', citations: [] }], topics: [], viewpoints: [], conclusions: [], actions: [], open_questions: [] },
+    }
+    render(<App />)
+    const recovery = await screen.findByRole('region', { name: '录音恢复' })
+    expect(within(recovery).getByRole('status').textContent).toContain('无法核对完整录音')
+    expect(within(recovery).getByRole('link').getAttribute('href')).toBe('#transcript-title')
+    expect(within(screen.getByRole('region', { name: '转录稿' })).getByText('末段决定保留原文。')).toBeTruthy()
+    expect(screen.getByDisplayValue('原笔记')).toBeTruthy()
+    expect(screen.getByRole('region', { name: '纪要正文' }).textContent).toContain('已保存的纪要')
+    expect(screen.queryByText('音频已保存')).toBeNull()
+    expect(screen.queryByRole('button', { name: /开始录音|选择 WAV 文件|重新处理|开始转录|重新转录|只重试分离/ })).toBeNull()
+    fireEvent.change(screen.getByRole('combobox', { name: '导出会议' }), { target: { value: 'json' } })
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('export_meeting', { meeting: 17, format: 'json' }))
+  })
+
   it('offers processing of the recovered recording and protects unreadable existing files', async () => {
     view = { ...view, audio: { chunks: [{}], total_duration_ms: 5000 }, audio_health: 'recovered' }
     const app = render(<App />)
