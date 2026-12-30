@@ -50,7 +50,7 @@ if (speakers) {
   fixture.summary = null
 }
 if (speechStages) {
-  fixture.speech_status = { asr: 'completed', diarization: 'failed', has_saved_transcript: true }
+  fixture.speech_status = { asr: 'completed', diarization: 'failed', has_saved_transcript: true, has_cluster_choices: false }
   fixture.summary = null
 }
 if (questions) {
