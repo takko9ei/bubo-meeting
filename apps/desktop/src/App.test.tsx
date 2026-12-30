@@ -57,6 +57,102 @@ afterEach(() => {
 })
 
 describe('Bubo Meeting', () => {
+  it('autosaves only settled text after input method composition and a typing pause', async () => {
+    render(<App />)
+    const field = await screen.findByRole('textbox', { name: '手动笔记' })
+    vi.useFakeTimers()
+    try {
+      fireEvent.compositionStart(field)
+      fireEvent.change(field, { target: { value: 'きん' } })
+      await act(() => vi.advanceTimersByTimeAsync(1000))
+      fireEvent.compositionEnd(field)
+      fireEvent.change(field, { target: { value: '金曜' } })
+      await act(() => vi.advanceTimersByTimeAsync(500))
+      fireEvent.change(field, { target: { value: '金曜は候補' } })
+      await act(() => vi.advanceTimersByTimeAsync(500))
+      expect(invoke).not.toHaveBeenCalledWith('save_notes', expect.anything())
+      await act(() => vi.advanceTimersByTimeAsync(200))
+      expect(invoke).toHaveBeenCalledWith('save_notes', { meeting: 17, text: '金曜は候補' })
+      expect(screen.getByText('已保存到本机')).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('serializes manual notes before switching and preserves newer edits across stale refreshes', async () => {
+    const other = { ...meeting, id: 18, title: '第二场定例会' }
+    initial.meetings.push(other)
+    const saved = new Map([[17, '原笔记'], [18, '別の会議']])
+    const fallback = vi.mocked(invoke).getMockImplementation()!
+    const complete: (() => void)[] = []
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      const { meeting: id, text } = (args ?? {}) as { meeting: number; text: string }
+      if (cmd === 'open_meeting') return { ...view, meeting: id === 17 ? meeting : other, notes: [{ at_ms: null, text: saved.get(id) }] }
+      if (cmd === 'save_notes') {
+        await new Promise<void>(resolve => complete.push(resolve))
+        saved.set(id, text)
+        return
+      }
+      return fallback(cmd, args)
+    })
+    render(<App />)
+    const field = await screen.findByDisplayValue('原笔记') as HTMLTextAreaElement
+    fireEvent.change(field, { target: { value: '甲初稿' } })
+    fireEvent.keyDown(field, { key: 's', metaKey: true })
+    expect(screen.getByText('正在保存…')).toBeTruthy()
+    fireEvent.change(field, { target: { value: '甲更新：金曜は候補' } })
+    await act(async () => events.get('pipeline-progress')?.({ payload: { meeting: 17, stage: 'completed', percent: 100 } }))
+    expect(field.value).toBe('甲更新：金曜は候補')
+    fireEvent.click(screen.getByRole('button', { name: /第二场定例会/ }))
+    expect(complete).toHaveLength(1)
+    await act(async () => complete[0]())
+    expect(complete).toHaveLength(2)
+    expect(field.value).toBe('甲更新：金曜は候補')
+    expect(saved.get(17)).toBe('甲初稿')
+    await act(async () => complete[1]())
+    expect(await screen.findByDisplayValue('別の会議')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /设计周会/ }))
+    expect(await screen.findByDisplayValue('甲更新：金曜は候補')).toBeTruthy()
+    expect(saved.get(18)).toBe('別の会議')
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'save_notes').map(([, args]) => args))
+      .toEqual([{ meeting: 17, text: '甲初稿' }, { meeting: 17, text: '甲更新：金曜は候補' }])
+  })
+
+  it('stops navigation, creation, export and summary on unsaved notes, then retries locally', async () => {
+    initial.meetings.push({ ...meeting, id: 18, title: '第二场定例会' })
+    view.segments = [segment]
+    let fail = true
+    const fallback = vi.mocked(invoke).getMockImplementation()!
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === 'save_notes' && fail) throw new Error('注入写入失败')
+      return fallback(cmd, args)
+    })
+    render(<App />)
+    const field = await screen.findByRole('textbox', { name: '手动笔记' }) as HTMLTextAreaElement
+    fireEvent.change(field, { target: { value: '未保存的甲场草稿' } })
+    fireEvent.click(screen.getByRole('button', { name: /第二场定例会/ }))
+    expect(await screen.findByText(/草稿仅在当前窗口/)).toBeTruthy()
+    expect(document.activeElement).toBe(field)
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false)
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: /新建/ })))
+    const format = screen.getByLabelText('导出会议')
+    await act(async () => fireEvent.change(format, { target: { value: 'markdown' } }))
+    fireEvent.click(screen.getByRole('button', { name: '生成纪要' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认并生成' }))
+    expect(field.value).toBe('未保存的甲场草稿')
+    expect(invoke).not.toHaveBeenCalledWith('open_meeting', { meeting: 18 })
+    expect(invoke).not.toHaveBeenCalledWith('create_meeting')
+    expect(invoke).not.toHaveBeenCalledWith('export_meeting', expect.anything())
+    expect(invoke).not.toHaveBeenCalledWith('generate_summary', expect.anything())
+    fail = false
+    fireEvent.click(screen.getByRole('button', { name: '重试保存' }))
+    expect(await screen.findByText('已保存到本机')).toBeTruthy()
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true)
+    await act(async () => fireEvent.change(format, { target: { value: 'txt' } }))
+    expect(invoke).toHaveBeenCalledWith('export_meeting', { meeting: 17, format: 'txt' })
+    expect(invoke).not.toHaveBeenCalledWith('generate_summary', expect.anything())
+  })
+
   it('keeps opening, importing and saving mutually exclusive in the recording entry', async () => {
     const fallback = vi.mocked(invoke).getMockImplementation()!
     let finishStart = () => {}

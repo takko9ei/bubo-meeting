@@ -4,7 +4,8 @@ import {
   api, ASR_MODELS, timestamp, type AsrModel, type AudioError, type Bootstrap, type InputDevice, type Level, type LiveSwitch,
   type Meeting, type MeetingView, type QuestionRequest, type Progress, type Recording, type SaveFormat, type SummaryStage,
 } from './api'
-import { Notes, Participants, Transcript } from './MeetingDetails'
+import { Notes, type NoteEditor } from './Notes'
+import { Participants, Transcript } from './MeetingDetails'
 import { RecordingPanel } from './RecordingPanel'
 import { Settings } from './Settings'
 import { MeetingSummary } from './MeetingSummary'
@@ -49,6 +50,8 @@ export function App() {
   const [reload, setReload] = useState(0)
   const [bootAttempt, setBootAttempt] = useState(0)
   const busyAction = useRef(false)
+  const notes = useRef<NoteEditor>(null)
+  const navigation = useRef(0)
   const refresh = useCallback(() => setReload(value => value + 1), [])
   const showError = useCallback((reason: unknown) => {
     if (reason && typeof reason === 'object' && 'message' in reason && typeof reason.message === 'string') {
@@ -150,6 +153,12 @@ export function App() {
   })
 
   function generateSummary(meeting: number) {
+    // Never silently send an older note or resume a cloud action after a failed save.
+    if (notes.current?.meeting === meeting && notes.current.dirty()) {
+      notes.current.focus()
+      setError('本次未生成纪要。笔记保存后，请再次确认生成。')
+      return Promise.resolve(false)
+    }
     return run(async () => {
       setSummaryJob({ meeting, started: performance.now(), stage: null, cancelling: false })
       try {
@@ -214,20 +223,45 @@ export function App() {
   const currentRecording = recording?.meeting === selected ? recording : null
   const menuMeeting = meetings.find(meeting => meeting.id === menu?.id)
 
-  function selectMeeting(id: number) {
+  async function saveBeforeLeaving(editor: NoteEditor) {
+    if (await editor.save()) return true
+    setShowSettings(false)
+    editor.focus()
+    return false
+  }
+
+  function exportMeeting(id: number, format: SaveFormat) {
+    void run(async () => {
+      const editor = notes.current
+      if (editor?.meeting === id && editor.dirty() && !await saveBeforeLeaving(editor)) return
+      await api.exportMeeting(id, format)
+    })
+  }
+
+  async function selectMeeting(id: number) {
+    const request = ++navigation.current
+    const editor = notes.current
+    if (editor && editor.meeting !== id && editor.dirty() && !await saveBeforeLeaving(editor)) return false
+    if (request !== navigation.current) return false
+    if (id !== selected) setView(null)
     setError('')
     setMicrophoneError('')
     setSelected(id)
     setShowSettings(false)
+    return true
   }
 
   function createMeeting() {
     void run(async () => {
+      const request = ++navigation.current
+      const editor = notes.current
+      if (editor?.dirty() && !await saveBeforeLeaving(editor)) return
+      if (request !== navigation.current) return
       const meeting = await api.createMeeting()
       setMeetings(list => [meeting, ...list])
+      if (request !== navigation.current) return
       setEditing(null)
-      selectMeeting(meeting.id)
-      setNextFocus(meeting.id)
+      if (await selectMeeting(meeting.id)) setNextFocus(meeting.id)
     })
   }
 
@@ -334,7 +368,7 @@ export function App() {
       disabled={pending} deleteDisabled={activityMeeting === menu.id} onClose={closeMenu}
       onToggleExports={exporting => setMenu(current => current && { ...current, exporting })}
       onRename={() => { closeMenu(false); setEditing({ id: menu.id, area: 'list' }) }}
-      onExport={format => { closeMenu(true); void run(() => api.exportMeeting(menu.id, format)) }}
+      onExport={format => { closeMenu(true); exportMeeting(menu.id, format) }}
       onDelete={() => {
         closeMenu(true)
         const trigger = listButtons.current.get(menu.id)
@@ -369,7 +403,7 @@ export function App() {
           setBootstrap(current => current && { ...current, asr_model: model })
         })} />}
       <div hidden={showSettings}>
-        {open ? <MeetingPane key={open.meeting.id} view={open} recording={currentRecording}
+        {open ? <MeetingPane key={open.meeting.id} view={open} onExport={exportMeeting} recording={currentRecording}
           level={level?.meeting === selected ? level : null} progress={progress?.meeting === selected ? progress : null}
           importing={importing === selected} asking={questionMeeting === selected} devices={devices} run={run} runAudio={runAudio} refreshDevices={refreshDevices}
           onMark={markSpeaker} switches={switches} busy={busy} pending={pending} asrModel={bootstrap.asr_model}
@@ -412,7 +446,7 @@ export function App() {
     </main>
     <aside id="meeting-side-notes" className="notes-pane" aria-label="笔记与发言人" tabIndex={-1} hidden={showSettings}>
       {open && <div className="meeting-aside" key={open.meeting.id}>
-        <Notes view={open} pending={pending} run={run} />
+        <Notes view={open} ref={notes} />
         <Participants view={open} pending={pending} correctionsDisabled={pending || questionMeeting === selected || currentRecording !== null || (activeProcessing && progress.meeting === selected) || importing === selected} run={run} />
       </div>}
     </aside>
@@ -420,10 +454,11 @@ export function App() {
 }
 
 function MeetingPane({
-  view, recording, level, progress, importing, asking, devices, run, runAudio, refreshDevices, busy, pending, switches, onMark, onImport, onDelete,
+  view, onExport, recording, level, progress, importing, asking, devices, run, runAudio, refreshDevices, busy, pending, switches, onMark, onImport, onDelete,
   asrModel, shortcutsEnabled, renameButton, renaming, onRename, onSaveTitle, onCancelRename, summary, questions,
 }: {
   view: MeetingView
+  onExport: (id: number, format: SaveFormat) => void
   recording: Recording | null
   level: Level | null
   progress: Progress | null
@@ -491,7 +526,7 @@ function MeetingPane({
         <label className="sr-only" htmlFor="export-format">导出会议</label>
         <select id="export-format" value="" disabled={pending} onChange={event => {
           const format = event.target.value as SaveFormat
-          if (format) void run(() => api.exportMeeting(meeting, format))
+          if (format) onExport(meeting, format)
         }}>
           <option value="">导出</option><option value="markdown">Markdown</option><option value="txt">TXT</option><option value="json">JSON</option>
         </select>

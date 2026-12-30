@@ -313,27 +313,3 @@ export function Participants({ view, pending, correctionsDisabled, run }: {
     </form>
   </section>
 }
-
-export function Notes({ view, pending, run }: { view: MeetingView; pending: boolean; run: Run }) {
-  const [saved, setSaved] = useState(view.notes.filter(note => note.at_ms === null).map(note => note.text).join('\n\n'))
-  const [text, setText] = useState(saved)
-  const dirty = text.trim() !== '' ? text !== saved : saved !== ''
-  async function save(event: FormEvent) {
-    event.preventDefault()
-    const next = text.trim() ? text : ''
-    if (dirty && await run(() => api.saveNotes(view.meeting.id, next), true)) setSaved(next)
-  }
-  return <section aria-labelledby="notes-title">
-    <h2 id="notes-title">手动笔记</h2>
-    {view.notes.filter(note => note.at_ms !== null).map((note, index) =>
-      <p className="timed-note" key={index}><time>{timestamp(note.at_ms!)}</time> {note.text}</p>)}
-    <form onSubmit={save}>
-      <textarea aria-label="手动笔记" placeholder="记下要点、疑问和后续事项…" value={text}
-        onChange={event => setText(event.target.value)} rows={7} />
-      <div className="notes-footer">
-        {dirty && <span className="muted">有未保存的笔记</span>}
-        <button disabled={pending || !dirty}>保存笔记</button>
-      </div>
-    </form>
-  </section>
-}
