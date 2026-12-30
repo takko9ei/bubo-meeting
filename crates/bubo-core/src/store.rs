@@ -958,6 +958,22 @@ impl Store {
         })
     }
 
+    /// The desktop editor owns only untimed text. Avoid loading the full
+    /// transcript or rewriting timestamped notes on each local save.
+    pub fn save_manual_notes(&mut self, id: MeetingId, text: &str) -> Result<()> {
+        self.update_data(id, |tx| {
+            tx.execute("DELETE FROM notes WHERE meeting_id=?1 AND at_ms IS NULL", [id])?;
+            if !text.trim().is_empty() {
+                tx.execute(
+                    "INSERT INTO notes(meeting_id, position, at_ms, text)
+                     SELECT ?1, COALESCE(MAX(position) + 1, 0), NULL, ?2 FROM notes WHERE meeting_id=?1",
+                    params![id, text],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn replace_notes(&mut self, id: MeetingId, notes: &[Note]) -> Result<()> {
         self.update_data(id, |tx| {
             tx.execute("DELETE FROM notes WHERE meeting_id=?1", [id])?;
@@ -1557,6 +1573,75 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("bubo.sqlite"), dir.path().join("audio")).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn manual_notes_roll_back_on_write_failure_and_export_only_the_intended_meeting() {
+        let (dir, mut store) = setup();
+        let a = store.create_meeting("甲场", 1).unwrap().id;
+        let b = store.create_meeting("乙场", 2).unwrap().id;
+        let timed = Note {
+            at_ms: Some(500),
+            text: "保留时间标记".into(),
+        };
+        store
+            .replace_notes(
+                a,
+                &[
+                    Note {
+                        at_ms: None,
+                        text: "甲原稿".into(),
+                    },
+                    timed.clone(),
+                ],
+            )
+            .unwrap();
+        store.save_manual_notes(b, "別の会議").unwrap();
+        let original = store.meeting_data(a).unwrap();
+        let other = store.meeting_data(b).unwrap();
+        store
+            .connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_note BEFORE INSERT ON notes
+             BEGIN SELECT RAISE(ABORT, 'injected note failure'); END;",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.save_manual_notes(a, "未写入"),
+            Err(StoreError::Sql(_))
+        ));
+        assert_eq!(store.meeting_data(a).unwrap(), original);
+        drop(store);
+
+        let reopen =
+            || Store::open(dir.path().join("bubo.sqlite"), dir.path().join("audio")).unwrap();
+        let mut store = reopen();
+        assert_eq!(store.meeting_data(a).unwrap(), original);
+        let text = "甲草稿：金曜は候補";
+        store.save_manual_notes(a, text).unwrap();
+        drop(store);
+        let mut store = reopen();
+        let saved = store.meeting_data(a).unwrap();
+        assert_eq!(
+            saved.notes,
+            [
+                timed.clone(),
+                Note {
+                    at_ms: None,
+                    text: text.into()
+                }
+            ]
+        );
+        let path = dir.path().join("notes.txt");
+        crate::export::ExportFormat::Txt
+            .save(&saved, &path)
+            .unwrap();
+        let exported = fs::read_to_string(path).unwrap();
+        assert!(exported.contains(text) && exported.contains(&timed.text));
+        assert!(!exported.contains("別の会議") && !exported.contains("甲原稿"));
+        store.save_manual_notes(a, "   ").unwrap();
+        assert_eq!(store.meeting_data(a).unwrap().notes, [timed]);
+        assert_eq!(store.meeting_data(b).unwrap(), other);
     }
 
     fn interval(speaker_label: &str) -> DiarizationInterval {

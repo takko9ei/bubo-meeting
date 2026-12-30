@@ -11,7 +11,7 @@ use bubo_core::{
     audio::{self, AudioManifest, RecordingHealth},
     capture::{self, CaptureControl, CaptureError, CaptureEvent, CaptureHandle, InputDevice},
     export::{self, ExportFormat, TranscriptSegment},
-    model::{Meeting, MeetingId, Note, Participant, ParticipantId, RecordingSwitch},
+    model::{Meeting, MeetingId, Participant, ParticipantId, RecordingSwitch},
     paths::{AppPaths, Preferences},
     pipeline::{Cancellation, Progress, ProgressTracker, Stage},
     question::{MeetingQuestion, QuestionRequest},
@@ -1038,14 +1038,10 @@ pub fn merge_speakers(
 
 #[tauri::command]
 pub fn save_notes(state: State<'_, Desktop>, meeting: MeetingId, text: String) -> Result<()> {
-    let mut store = state.store()?;
-    let mut notes = store.meeting_data(meeting).map_err(display)?.notes;
-    // P1 timestamped notes remain intact. The editor owns the untimed text.
-    notes.retain(|note| note.at_ms.is_some());
-    if !text.trim().is_empty() {
-        notes.push(Note { at_ms: None, text });
-    }
-    store.replace_notes(meeting, &notes).map_err(display)
+    state
+        .store()?
+        .save_manual_notes(meeting, &text)
+        .map_err(display)
 }
 
 #[tauri::command]
