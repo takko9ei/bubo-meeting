@@ -29,6 +29,17 @@ let view: MeetingView
 let initial: Bootstrap
 
 beforeEach(() => {
+  // Keep Tauri's real Window.onCloseRequested implementation, including its
+  // automatic destroy if the handler ever omits preventDefault().
+  vi.stubGlobal('__TAURI_EVENT_PLUGIN_INTERNALS__', { unregisterListener() {} })
+  vi.stubGlobal('__TAURI_INTERNALS__', {
+    metadata: { currentWindow: { label: 'main' } },
+    transformCallback: (callback: unknown) => callback,
+    invoke: async (cmd: string, args: { event: string; handler: (event: { payload: unknown }) => void }) => {
+      if (cmd === 'plugin:event|listen') { events.set(args.event, args.handler); return 1 }
+      if (cmd !== 'plugin:event|unlisten') return invoke(cmd, args)
+    },
+  })
   view = {
     meeting, participants: [participant], segments: [], audio: { chunks: [], total_duration_ms: 0 },
     notes: [], automatic_speakers: [], speaker_mappings: {}, summary: null, glossary: [],
@@ -50,13 +61,84 @@ beforeEach(() => {
   })
 })
 
-afterEach(() => {
+afterEach(async () => {
   cleanup()
+  // Allow the subscription promises to run Tauri's unlisten before teardown.
+  await Promise.resolve()
+  document.body.inert = false
+  vi.unstubAllGlobals()
   vi.clearAllMocks()
   events.clear()
 })
 
+const requestClose = () => events.get('tauri://close-requested')!({ payload: null })
+const destroyed = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'plugin:window|destroy')
+
 describe('Bubo Meeting', () => {
+  it('flushes before debounce, coalesces close requests and waits for the latest revision', async () => {
+    const fallback = vi.mocked(invoke).getMockImplementation()!
+    const writes: (() => void)[] = []
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === 'save_notes') return new Promise<void>(done => writes.push(done))
+      return fallback(cmd, args)
+    })
+    render(<App />)
+    const field = await screen.findByRole('textbox', { name: '手动笔记' })
+    fireEvent.change(field, { target: { value: '甲初稿' } })
+    act(() => { requestClose(); requestClose() })
+    expect(writes).toHaveLength(1)
+    fireEvent.change(field, { target: { value: '甲：金曜は候補' } })
+    await act(async () => writes[0]())
+    expect(destroyed()).toHaveLength(0)
+    expect(invoke).toHaveBeenCalledWith('save_notes', { meeting: 17, text: '甲：金曜は候補' })
+    await act(async () => writes[1]())
+    await act(async () => requestClose())
+    expect(destroyed()).toEqual([['plugin:window|destroy', { label: 'main' }]])
+  })
+
+  it('keeps the draft on failed close and never resumes closing on manual retry', async () => {
+    render(<App />)
+    const field = await screen.findByRole('textbox', { name: '手动笔记' }) as HTMLTextAreaElement
+    fireEvent.change(field, { target: { value: '甲未保存' } })
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('disk full'))
+    await act(async () => requestClose())
+    expect(screen.getByText('已取消关闭。')).toBeTruthy()
+    expect(field.value).toBe('甲未保存')
+    expect(document.activeElement).toBe(field)
+    fireEvent.click(screen.getByRole('button', { name: '重试保存' }))
+    await screen.findByText('已保存到本机')
+    expect(destroyed()).toHaveLength(0)
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('destroy failed'))
+    await act(async () => requestClose())
+    expect(document.body.inert).toBe(false)
+    expect(screen.getByText(/窗口未能关闭/)).toBeTruthy()
+    await act(async () => requestClose())
+    expect(destroyed()).toHaveLength(2)
+  })
+
+  it('cancels close during composition or a pending manual save without aborting the write', async () => {
+    render(<App />)
+    const field = await screen.findByRole('textbox', { name: '手动笔记' })
+    fireEvent.compositionStart(field)
+    fireEvent.change(field, { target: { value: 'きん' } })
+    await act(async () => requestClose())
+    expect(screen.getByText(/请先完成输入/)).toBeTruthy()
+    expect(invoke).not.toHaveBeenCalledWith('save_notes', expect.anything())
+    fireEvent.compositionEnd(field)
+    fireEvent.change(field, { target: { value: '金曜' } })
+    let finish = () => {}
+    vi.mocked(invoke).mockReturnValueOnce(new Promise<void>(done => { finish = done }))
+    fireEvent.keyDown(field, { key: 's', metaKey: true })
+    act(() => { requestClose() })
+    fireEvent.click(screen.getByRole('button', { name: '取消关闭' }))
+    await act(async () => finish())
+    expect(screen.getByText('已保存到本机')).toBeTruthy()
+    expect(destroyed()).toHaveLength(0)
+    await act(async () => requestClose())
+    expect(destroyed()).toHaveLength(1)
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'save_notes')).toHaveLength(1)
+  })
+
   it('autosaves only settled text after input method composition and a typing pause', async () => {
     render(<App />)
     const field = await screen.findByRole('textbox', { name: '手动笔记' })

@@ -94,6 +94,7 @@ try {
       let callback = 0
       window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
       window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: 'main' } },
         transformCallback: () => callback++,
         invoke: async command => {
           switch (command) {

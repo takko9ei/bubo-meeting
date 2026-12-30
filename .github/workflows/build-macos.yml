@@ -93,6 +93,8 @@ jobs:
       - name: Build the ad-hoc signed app
         working-directory: apps/desktop
         run: npm ci && npm run tauri -- build --bundles app -- --locked
+      - name: Verify desktop note IPC and SQLite persistence
+        run: cargo test --locked --release -p bubo-desktop --features tauri/custom-protocol notes_ipc
       - name: Verify microphone entitlement
         run: |
           app="target/release/bundle/macos/Bubo Meeting.app"

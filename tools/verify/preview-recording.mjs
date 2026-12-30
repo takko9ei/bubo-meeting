@@ -58,6 +58,7 @@ try {
       }
       window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
       window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: 'main' } },
         transformCallback: callback => { callbacks.set(++nextId, callback); return nextId },
         invoke: async (command, args) => {
           window.buboCalls.push(command)
