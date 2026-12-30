@@ -434,6 +434,7 @@ kbd { display: inline-grid; place-items: center; min-width: 18px; min-height: 18
 .question-field { display: grid; gap: 5px; font-size: .86rem; min-width: 0; }
 .question-field :is(textarea, input) { display: block; width: 100%; }
 .question-field textarea { resize: vertical; }
+.question-selection-notice { margin-top: 12px; font-size: .9rem; line-height: 1.6; }
 .question-passage-picker { margin: 12px 0; font-size: .9rem; }
 .question-passage-picker > summary { cursor: pointer; margin-bottom: 8px; color: var(--green); }
 .question-passages {
