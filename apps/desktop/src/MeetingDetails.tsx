@@ -116,6 +116,67 @@ function resolvedSpeaker(view: MeetingView, speaker: Segment['speaker']) {
   return typeof speaker === 'string' ? view.speaker_mappings[speaker] ?? speaker : speaker
 }
 
+function SegmentEditor({ id, view, segment, disabled, run, close }: {
+  id: string; view: MeetingView; segment: Segment; disabled: boolean; run: Run; close: (saved: boolean) => void
+}) {
+  const people = view.participants
+  const [creating, setCreating] = useState(!people.length)
+  const [name, setName] = useState('')
+  const [choice, setChoice] = useState(people.length ? '' : 'none')
+  const [failed, setFailed] = useState(false)
+  const trimmed = name.trim()
+  const duplicate = creating && people.some(person => person.name.trim() === trimmed)
+  const ready = creating ? !!trimmed && !duplicate : choice === 'none' || people.some(person => String(person.id) === choice)
+  const field = id + '-field'
+
+  useEffect(() => {
+    if (failed && !disabled) document.getElementById(field)?.focus()
+  }, [disabled, failed, field])
+
+  async function save(event: FormEvent) {
+    event.preventDefault()
+    if (!ready || disabled) return
+    setFailed(false)
+    const saved = await run(() => creating
+      ? api.nameSegment(view.meeting.id, segment, trimmed)
+      : api.correctSegment(view.meeting.id, segment, participantValue(choice)), true)
+    if (saved) close(true)
+    else setFailed(true)
+  }
+
+  return <form className="segment-editor" id={id} onSubmit={save} onKeyDown={event => {
+    if (event.key === 'Escape' && !event.nativeEvent.isComposing && !disabled) {
+      event.preventDefault()
+      close(false)
+    }
+  }}>
+    <div className="segment-field-heading">
+      <label htmlFor={field}>{creating ? '这一段的新发言人' : '这一段的发言人'}</label>
+      <button className="quiet" type="button" disabled={disabled} onClick={() => {
+        setFailed(false)
+        setCreating(!creating)
+      }}>{creating ? (people.length ? '从名单选择' : '设为未知') : '添加新发言人'}</button>
+    </div>
+    <div className="segment-field-row">
+      {creating
+        ? <input autoFocus id={field} value={name} placeholder="输入姓名或称呼" required maxLength={100}
+            autoComplete="off" disabled={disabled} aria-invalid={duplicate} aria-describedby={id + '-hint'}
+            onChange={event => setName(event.target.value)} />
+        : <select autoFocus id={field} value={choice} required disabled={disabled} onChange={event => setChoice(event.target.value)}>
+            <option value="" disabled>选择发言人</option>
+            <option value="none">设为未知</option>
+            <ParticipantOptions participants={people} />
+          </select>}
+      <button className="primary" type="submit" disabled={disabled || !ready}>保存这一段</button>
+      <button type="button" className="quiet" disabled={disabled} onClick={() => close(false)}>取消</button>
+    </div>
+    {creating && <span id={id + '-hint'} role="status" className={duplicate ? 'danger' : 'muted'}>
+      {duplicate ? '名单里已有同名发言人。请从名单选择，或换个称呼。' : '姓名会加入本场名单。撤销只恢复这一段的归属。'}
+    </span>}
+    {failed && <span role="alert" className="danger">未能保存。请核对后重试。</span>}
+  </form>
+}
+
 export function Transcript({ view, disabled, run }: { view: MeetingView; disabled: boolean; run: Run }) {
   const [editing, setEditing] = useState<number | null>(null)
   const trigger = useRef<HTMLButtonElement | null>(null)
@@ -188,28 +249,8 @@ export function Transcript({ view, disabled, run }: { view: MeetingView; disable
         </div>
         <p>{segment.text}</p>
         {overlapping && <small className="muted">时间与邻段重叠。为保护邻段的归属，暂不能逐段修正。可在手动笔记记录疑问。</small>}
-        {editing === index && !overlapping && <form className="segment-editor" id={editorId} onKeyDown={event => {
-          if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
-            event.preventDefault()
-            closeCorrection(false)
-          }
-        }} onSubmit={async event => {
-          event.preventDefault()
-          const value = String(new FormData(event.currentTarget).get('participant'))
-          if (value && await run(() => api.correctSegment(view.meeting.id, segment, participantValue(value)), true)) {
-            closeCorrection(true)
-          }
-        }}>
-          <label>这一段的发言人
-            <select autoFocus name="participant" defaultValue="" required disabled={disabled}>
-              <option value="" disabled>选择发言人</option>
-              <option value="none">设为未知</option>
-              <ParticipantOptions participants={view.participants} />
-            </select>
-          </label>
-          <button type="submit" disabled={disabled}>保存这一段</button>
-          <button type="button" className="quiet" onClick={() => closeCorrection(false)}>取消</button>
-        </form>}
+        {editing === index && !overlapping && <SegmentEditor id={editorId} view={view}
+          segment={segment} disabled={disabled} run={run} close={closeCorrection} />}
       </article>
     })}
   </section>

@@ -472,6 +472,53 @@ describe('Bubo Meeting', () => {
     expect(within(reading).queryByRole('button', { name: '跳到转录' })).toBeNull()
   })
 
+  it('names an unknown turn without a roster, keeps the draft on failure and prevents duplicate names', async () => {
+    view.participants = []
+    view.segments = [segment]
+    const fallback = vi.mocked(invoke).getMockImplementation()!
+    let fail = true
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command !== 'correct_segment') return fallback(command, args)
+      if (fail) {
+        fail = false
+        throw new Error('模拟保存失败')
+      }
+      view = { ...view, participants: [participant], speaker_undo: segment,
+        segments: [{ ...segment, speaker: participant.id, speaker_name: participant.name, uncertain: false }] }
+    })
+    render(<App />)
+    const transcript = within(await screen.findByRole('region', { name: '转录稿' }))
+    const edit = transcript.getByRole('button', { name: /只改这一段/ })
+    fireEvent.click(edit)
+    const input = transcript.getByRole('textbox', { name: '这一段的新发言人' }) as HTMLInputElement
+    const save = transcript.getByRole('button', { name: '保存这一段' }) as HTMLButtonElement
+    expect(document.activeElement).toBe(input)
+    expect(transcript.getByText(/撤销只恢复这一段/)).toBeTruthy()
+    fireEvent.change(input, { target: { value: '  ' } })
+    expect(save.disabled).toBe(true)
+    fireEvent.change(input, { target: { value: '  小林  ' } })
+    fireEvent.click(save)
+    expect(await transcript.findByRole('alert')).toBeTruthy()
+    expect(input.value.trim()).toBe('小林')
+    expect(document.activeElement).toBe(input)
+    expect(invoke).toHaveBeenCalledWith('correct_segment', {
+      meeting: 17, startMs: 1250, endMs: 3000, participant: null, newName: '小林',
+    })
+    fireEvent.click(save)
+    expect(await transcript.findByRole('article', { name: /小林/ })).toBeTruthy()
+    fireEvent.click(edit)
+    expect(document.activeElement).toBe(transcript.getByRole('combobox'))
+    fireEvent.click(transcript.getByRole('button', { name: '添加新发言人' }))
+    fireEvent.change(transcript.getByRole('textbox'), { target: { value: ' 小林 ' } })
+    expect(transcript.getByText(/已有同名/)).toBeTruthy()
+    expect((transcript.getByRole('button', { name: '保存这一段' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(transcript.getByRole('button', { name: '从名单选择' }))
+    expect(document.activeElement).toBe(transcript.getByRole('combobox'))
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'correct_segment')).toHaveLength(2)
+    expect(invoke).not.toHaveBeenCalledWith('add_participant', expect.anything())
+    expect(invoke).not.toHaveBeenCalledWith('map_speaker', expect.anything())
+  })
+
   it('shows both turns at an ambiguous point and keeps the old opinion separate through correction and undo', async () => {
     view.participants = [{ ...participant, name: '甲' }, { ...secondParticipant, name: '乙' }]
     view.audio = { chunks: [{}], total_duration_ms: 15000 }

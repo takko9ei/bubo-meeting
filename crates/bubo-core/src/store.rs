@@ -75,6 +75,19 @@ pub struct MeetingData {
     pub exports: Vec<ExportRecord>,
 }
 
+impl MeetingData {
+    pub fn next_participant_style(&self) -> (&'static str, Option<u8>) {
+        let shortcut = (1..=9).find(|number| {
+            !self
+                .participants
+                .iter()
+                .any(|person| person.shortcut == Some(*number))
+        });
+        let index = shortcut.map_or(self.participants.len(), |number| usize::from(number - 1));
+        (SPEAKER_COLORS[index % SPEAKER_COLORS.len()], shortcut)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpeechStageState {
@@ -327,12 +340,9 @@ impl Store {
         color: &str,
         shortcut: Option<u8>,
     ) -> Result<Participant> {
-        self.connection.execute(
-            "INSERT INTO participants(meeting_id, name, color, shortcut) VALUES (?1, ?2, ?3, ?4)",
-            params![meeting_id, name, color, shortcut],
-        )?;
+        let id = insert_participant(&self.connection, meeting_id, name, color, shortcut)?;
         Ok(Participant {
-            id: self.connection.last_insert_rowid(),
+            id,
             meeting_id,
             name: name.into(),
             color: color.into(),
@@ -710,6 +720,40 @@ impl Store {
         end: u64,
         participant: Option<ParticipantId>,
     ) -> Result<()> {
+        self.checked_turn(id, start, end)?;
+        self.correct_segment(id, start, end, participant)
+    }
+
+    /// Create the roster entry and the attribution in one transaction. Undo is
+    /// scoped to the turn: later turns may already refer to the new person.
+    pub fn name_transcript_segment(
+        &mut self,
+        id: MeetingId,
+        start: u64,
+        end: u64,
+        name: &str,
+    ) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(StoreError::Invalid("姓名不能为空"));
+        }
+        let data = self.checked_turn(id, start, end)?;
+        if data
+            .participants
+            .iter()
+            .any(|person| person.name.trim() == name)
+        {
+            return Err(StoreError::Invalid(
+                "名单中已有同名发言人，请从名单选择或填写不同的称呼",
+            ));
+        }
+        let (color, shortcut) = data.next_participant_style();
+        self.correct_segment_with(id, start, end, |tx| {
+            insert_participant(tx, id, name, color, shortcut).map(Some)
+        })
+    }
+
+    fn checked_turn(&mut self, id: MeetingId, start: u64, end: u64) -> Result<MeetingData> {
         let data = self.meeting_data(id)?;
         let segments = crate::export::transcript(&data);
         if segments
@@ -723,7 +767,7 @@ impl Store {
         {
             return Err(StoreError::Invalid("只可修正当前转录稿中时间不重叠的一段"));
         }
-        self.correct_segment(id, start, end, participant)
+        Ok(data)
     }
 
     pub fn correct_segment(
@@ -733,10 +777,21 @@ impl Store {
         end: u64,
         participant: Option<ParticipantId>,
     ) -> Result<()> {
+        self.correct_segment_with(id, start, end, |_| Ok(participant))
+    }
+
+    fn correct_segment_with(
+        &mut self,
+        id: MeetingId,
+        start: u64,
+        end: u64,
+        resolve: impl FnOnce(&Transaction<'_>) -> Result<Option<ParticipantId>>,
+    ) -> Result<()> {
         if start >= end {
             return Err(StoreError::Invalid("转录段的时间范围无效"));
         }
         let undo = self.update_data(id, |tx| {
+            let participant = resolve(tx)?;
             let before = read_corrections(tx, id, start, end)?;
             let previous_words = words_in_range(tx, id, start, end)?;
             let mut after = vec![(start, end, participant)];
@@ -1382,6 +1437,20 @@ fn words_in_range(
         .collect())
 }
 
+fn insert_participant(
+    db: &Connection,
+    meeting: MeetingId,
+    name: &str,
+    color: &str,
+    shortcut: Option<u8>,
+) -> Result<ParticipantId> {
+    db.execute(
+        "INSERT INTO participants(meeting_id, name, color, shortcut) VALUES (?1, ?2, ?3, ?4)",
+        params![meeting, name, color, shortcut],
+    )?;
+    Ok(db.last_insert_rowid())
+}
+
 fn read_corrections(
     connection: &Connection,
     id: MeetingId,
@@ -1718,6 +1787,78 @@ mod tests {
                 .is_err()
         );
         assert_eq!(store.meeting_data(first.id).unwrap().speaker_marks, [mark]);
+    }
+
+    #[test]
+    fn inline_speaker_is_atomic_and_only_the_assignment_is_undone() {
+        let (dir, mut store) = setup();
+        let id = store.create_meeting("合成会议", 10).unwrap().id;
+        store
+            .apply_pipeline(
+                id,
+                5_000,
+                "test",
+                vec![Word::new("候选", 0, 1_000), Word::new("待定", 3_000, 4_000)],
+                &[],
+            )
+            .unwrap();
+        let baseline = store.meeting_data(id).unwrap();
+        assert!(store.name_transcript_segment(id, 0, 4_000, "小林").is_err());
+        assert!(store.name_transcript_segment(id, 0, 1_000, "  ").is_err());
+        store
+            .connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_edit BEFORE INSERT ON segment_corrections
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.name_transcript_segment(id, 0, 1_000, "小林"),
+            Err(StoreError::Sql(_))
+        ));
+        assert_eq!(store.meeting_data(id).unwrap(), baseline);
+        assert!(store.last_segment_correction(id).is_none());
+        store
+            .connection
+            .execute_batch("DROP TRIGGER reject_edit")
+            .unwrap();
+
+        store
+            .name_transcript_segment(id, 0, 1_000, "  小林  ")
+            .unwrap();
+        let saved = store.meeting_data(id).unwrap();
+        let person = &saved.participants[0];
+        assert_eq!(person.name, "小林");
+        assert_eq!(person.shortcut, Some(1));
+        assert_eq!(
+            saved.words[0].speaker,
+            Some(SpeakerId::Participant(person.id))
+        );
+        assert_eq!(saved.words[1], baseline.words[1]);
+        assert!(
+            store
+                .name_transcript_segment(id, 3_000, 4_000, " 小林")
+                .is_err()
+        );
+        store.undo_segment_correction(id).unwrap();
+        let restored = store.meeting_data(id).unwrap();
+        assert_eq!(restored.words, baseline.words);
+        assert_eq!(restored.participants, saved.participants);
+        store
+            .name_transcript_segment(id, 3_000, 4_000, "青木")
+            .unwrap();
+        drop(store);
+        let mut reopened =
+            Store::open(dir.path().join("bubo.sqlite"), dir.path().join("audio")).unwrap();
+        let data = reopened.meeting_data(id).unwrap();
+        assert_eq!(data.participants.len(), 2);
+        assert_eq!(data.participants[1].shortcut, Some(2));
+        assert_eq!(data.words[0], baseline.words[0]);
+        assert_eq!(
+            data.words[1].speaker,
+            Some(SpeakerId::Participant(data.participants[1].id))
+        );
+        assert!(reopened.last_segment_correction(id).is_none());
     }
 
     #[test]
